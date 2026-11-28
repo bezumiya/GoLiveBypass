@@ -1,0 +1,126 @@
+import { execFileSync } from "child_process";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import ts from "typescript";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("child_process", () => ({ execFileSync: vi.fn(), execFile: vi.fn() }));
+
+import { ensureStreamTunnelControl, stopOwnedWireSock, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { forcePluginHost } from "./helpers/plugin-host";
+
+describe("início automático com serviço existente ou ainda não preparado", () => {
+    it.each([
+        { mode: "reutiliza sem elevação", options: { preferExisting: true }, directFailure: false, configure: false, rejects: false },
+        { mode: "configura quando ainda necessário", options: { preferExisting: true }, directFailure: true, configure: true, rejects: false },
+        { mode: "mantém retomada estrita sem reconfiguração", options: { resumeExisting: true }, directFailure: true, configure: false, rejects: true },
+    ])("$mode", async ({ options, directFailure, configure, rejects }) => {
+        const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
+        const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+        const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "startWireSockService")!;
+        const shell = vi.fn((_file: string, args: string[]) => {
+            if (args[0] !== "elevated" && directFailure) throw new Error("fixture: serviço não preparado");
+            return "";
+        });
+        const sandbox = {
+            exports: {} as { startWireSockService: typeof import("../../goLiveBypass/vpn-windows").startWireSockService },
+            Buffer, path, Date,
+            process: { arch: "x64", pid: 1 },
+            isWindows: () => true,
+            formatAllowedApps: () => "Discord.exe",
+            validateWireGuardProfile: () => ({ valid: true }),
+            inspectWireSock: () => ({ reliable: true, active: true, owned: true }),
+            assertPluginServiceSlot: vi.fn(),
+            ensureWireSockInstalled: async () => "fixture.exe",
+            sanitizeWireGuardConfig: () => "fixture",
+            fs: { mkdirSync: vi.fn(), writeFileSync: vi.fn(), renameSync: vi.fn(), rmSync: vi.fn() },
+            resumeServiceScript: () => "resume",
+            serviceScript: () => "configure",
+            elevatedPowerShellArgs: () => ["elevated"],
+            execFileSync: shell,
+            logError: (error: Error) => error.message,
+        };
+        const javascript = ts.transpileModule(declaration.getText(source), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText;
+        vm.runInNewContext(javascript, sandbox);
+        const operation = sandbox.exports.startWireSockService("fixture.conf", "fixture", ["Discord.exe"], vi.fn(), options);
+        if (rejects) await expect(operation).rejects.toThrow("Não foi possível configurar/iniciar");
+        else await expect(operation).resolves.toMatchObject({ executable: "fixture.exe" });
+        expect(shell.mock.calls.filter(([, args]) => args[0] === "elevated")).toHaveLength(configure ? 1 : 0);
+        expect(shell).toHaveBeenCalledTimes(configure ? 2 : 1);
+    });
+});
+
+describe("permissão de controle do serviço da live", () => {
+    let restoreHost: () => void;
+
+    beforeEach(() => {
+        restoreHost = forcePluginHost("win32");
+        vi.mocked(execFileSync).mockImplementation(((file: string) => file === "whoami.exe"
+            ? '"fixture","S-1-5-21-1-2-3-4"'
+            : "") as never);
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.mocked(execFileSync).mockReset();
+        restoreHost();
+    });
+
+    it("confere o perfil do serviço e concede apenas consulta, início e parada ao usuário atual", () => {
+        expect(ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(true);
+        const [, args] = vi.mocked(execFileSync).mock.calls.find(([file]) => file === "powershell.exe")!;
+        const script = Buffer.from(args![3] as string, "base64").toString("utf16le");
+        expect(script).toContain("C:\\fixture\\wiresock-discord.conf");
+        expect(script).toContain("S-1-5-21-1-2-3-4");
+        expect(script).toContain("$mask=0x35");
+        expect(script.indexOf("O serviço WireSock não usa o perfil do plugin")).toBeLessThan(script.indexOf("sc.exe sdset"));
+        expect(script).toContain("if(($granted -band $mask) -eq $mask){ exit 0 }");
+        expect(script).not.toMatch(/Everyone|Authenticated Users|SetAccess|Purge|ChangeServiceConfig|Invoke-CimMethod/);
+    });
+
+    it("recusa identidade desconhecida sem pedir elevação", () => {
+        vi.mocked(execFileSync).mockReturnValue('"fixture","S-1-5-18"' as never);
+        expect(ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
+        expect(vi.mocked(execFileSync).mock.calls).toHaveLength(1);
+    });
+
+    it("permissão negada não é apresentada como controle preparado", () => {
+        vi.mocked(execFileSync).mockImplementation(((file: string) => {
+            if (file === "whoami.exe") return '"fixture","S-1-5-21-1-2-3-4"';
+            throw new Error("fixture: permissão negada");
+        }) as never);
+        expect(ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
+    });
+
+    it.each([false, true])("pausa sem encerrar processo nem elevar se a parada falhar: %s", async failStop => {
+        vi.useFakeTimers();
+        const config = "C:\\fixture\\wiresock-discord.conf";
+        const command = `"C:\\fixture\\wiresock-client.exe" service -config "${config}"`;
+        let snapshots = 0;
+        vi.mocked(execFileSync).mockImplementation(((file: string, args: string[]) => {
+            if (file === "sc.exe" && args[0] === "stop" && failStop) throw new Error("fixture: acesso negado");
+            if (file === "powershell.exe" && args[3]?.includes("ConvertTo-Json")) {
+                const running = failStop || ++snapshots < 3;
+                return JSON.stringify({
+                    services: [
+                        { name: "wiresock-client-service", state: running ? "Running" : "Stopped", command, processId: running ? 4242 : 0 },
+                        { name: "wiresock-pro-client-service", state: "Missing", command: null, processId: 0 },
+                    ],
+                    processes: running ? [{ pid: 4242, commandLine: command }] : [],
+                });
+            }
+            if (file === "powershell.exe" && args[3]?.includes("$s.PathName")) return command;
+            return "";
+        }) as never);
+        const own: WireSockInspection = { active: true, owned: true, reliable: true, origin: "plugin", services: ["wiresock-client-service"], processIds: [4242], managedServices: [], managedProcessIds: [], reason: null };
+        const result = stopOwnedWireSock(config, vi.fn(), own, { serviceOnly: true });
+        await vi.runAllTimersAsync();
+        const cleanup = await result;
+        expect(cleanup.stopped, cleanup.error).toBe(!failStop);
+        expect(vi.mocked(execFileSync).mock.calls.filter(([file, args]) => file === "sc.exe" && args?.[0] === "stop")).toHaveLength(1);
+        expect(vi.mocked(execFileSync).mock.calls.some(([file, args]) => file === "taskkill.exe" || args?.includes("-EncodedCommand"))).toBe(false);
+    });
+});

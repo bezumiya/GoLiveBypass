@@ -389,6 +389,10 @@ export class PluginVpnController {
     private restarting = false;
     private initialized = false;
     private automaticBootSuppressed = false;
+    private streamTunnelPaused = false;
+    private streamTunnelRevision = 0;
+    private streamTunnelStartId = 0;
+    private streamTunnelControlReady = false;
     private optimization: { id: string; controller: AbortController } | null = null;
     private protonLogin: { id: string; controller: AbortController } | null = null;
     private routeMeasurement: ProtonRouteMeasurement | null = null;
@@ -798,6 +802,7 @@ export class PluginVpnController {
             externalReason: this.externalReason,
             lastDiagnostic: this.lastDiagnostic,
             message: reportedState === "inactive" ? "VPN inativa" : this.statusMessage(),
+            streamTunnelPaused: this.streamTunnelPaused,
             route: this.readActiveRoute(),
         };
     }
@@ -809,8 +814,70 @@ export class PluginVpnController {
     }
 
     public enable(): Promise<VpnOperationResult> {
+        this.cancelStreamTunnel();
         this.automaticBootSuppressed = false;
         return this.serial(() => this.startInternal(true));
+    }
+
+    public prepareStreamTunnel(): Promise<VpnOperationResult> {
+        if (!isSupportedWindowsArchitecture(process.platform, process.arch) || !this.settings().automaticStreamTunnel)
+            return Promise.resolve({ success: true, state: this.state, suppressed: true });
+        if (this.optimization || this.routeSelection || this.protonLogin)
+            return Promise.resolve({ success: false, state: this.state, error: "Aguarde a operação VPN atual terminar antes de iniciar a live." });
+        const revision = this.streamTunnelRevision;
+        this.streamTunnelStartId++;
+        return this.serial(async () => {
+            if (!isSupportedWindowsArchitecture(process.platform, process.arch)
+                || !this.settings().automaticStreamTunnel) return { success: true, state: this.state, suppressed: true };
+            if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
+                return { success: false, state: this.state, suppressed: true };
+            const inspection = await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
+            if (revision !== this.streamTunnelRevision) return { success: false, state: this.state, suppressed: true };
+            if (!inspection.reliable || (inspection.active && !inspection.owned))
+                return { success: false, state: this.state, error: "Não consegui confirmar o túnel próprio para iniciar a live. Confira o painel VPN." };
+            if (!inspection.active || this.state !== "active") {
+                this.streamTunnelControlReady = false;
+                const result = await this.startInternal(false, { automatic: true });
+                if (!result.success) return result;
+                if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
+                    return { success: false, state: this.state, suppressed: true };
+                this.streamTunnelPaused = false;
+            }
+            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = windows.ensureStreamTunnelControl(this.serviceConfigPath, this.options.log);
+            return this.streamTunnelControlReady
+                ? { success: true, state: this.state, tunnelStarted: !inspection.active }
+                : { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
+        });
+    }
+
+    public pauseStreamTunnel(streamKey: unknown): Promise<VpnOperationResult> {
+        const revision = this.streamTunnelRevision;
+        const startId = this.streamTunnelStartId;
+        return this.serial(async () => {
+            if (typeof streamKey !== "string" || !/^(?:guild:\d{1,20}:\d{1,20}|call:\d{1,20}):\d{1,20}$/.test(streamKey))
+                return { success: false, state: this.state, error: "Conexão de live inválida." };
+            if (revision !== this.streamTunnelRevision || startId !== this.streamTunnelStartId || !this.options.isEnabled()
+                || !isSupportedWindowsArchitecture(process.platform, process.arch)
+                || !this.settings().automaticStreamTunnel || !this.streamTunnelControlReady || this.streamTunnelPaused
+                || this.optimization || this.routeSelection)
+                return { success: true, state: this.state, suppressed: true };
+            const inspection = await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
+            if (revision !== this.streamTunnelRevision || startId !== this.streamTunnelStartId || this.state !== "active"
+                || !inspection.reliable || !inspection.active || !inspection.owned)
+                return { success: true, state: this.state, suppressed: true };
+            const result = await this.stopInternal(false, { serviceOnly: true });
+            if (result.success && revision === this.streamTunnelRevision) {
+                this.streamTunnelPaused = true;
+                this.options.log("info", "túnel pausado após conexão da live; Discord continua na rede direta");
+            }
+            return result;
+        });
+    }
+
+    private cancelStreamTunnel(): void {
+        this.streamTunnelRevision++;
+        this.streamTunnelPaused = false;
+        this.streamTunnelControlReady = false;
     }
 
     // Ativação automática do boot (processo principal e renderer). Não é a ativação do usuário:
@@ -856,6 +923,7 @@ export class PluginVpnController {
     }
 
     public shutdown(relaunch = true): Promise<VpnOperationResult> {
+        this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
         this.cancelProtonRouteDiscovery();
@@ -864,6 +932,7 @@ export class PluginVpnController {
     }
 
     public restoreNetwork(): Promise<VpnOperationResult> {
+        this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
         this.cancelProtonRouteDiscovery();
@@ -875,6 +944,7 @@ export class PluginVpnController {
     }
 
     public restartDiscord(): Promise<VpnOperationResult> {
+        this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
         this.cancelProtonRouteDiscovery();
@@ -883,6 +953,7 @@ export class PluginVpnController {
     }
 
     public importCustomConfig(sourcePath: string): Promise<{ success: boolean; error?: string; path?: string }> {
+        this.cancelStreamTunnel();
         return this.serial(async () => this.importCustomConfigUnlocked(sourcePath));
     }
 
@@ -1014,6 +1085,7 @@ export class PluginVpnController {
     }
 
     public logoutProton(): Promise<{ success: boolean; error?: string }> {
+        this.cancelStreamTunnel();
         this.cancelProtonRouteSelection();
         return this.serial(async () => {
             const owner = this.readOwner();
@@ -1050,6 +1122,7 @@ export class PluginVpnController {
     }
 
     public async optimizeProton(options: ProtonOptimizationOptions): Promise<proton.ProtonOptimizationResult & { cancelled?: boolean; deferred?: boolean }> {
+        this.cancelStreamTunnel();
         if (!isSupportedVpnArchitecture(process.platform, process.arch)) return { success: false, error: "A VPN do plugin exige Windows x64 ou Linux x64." };
         if (this.optimization) return { success: false, error: "Já existe uma otimização Proton em andamento." };
         if (this.routeSelection) return { success: false, error: "Já existe uma seleção de rota Proton em andamento." };
@@ -1317,6 +1390,7 @@ export class PluginVpnController {
      * falhar.
      */
     public selectProtonRoute(options: ProtonRouteSelectionOptions): Promise<ProtonRouteSelectionResult> {
+        this.cancelStreamTunnel();
         if (!isSupportedVpnArchitecture(process.platform, process.arch))
             return Promise.resolve({ success: false, error: "A VPN do plugin exige Windows x64 ou Linux x64." });
         if (this.optimization) return Promise.resolve({ success: false, error: "Já existe uma otimização Proton em andamento." });
@@ -1778,7 +1852,7 @@ export class PluginVpnController {
         this.options.log("warn", "VPN recusada para preservar WireSock externo", { motivo: this.externalReason });
     }
 
-    private async startInternal(relaunch: boolean): Promise<VpnOperationResult> {
+    private async startInternal(relaunch: boolean, options: { automatic?: boolean } = {}): Promise<VpnOperationResult> {
         if (isLinux()) return this.startLinuxInternal(relaunch);
         if (!isSupportedWindowsArchitecture(process.platform, process.arch)) {
             this.state = "blocked_external";
@@ -1877,7 +1951,9 @@ export class PluginVpnController {
                     if (!takeover.stopped) throw new Error(takeover.error || "A retomada da instância GoLiveBypass falhou.");
                 }
                 try {
-                    startedResult = await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log);
+                    startedResult = options.automatic
+                        ? await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log, { preferExisting: true })
+                        : await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log);
                 } catch (startError) {
                     // Uma instância gerenciada pode reaparecer entre o preflight e a
                     // instalação do serviço (a GUI reativa sozinha). Um único retry com
@@ -2114,7 +2190,7 @@ export class PluginVpnController {
         }
     }
 
-    private async stopInternal(relaunch: boolean, options: { manual?: boolean } = {}): Promise<VpnOperationResult> {
+    private async stopInternal(relaunch: boolean, options: { manual?: boolean; serviceOnly?: boolean } = {}): Promise<VpnOperationResult> {
         if (isLinux()) return this.stopLinuxInternal(relaunch);
         if (!isSupportedWindowsArchitecture(process.platform, process.arch)) return { success: false, state: "blocked_external", error: "A VPN do plugin nesta versão exige Windows x64." };
         this.stopWatchdog();
@@ -2183,7 +2259,7 @@ export class PluginVpnController {
             return { success: false, state: this.state, error: this.externalReason || undefined };
         }
         this.state = "stopping";
-        const cleanup = await windows.stopOwnedWireSock(this.serviceConfigPath, this.options.log, inspection, { manual });
+        const cleanup = await windows.stopOwnedWireSock(this.serviceConfigPath, this.options.log, inspection, { manual, ...(options.serviceOnly ? { serviceOnly: true } : {}) });
         if (!cleanup.stopped) {
             await this.removeProbe({ sweep: false });
             this.state = "recovery_required";

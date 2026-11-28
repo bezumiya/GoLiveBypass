@@ -1,0 +1,653 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ownStreamConnection, StreamTunnelGateway, StreamTunnelObserver, StreamTunnelSessions, StreamTunnelStops, type StreamGatewayEvents, type StreamGatewaySocket } from "../../goLiveBypass/stream-tunnel";
+import { PluginVpnController } from "../../goLiveBypass/vpn-controller";
+import { VPN_OWNER_KIND } from "../../goLiveBypass/vpn-types";
+import * as proton from "../../goLiveBypass/vpn-proton";
+import * as windows from "../../goLiveBypass/vpn-windows";
+import { forcePluginHost } from "./helpers/plugin-host";
+
+const KEY = "guild:1:2:3";
+const STREAM = { ownerId: "3", channelId: "2" };
+const CONFIG = `[Interface]
+PrivateKey = EJmruxrw1y1dxNMn/MwWNjqh6RdtbrrajBqlnlxjoFw=
+Address = 10.2.0.2/32
+[Peer]
+PublicKey = VIsNLxZusibbokXCLvUmRHmYhdIEUsWm+vGHoEvWd20=
+AllowedIPs = 0.0.0.0/0
+Endpoint = test.invalid:51820
+`;
+
+describe("identificação da live própria", () => {
+    it("atrasa o envio de STREAM_CREATE sem perder a região escolhida", () => {
+        const source = fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8");
+        const patch = source.slice(source.indexOf('find: ".STREAM_CREATE,{type:"'), source.indexOf('find: ".STREAM_WATCH,{stream_key:"'));
+        const replacements = [...patch.matchAll(/match: (\/.+\/),\r?\n\s+replace: "([^"]+)"/g)];
+        expect(replacements).toHaveLength(2);
+        let method = "streamCreate(e,t,n){let i=arguments.length>3&&void 0!==arguments[3]?arguments[3]:null;this.send(eQ.STREAM_CREATE,{type:e,guild_id:t,channel_id:n,preferred_region:i})}";
+        for (const [, expression, replacement] of replacements) {
+            const regex = new RegExp(expression.slice(1, -1).replaceAll("\\i", "(?:[A-Za-z_$][\\w$]*)"));
+            expect(method.match(regex)).not.toBeNull();
+            method = method.replace(regex, replacement.replaceAll("$self", "plugin"));
+        }
+        const prepare = vi.fn();
+        const send = vi.fn();
+        const plugin = { startStreamWithTunnel: prepare, pickStreamRegion: () => "atlanta" };
+        const gateway = new Function("plugin", "eQ", `return { send: null, ${method} };`)(plugin, { STREAM_CREATE: 18 });
+        gateway.send = send;
+        gateway.streamCreate("guild", "1", "2", "brazil");
+        expect(send).not.toHaveBeenCalled();
+        expect(prepare).toHaveBeenCalledTimes(1);
+        prepare.mock.calls[0][0]();
+        expect(send).toHaveBeenCalledWith(18, { type: "guild", guild_id: "1", channel_id: "2", preferred_region: "atlanta" });
+    });
+
+    it("atrasa STREAM_WATCH até preparar o túnel e preserva a live escolhida", () => {
+        const source = fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8");
+        const patch = source.slice(source.indexOf('find: ".STREAM_WATCH,{stream_key:"'), source.indexOf('find: \'"GatewayConnectionStore"\''));
+        const replacements = [...patch.matchAll(/match: (\/.+\/),\r?\n\s+replace: "([^"]+)"/g)];
+        expect(replacements).toHaveLength(1);
+        let method = "streamWatch(e){this.send(eQ.STREAM_WATCH,{stream_key:e})}";
+        for (const [, expression, replacement] of replacements) {
+            const regex = new RegExp(expression.slice(1, -1).replaceAll("\\i", "(?:[A-Za-z_$][\\w$]*)"));
+            expect(method.match(regex)).not.toBeNull();
+            method = method.replace(regex, replacement.replaceAll("$self", "plugin"));
+        }
+        const prepare = vi.fn();
+        const send = vi.fn();
+        const gateway = new Function("plugin", "eQ", `return { send: null, ${method} };`)({ watchStreamWithTunnel: prepare }, { STREAM_WATCH: 20 });
+        gateway.send = send;
+        gateway.streamWatch("guild:1:2:4");
+        expect(send).not.toHaveBeenCalled();
+        expect(prepare).toHaveBeenCalledWith("guild:1:2:4", expect.any(Function));
+        prepare.mock.calls[0][1]();
+        expect(send).toHaveBeenCalledWith(20, { stream_key: "guild:1:2:4" });
+    });
+
+    it("intercepta o encerramento antes da guarda que descartava pedidos durante a reconexão", () => {
+        const source = fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8");
+        const patch = source.slice(source.indexOf('find: \'"GatewayConnectionStore"\''), source.indexOf("startStreamWithTunnel(send:"));
+        const replacements = [...patch.matchAll(/match: (\/.+\/),\r?\n\s+replace: "([^"]+)"/g)];
+        expect(replacements).toHaveLength(1);
+        let method = "function ti(e){Y.isSessionEstablished()&&Y.streamDelete(e)}";
+        const [, expression, replacement] = replacements[0];
+        const regex = new RegExp(expression.slice(1, -1).replaceAll("\\i", "(?:[A-Za-z_$][\\w$]*)"));
+        expect(method.match(regex)).not.toBeNull();
+        method = method.replace(regex, replacement.replaceAll("$self", "plugin"));
+        const stop = vi.fn();
+        const send = vi.fn();
+        const socket = { isSessionEstablished: () => false, streamDelete: send };
+        const cancel = new Function("plugin", "Y", `${method};return ti;`)({ stopStreamWithTunnel: stop }, socket);
+        cancel(KEY);
+        expect(send).not.toHaveBeenCalled();
+        expect(stop).toHaveBeenCalledWith(KEY, expect.any(Function));
+        stop.mock.calls[0][1]();
+        expect(send).toHaveBeenCalledWith(KEY);
+    });
+
+    it("não confunde uma live assistida com a própria live ainda conectando", () => {
+        expect(ownStreamConnection(STREAM, "3", {
+            [KEY]: { state: "RTC_CONNECTING" },
+            "guild:1:2:4": { state: "RTC_CONNECTED" },
+        })).toEqual({ key: KEY, connected: false });
+        expect(ownStreamConnection(STREAM, "3", { "guild:1:2:4": { state: "RTC_CONNECTED" } })).toBeNull();
+    });
+
+    it("reconhece calls privadas e ignora conexões de outro canal ou stores desconhecidas", () => {
+        expect(ownStreamConnection(STREAM, "3", { "call:2:3": { state: "RTC_CONNECTED" } }))
+            .toEqual({ key: "call:2:3", connected: true });
+        expect(ownStreamConnection(STREAM, "3", { "call:5:3": { state: "RTC_CONNECTED" } })).toBeNull();
+        expect(ownStreamConnection(undefined, "3", {})).toBeNull();
+        expect(ownStreamConnection(STREAM, "3", { [KEY]: {} })).toBeNull();
+        expect(ownStreamConnection(null, "3", {})).toEqual({ key: "", connected: false });
+    });
+
+    it("aguarda cinco segundos contínuos e pausa só uma vez, inclusive após reconectar", () => {
+        const observer = new StreamTunnelObserver();
+        const connected = { key: KEY, connected: true };
+        expect(observer.observe(connected, 0)).toBeNull();
+        expect(observer.observe({ key: KEY, connected: false }, 4_000)).toBeNull();
+        expect(observer.observe(connected, 5_000)).toBeNull();
+        expect(observer.observe(connected, 9_999)).toBeNull();
+        expect(observer.observe(connected, 10_000)).toBe(KEY);
+        observer.observe(null, 11_000);
+        observer.observe({ key: KEY, connected: false }, 12_000);
+        expect(observer.observe(connected, 13_000)).toBeNull();
+        expect(observer.observe(connected, 20_000)).toBeNull();
+        observer.observe({ key: "", connected: false }, 21_000);
+        observer.observe(connected, 22_000);
+        expect(observer.observe(connected, 27_000)).toBe(KEY);
+    });
+});
+
+describe("coordenação de lives transmitidas e assistidas", () => {
+    const FRIEND = "guild:1:2:4";
+    const OTHER = "guild:1:2:5";
+    const ready = { state: "RTC_CONNECTED" };
+
+    it("prepara a live da amiga mesmo depois de pausar a própria e só pausa novamente após conectar", async () => {
+        const sessions = new StreamTunnelSessions();
+        const prepare = vi.fn(async () => ({ success: true }));
+        await sessions.start("own", prepare, vi.fn());
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready }, 0)).toBeNull();
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready }, 5_000)).toBe(KEY);
+        const send = vi.fn();
+        const watching = sessions.start(FRIEND, prepare, send);
+        expect(send).not.toHaveBeenCalled();
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready }, 6_000)).toBeNull();
+        await watching;
+        expect(prepare).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledOnce();
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: { state: "RTC_CONNECTING" } }, 12_000)).toBeNull();
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: ready }, 13_000)).toBeNull();
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: ready }, 18_000)).toBe(KEY);
+    });
+
+    it("funciona somente assistindo e espera todas as lives assistidas pendentes", async () => {
+        const sessions = new StreamTunnelSessions();
+        await sessions.start(FRIEND, async () => ({ success: true }), vi.fn());
+        sessions.observe(null, "3", { [FRIEND]: ready }, 0);
+        expect(sessions.observe(null, "3", { [FRIEND]: ready }, 5_000)).toBe(FRIEND);
+        await sessions.start(OTHER, async () => ({ success: true }), vi.fn());
+        expect(sessions.observe(null, "3", { [FRIEND]: ready }, 6_000)).toBeNull();
+        sessions.observe(null, "3", { [FRIEND]: ready, [OTHER]: ready }, 7_000);
+        expect(sessions.observe(null, "3", { [FRIEND]: ready, [OTHER]: ready }, 12_000)).toBe(FRIEND);
+    });
+
+    it("iniciar a própria live enquanto assiste também aguarda a nova conexão", async () => {
+        const sessions = new StreamTunnelSessions();
+        await sessions.start(FRIEND, async () => ({ success: true }), vi.fn());
+        sessions.observe(null, "3", { [FRIEND]: ready }, 0);
+        sessions.observe(null, "3", { [FRIEND]: ready }, 5_000);
+        await sessions.start("own", async () => ({ success: true }), vi.fn());
+        expect(sessions.observe(null, "3", { [FRIEND]: ready }, 6_000)).toBeNull();
+        expect(sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: { state: "RTC_CONNECTING" } }, 15_000)).toBeNull();
+        sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: ready }, 16_000);
+        expect(sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: ready }, 21_000)).toBe(KEY);
+    });
+
+    it("não reabre uma live assistida cancelada durante a preparação nem interfere na própria", async () => {
+        const sessions = new StreamTunnelSessions();
+        await sessions.start("own", async () => ({ success: true }), vi.fn());
+        let finish!: (result: { success: boolean }) => void;
+        const send = vi.fn();
+        const watching = sessions.start(FRIEND, () => new Promise(resolve => { finish = resolve; }), send);
+        sessions.stop(FRIEND);
+        finish({ success: true });
+        expect(await watching).toMatchObject({ success: false, suppressed: true });
+        expect(send).not.toHaveBeenCalled();
+        sessions.observe(STREAM, "3", { [KEY]: ready }, 0);
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready }, 5_000)).toBe(KEY);
+    });
+
+    it("reconectar a mesma live não retoma o túnel nem inicia outro ciclo", async () => {
+        const sessions = new StreamTunnelSessions();
+        const prepare = vi.fn(async () => ({ success: true }));
+        const send = vi.fn();
+        await sessions.start(FRIEND, prepare, send);
+        sessions.observe(null, "3", { [FRIEND]: ready }, 0);
+        expect(sessions.observe(null, "3", { [FRIEND]: ready }, 5_000)).toBe(FRIEND);
+        await sessions.start(FRIEND, prepare, send);
+        expect(prepare).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(sessions.observe(null, "3", { [FRIEND]: ready }, 10_000)).toBeNull();
+        sessions.stop(FRIEND);
+        await sessions.start(FRIEND, prepare, send);
+        expect(prepare).toHaveBeenCalledTimes(2);
+    });
+
+    it("falha de preparação não envia o pedido de assistir nem bloqueia outra tentativa", async () => {
+        const sessions = new StreamTunnelSessions();
+        const send = vi.fn();
+        expect(await sessions.start(FRIEND, async () => ({ success: false, error: "fixture" }), send)).toMatchObject({ success: false });
+        expect(send).not.toHaveBeenCalled();
+        await sessions.start(FRIEND, async () => ({ success: true }), send);
+        expect(send).toHaveBeenCalledOnce();
+    });
+
+    it("desativar o plugin cancela pedidos que ainda aguardam o túnel", async () => {
+        const sessions = new StreamTunnelSessions();
+        let finish!: (result: { success: boolean }) => void;
+        const send = vi.fn();
+        const watching = sessions.start(FRIEND, () => new Promise(resolve => { finish = resolve; }), send);
+        sessions.clear();
+        finish({ success: true });
+        expect(await watching).toMatchObject({ suppressed: true });
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it("cancela a entrada sem deixar o túnel ligado quando não há outra live", async () => {
+        const sessions = new StreamTunnelSessions();
+        await sessions.start(FRIEND, async () => ({ success: true }), vi.fn());
+        sessions.stop(FRIEND);
+        expect(sessions.observe(undefined, "3", {}, 0)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 1_000)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 6_000)).toBe(FRIEND);
+    });
+
+    it("uma segunda solicitação pendente substitui a anterior sem enviar pedidos atrasados", async () => {
+        const sessions = new StreamTunnelSessions();
+        let finish!: (result: { success: boolean }) => void;
+        const firstSend = vi.fn();
+        const secondSend = vi.fn();
+        const first = sessions.start(FRIEND, () => new Promise(resolve => { finish = resolve; }), firstSend);
+        await sessions.start(FRIEND, async () => ({ success: true }), secondSend);
+        finish({ success: true });
+        expect(await first).toMatchObject({ suppressed: true });
+        expect(firstSend).not.toHaveBeenCalled();
+        expect(secondSend).toHaveBeenCalledOnce();
+    });
+});
+
+describe("confirmação do gateway antes do pedido da live", () => {
+    let gateway: StreamTunnelGateway;
+    let socket: StreamGatewaySocket;
+    let events: StreamGatewayEvents;
+    let listeners: Map<string, Set<() => void>>;
+    let stops: StreamTunnelStops;
+
+    const emit = (name: string) => { for (const listener of [...(listeners.get(name) ?? [])]) listener(); };
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        gateway = new StreamTunnelGateway();
+        stops = new StreamTunnelStops();
+        listeners = new Map();
+        socket = {
+            connectionState: "SESSION_ESTABLISHED",
+            close: vi.fn(() => { socket.connectionState = "CLOSED"; }),
+            connect: vi.fn(() => { socket.connectionState = "RESUMING"; }),
+        };
+        events = {
+            subscribe: (name, listener) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(listener); },
+            unsubscribe: (name, listener) => { listeners.get(name)?.delete(listener); },
+        };
+    });
+
+    afterEach(() => {
+        stops.clear();
+        gateway.cancel();
+        vi.useRealTimers();
+    });
+
+    it("o primeiro clique reconecta preservando a sessão e só envia após RESUMED", async () => {
+        const sessions = new StreamTunnelSessions();
+        const send = vi.fn();
+        const pending = sessions.start("own", async () => {
+            await gateway.prepare(socket, events, true);
+            return { success: true };
+        }, send);
+        expect(socket.close).toHaveBeenCalledWith(true);
+        expect(socket.connect).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(send).not.toHaveBeenCalled();
+        expect(gateway.isPreparing()).toBe(true);
+        emit("CONNECTION_RESUMED");
+        expect(await pending).toMatchObject({ success: true });
+        expect(send).toHaveBeenCalledOnce();
+        expect(gateway.isPreparing()).toBe(false);
+        expect([...listeners.values()].every(set => set.size === 0)).toBe(true);
+    });
+
+    it.each([false, true])("transmitir e assistir compartilham a reconexão; cancelamento da própria: %s", async cancelOwn => {
+        const sessions = new StreamTunnelSessions();
+        const ownSend = vi.fn();
+        const watchSend = vi.fn();
+        const own = sessions.start("own", async () => { await gateway.prepare(socket, events, true); return { success: true }; }, ownSend);
+        const watch = sessions.start("guild:1:2:4", async () => { await gateway.prepare(socket, events, false); return { success: true }; }, watchSend);
+        expect(socket.connect).toHaveBeenCalledOnce();
+        expect(ownSend).not.toHaveBeenCalled();
+        expect(watchSend).not.toHaveBeenCalled();
+        if (cancelOwn) sessions.stop("own");
+        emit("CONNECTION_RESUMED");
+        await Promise.all([own, watch]);
+        expect(ownSend).toHaveBeenCalledTimes(cancelOwn ? 0 : 1);
+        expect(watchSend).toHaveBeenCalledOnce();
+    });
+
+    it("RESUMING ainda aguarda confirmação e CONNECTION_OPEN também libera uma sessão nova", async () => {
+        socket.connectionState = "RESUMING";
+        let ready = false;
+        const pending = gateway.prepare(socket, events, false).then(() => { ready = true; });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(ready).toBe(false);
+        expect(socket.close).not.toHaveBeenCalled();
+        emit("CONNECTION_OPEN");
+        await pending;
+        expect(ready).toBe(true);
+    });
+
+    it("mantém o gateway estabelecido quando o túnel não mudou", async () => {
+        await gateway.prepare(socket, events, false);
+        expect(socket.close).not.toHaveBeenCalled();
+        expect(socket.connect).not.toHaveBeenCalled();
+    });
+
+    it.each(["WILL_RECONNECT", "RESUMING"])("encerra no primeiro clique mesmo com gateway em %s", async state => {
+        socket.connectionState = state;
+        const send = vi.fn();
+        const stopped = stops.request("own", () => gateway.prepare(socket, events, false), send);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(send).not.toHaveBeenCalled();
+        socket.connectionState = "SESSION_ESTABLISHED";
+        stops.retry();
+        emit("CONNECTION_RESUMED");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(send).toHaveBeenCalledOnce();
+        stops.confirm("own");
+        await stopped;
+        stops.retry();
+        expect(send).toHaveBeenCalledOnce();
+        expect(socket.close).not.toHaveBeenCalled();
+        expect(socket.connect).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("reenvia o encerramento perdido ao desligar o túnel até receber STREAM_DELETE", async () => {
+        const send = vi.fn();
+        const stopped = stops.request("own", () => gateway.prepare(socket, events, false), send);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(send).toHaveBeenCalledOnce();
+        stops.retry();
+        expect(send).toHaveBeenCalledTimes(2);
+        stops.confirm("own");
+        await stopped;
+        stops.retry();
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(socket.close).not.toHaveBeenCalled();
+    });
+
+    it("confirmar a própria live não cancela o encerramento da live assistida", async () => {
+        const own = vi.fn();
+        const friend = vi.fn();
+        const pendingOwn = stops.request("own", async () => {}, own);
+        const pendingFriend = stops.request("guild:1:2:4", async () => {}, friend);
+        await vi.advanceTimersByTimeAsync(1);
+        stops.confirm("own");
+        await pendingOwn;
+        stops.retry();
+        expect(own).toHaveBeenCalledOnce();
+        expect(friend).toHaveBeenCalledTimes(2);
+        stops.confirm("guild:1:2:4");
+        await pendingFriend;
+    });
+
+    it("cancelar enquanto prepara não envia uma live nem deixa um encerramento atrasado", async () => {
+        const sessions = new StreamTunnelSessions();
+        const create = vi.fn();
+        const remove = vi.fn();
+        const starting = sessions.start("own", async () => {
+            await gateway.prepare(socket, events, true);
+            return { success: true };
+        }, create);
+        sessions.stop("own");
+        const stopping = stops.request("own", () => gateway.prepare(socket, events, false), remove);
+        await vi.advanceTimersByTimeAsync(1);
+        stops.confirm("own");
+        await stopping;
+        emit("CONNECTION_RESUMED");
+        await starting;
+        await vi.advanceTimersByTimeAsync(1);
+        stops.retry();
+        expect(create).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+    });
+
+    it("falha de preparação e falta de confirmação liberam os pedidos sem reenvio infinito", async () => {
+        const send = vi.fn();
+        await expect(stops.request("own", async () => { throw new Error("gateway indisponível"); }, send)).rejects.toThrow("gateway indisponível");
+        const pending = stops.request("own", async () => {}, send);
+        const rejected = expect(pending).rejects.toThrow("não confirmou o encerramento");
+        await vi.advanceTimersByTimeAsync(30_000);
+        await rejected;
+        stops.retry();
+        expect(send).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("logout ou desativação limpa encerramentos sem reenviá-los ao retornar", async () => {
+        const send = vi.fn();
+        const pending = stops.request("own", () => gateway.prepare(socket, events, false), send);
+        await vi.advanceTimersByTimeAsync(1);
+        stops.clear();
+        await pending;
+        stops.retry();
+        expect(send).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("cancelamento imediato não inicia uma espera de gateway depois de desativar o plugin", async () => {
+        const prepare = vi.fn(() => gateway.prepare(socket, events, false));
+        const send = vi.fn();
+        const pending = stops.request("own", prepare, send);
+        stops.clear();
+        await pending;
+        await vi.advanceTimersByTimeAsync(1);
+        expect(prepare).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+        expect(gateway.isPreparing()).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("aguarda a conexão do gateway que já estava fechado", async () => {
+        socket.connectionState = "CLOSED";
+        const pending = gateway.prepare(socket, events, false);
+        expect(socket.close).not.toHaveBeenCalled();
+        expect(socket.connect).toHaveBeenCalledOnce();
+        emit("CONNECTION_RESUMED");
+        await pending;
+    });
+
+    it("cancelar o pedido durante a reconexão não envia uma live atrasada", async () => {
+        const sessions = new StreamTunnelSessions();
+        const send = vi.fn();
+        const pending = sessions.start("own", async () => { await gateway.prepare(socket, events, true); return { success: true }; }, send);
+        sessions.stop("own");
+        emit("CONNECTION_RESUMED");
+        expect(await pending).toMatchObject({ success: false, suppressed: true });
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it("timeout libera recursos e permite outra tentativa sem enviar o pedido perdido", async () => {
+        const pending = gateway.prepare(socket, events, true);
+        const rejected = expect(pending).rejects.toThrow("não confirmou a reconexão");
+        await vi.advanceTimersByTimeAsync(15_000);
+        await rejected;
+        expect(gateway.isPreparing()).toBe(false);
+        expect([...listeners.values()].every(set => set.size === 0)).toBe(true);
+        const retry = gateway.prepare(socket, events, false);
+        emit("CONNECTION_RESUMED");
+        await retry;
+    });
+
+    it("desativar o plugin cancela a espera do gateway e remove listeners e timeout", async () => {
+        const sessions = new StreamTunnelSessions();
+        const send = vi.fn();
+        const pending = sessions.start("own", async () => { await gateway.prepare(socket, events, true); return { success: true }; }, send);
+        sessions.clear();
+        gateway.cancel();
+        expect(await pending).toMatchObject({ success: false, suppressed: true });
+        expect(send).not.toHaveBeenCalled();
+        expect(gateway.isPreparing()).toBe(false);
+        expect([...listeners.values()].every(set => set.size === 0)).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+});
+
+describe("ciclo automático do túnel Windows", () => {
+    let restoreHost: () => void;
+    let root: string;
+    let instance: PluginVpnController;
+    let inspection: windows.WireSockInspection;
+    let automaticStreamTunnel: boolean;
+    const relaunch = vi.fn();
+
+    beforeEach(async () => {
+        restoreHost = forcePluginHost("win32");
+        vi.useFakeTimers();
+        automaticStreamTunnel = true;
+        root = fs.mkdtempSync(path.join(os.tmpdir(), "golive-stream-tunnel-"));
+        const profile = path.join(root, "source.conf");
+        fs.writeFileSync(profile, CONFIG);
+        inspection = { active: true, owned: true, reliable: true, origin: "plugin", services: ["wiresock-client-service"], processIds: [4242], managedServices: [], managedProcessIds: [], reason: null };
+        vi.spyOn(windows, "inspectWireSock").mockImplementation(() => inspection);
+        vi.spyOn(windows, "inspectWireSockUntilReliableAsync").mockImplementation(async () => inspection);
+        vi.spyOn(windows, "diagnoseWindowsNetwork").mockResolvedValue({ ok: true, detail: "fixture" } as never);
+        vi.spyOn(proton, "findProtonConfgenExe").mockImplementation(() => { throw new Error("fixture sem probe"); });
+        vi.spyOn(windows, "ensureStreamTunnelControl").mockReturnValue(true);
+        vi.spyOn(windows, "stopOwnedWireSock").mockImplementation(async () => {
+            inspection = { ...inspection, active: false, owned: false, services: [], processIds: [] };
+            return { stopped: true, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false };
+        });
+        vi.spyOn(windows, "startWireSockService").mockImplementation(async (configPath, _raw, apps) => {
+            inspection = { ...inspection, active: true, owned: true };
+            return { configPath, executable: "fixture.exe", allowedApps: apps.join(", ") };
+        });
+        instance = new PluginVpnController({
+            dataDir: root,
+            guiDataDir: path.join(root, "gui"),
+            readSettings: () => ({ mode: "custom", customConfigPath: profile, automaticStreamTunnel }),
+            isEnabled: () => true,
+            log: vi.fn(),
+            requestRelaunch: relaunch,
+        });
+        fs.writeFileSync(instance.paths.ownerPath, JSON.stringify({ kind: VPN_OWNER_KIND, pid: process.pid, generation: 1, profilePath: instance.paths.profilePath, configPath: instance.paths.serviceConfigPath, restarting: false, createdAt: Date.now() }));
+        await instance.initialize();
+        await instance.prepareStreamTunnel();
+    });
+
+    afterEach(async () => {
+        await instance.shutdown(false);
+        vi.clearAllTimers();
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        relaunch.mockReset();
+        restoreHost();
+        expect(path.basename(root)).toMatch(/^golive-stream-tunnel-/);
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it("pausa só o túnel próprio e retoma para a próxima live sem relançar o Discord", async () => {
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true });
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+        expect(instance.getStatus(inspection)).toMatchObject({ active: false, streamTunnelPaused: true });
+        expect(windows.stopOwnedWireSock).toHaveBeenCalledTimes(1);
+        expect(windows.stopOwnedWireSock).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(Function), expect.objectContaining({ owned: true }), { manual: false, serviceOnly: true });
+        await instance.pauseStreamTunnel(KEY);
+        expect(windows.stopOwnedWireSock).toHaveBeenCalledTimes(1);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(windows.startWireSockService).toHaveBeenCalledTimes(1);
+        expect(windows.startWireSockService).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(String), expect.any(Array), expect.any(Function), { preferExisting: true });
+        expect(instance.getStatus(inspection)).toMatchObject({ active: true, streamTunnelPaused: false });
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("informa ao renderer quando é necessário retomar o gateway", async () => {
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, tunnelStarted: false });
+        await instance.pauseStreamTunnel(KEY);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, tunnelStarted: true });
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("inicia automaticamente após reabrir o Discord com a VPN desligada", async () => {
+        await instance.shutdown(false);
+        instance = new PluginVpnController({
+            dataDir: root,
+            guiDataDir: path.join(root, "gui"),
+            readSettings: () => ({ mode: "custom", customConfigPath: path.join(root, "source.conf"), automaticStreamTunnel }),
+            isEnabled: () => true,
+            log: vi.fn(),
+            requestRelaunch: relaunch,
+        });
+        await instance.initialize();
+        expect(instance.getStatus(inspection).state).toBe("inactive");
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(windows.startWireSockService).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(String), expect.any(Array), expect.any(Function), { preferExisting: true });
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("Restaurar rede cancela a preparação pendente, mas uma nova live inicia a VPN automaticamente", async () => {
+        const pending = instance.prepareStreamTunnel();
+        const restore = instance.restoreNetwork();
+        expect(await pending).toMatchObject({ success: false, suppressed: true });
+        await restore;
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("mantém a ativação automática desligada quando a opção foi desmarcada", async () => {
+        await instance.shutdown(false);
+        automaticStreamTunnel = false;
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, suppressed: true });
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+    });
+
+    it("prepara a permissão de pausa também na primeira ativação automática", async () => {
+        await instance.shutdown(false);
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(Function));
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+    });
+
+    it("preserva VPN externa, inspeção desconhecida e configuração desligada", async () => {
+        inspection = { ...inspection, owned: false, origin: "external" };
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false });
+        await instance.pauseStreamTunnel(KEY);
+        inspection = { ...inspection, reliable: false };
+        await instance.pauseStreamTunnel(KEY);
+        automaticStreamTunnel = false;
+        await instance.pauseStreamTunnel(KEY);
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+    });
+
+    it("uma nova solicitação de live invalida uma pausa ainda na fila", async () => {
+        const pause = instance.pauseStreamTunnel(KEY);
+        const prepare = instance.prepareStreamTunnel();
+        await Promise.all([pause, prepare]);
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+    });
+
+    it("não leva a automação Windows para o namespace Linux", async () => {
+        const restoreWindows = forcePluginHost("linux");
+        try {
+            expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, suppressed: true });
+            expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, suppressed: true });
+            expect(windows.startWireSockService).not.toHaveBeenCalled();
+            expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+        } finally {
+            restoreWindows();
+        }
+    });
+
+    it("retoma quando uma nova live é solicitada enquanto a pausa anterior termina", async () => {
+        let finishPause!: () => void;
+        vi.mocked(windows.stopOwnedWireSock).mockImplementationOnce(() => new Promise(resolve => {
+            finishPause = () => {
+                inspection = { ...inspection, active: false, owned: false, services: [], processIds: [] };
+                resolve({ stopped: true, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false });
+            };
+        }));
+        const pause = instance.pauseStreamTunnel(KEY);
+        await vi.waitFor(() => expect(finishPause).toBeTypeOf("function"));
+        const prepare = instance.prepareStreamTunnel();
+        finishPause();
+        expect(await pause).toMatchObject({ success: true });
+        expect(await prepare).toMatchObject({ success: true, state: "active" });
+        expect(instance.getStatus(inspection).streamTunnelPaused).toBe(false);
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("falha de parada não autoriza uma retomada automática posterior", async () => {
+        vi.mocked(windows.stopOwnedWireSock).mockResolvedValueOnce({ stopped: false, servicesResidual: ["wiresock-client-service"], processResidual: [4242], networkLockReset: false, dnsCleared: false, dnsFlushed: false, error: "fixture: parada falhou" });
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: false });
+        expect(instance.getStatus(inspection).streamTunnelPaused).toBe(false);
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+    });
+});

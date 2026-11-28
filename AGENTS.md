@@ -14,6 +14,10 @@
 
 A arquitetura atual da GUI Windows/Linux é **WireGuard por aplicativo**: todo o tráfego do Discord usa o túnel, o restante do computador mantém sua rede normal e o `app.asar` permanece vanilla. Proxy/PAC, Tor e injeção são caminhos legados ainda presentes no repositório. Não aplicar as premissas de mídia direta do legado ao WireGuard; não presumir paridade de macOS, plugin e standalone com a GUI.
 
+No plugin Windows deste fork, `automaticStreamTunnel` vem ligado por padrão e respeita a escolha explícita de desligá-lo: inicia o túnel próprio antes de transmitir (`STREAM_CREATE`) ou assistir (`STREAM_WATCH`), inclusive após reabrir o Discord, usando a configuração salva sem ativação manual no painel. Pausa após todas as conexões de live solicitadas ficarem prontas, sem relançar o Discord. Essa troca é uma exceção ao transporte contínuo; não é split-tunnel exclusivo de vídeo e não se aplica à GUI ou ao Linux.
+
+Quando a preparação inicia o túnel, o renderer retoma o gateway preservando a sessão e aguarda `CONNECTION_RESUMED`/`CONNECTION_OPEN` antes de enviar a solicitação da live. Serviço WireSock em execução e esperas fixas não substituem essa confirmação; probes continuam apenas diagnósticos.
+
 | Área | Onde começar |
 | --- | --- |
 | GUI Electron/TypeScript/Vite | `golive-gui/package.json`, `golive-gui/electron/main.ts` |

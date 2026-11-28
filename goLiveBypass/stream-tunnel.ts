@@ -1,0 +1,232 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Vendicated and contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { VpnOperationResult } from "./vpn-types";
+
+export interface StreamGatewaySocket {
+    connectionState: string;
+    close(preserveSession: boolean): void;
+    connect(): unknown;
+}
+
+type GatewayReadyEvent = "CONNECTION_OPEN" | "CONNECTION_RESUMED";
+
+export interface StreamGatewayEvents {
+    subscribe(event: GatewayReadyEvent, listener: () => void): void;
+    unsubscribe(event: GatewayReadyEvent, listener: () => void): void;
+}
+
+export class StreamTunnelGateway {
+    private pending: Promise<void> | null = null;
+    private cancelPending: (() => void) | null = null;
+
+    public isPreparing(): boolean {
+        return this.pending !== null;
+    }
+
+    public prepare(socket: StreamGatewaySocket, events: StreamGatewayEvents, tunnelStarted: boolean): Promise<void> {
+        if (this.pending) return this.pending;
+        if (!tunnelStarted && socket.connectionState === "SESSION_ESTABLISHED") return Promise.resolve();
+        const pending = new Promise<void>((resolve, reject) => {
+            let finished = false;
+            const finish = (error?: Error) => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                events.unsubscribe("CONNECTION_OPEN", ready);
+                events.unsubscribe("CONNECTION_RESUMED", ready);
+                this.cancelPending = null;
+                if (error) reject(error);
+                else resolve();
+            };
+            const ready = () => finish();
+            const timer = setTimeout(() => finish(new Error("O gateway do Discord não confirmou a reconexão para iniciar a live.")), 15_000);
+            this.cancelPending = () => finish(new Error("Preparação da live cancelada."));
+            try {
+                events.subscribe("CONNECTION_OPEN", ready);
+                events.subscribe("CONNECTION_RESUMED", ready);
+                if (tunnelStarted) socket.close(true);
+                if (tunnelStarted || socket.connectionState === "CLOSED") socket.connect();
+            } catch (error) {
+                finish(error instanceof Error ? error : new Error(String(error)));
+            }
+        });
+        this.pending = pending;
+        const clear = () => { if (this.pending === pending) this.pending = null; };
+        void pending.then(clear, clear);
+        return pending;
+    }
+
+    public cancel(): void {
+        this.cancelPending?.();
+    }
+}
+
+export class StreamTunnelStops {
+    private readonly pending = new Map<string, { sent: boolean; send: () => void; finish: (error?: Error) => void }>();
+
+    public request(key: string, prepare: () => Promise<void>, send: () => void): Promise<void> {
+        this.confirm(key);
+        return new Promise<void>((resolve, reject) => {
+            const finish = (error?: Error) => {
+                if (this.pending.get(key) !== request) return;
+                this.pending.delete(key);
+                clearTimeout(timer);
+                if (error) reject(error);
+                else resolve();
+            };
+            const request = { sent: false, send, finish };
+            const timer = setTimeout(() => finish(new Error("O Discord não confirmou o encerramento da live.")), 30_000);
+            this.pending.set(key, request);
+            void Promise.resolve().then(() => {
+                if (this.pending.get(key) === request) return prepare();
+            }).then(() => {
+                if (this.pending.get(key) !== request) return;
+                request.sent = true;
+                send();
+            }).catch(error => finish(error instanceof Error ? error : new Error(String(error))));
+        });
+    }
+
+    public retry(): void {
+        for (const request of this.pending.values()) {
+            if (!request.sent) continue;
+            try {
+                request.send();
+            } catch (error) {
+                request.finish(error instanceof Error ? error : new Error(String(error)));
+            }
+        }
+    }
+
+    public confirm(key: string): boolean {
+        const request = this.pending.get(key);
+        if (!request) return false;
+        request.finish();
+        return true;
+    }
+
+    public clear(): void {
+        for (const request of this.pending.values()) request.finish();
+    }
+}
+
+export interface OwnStreamConnection {
+    key: string;
+    connected: boolean;
+}
+
+export function ownStreamConnection(activeStream: unknown, userId: unknown, connections: unknown): OwnStreamConnection | null {
+    if (activeStream === null || activeStream === false) return { key: "", connected: false };
+    if (!activeStream || typeof activeStream !== "object" || typeof userId !== "string"
+        || !connections || typeof connections !== "object") return null;
+    const stream = activeStream as Record<string, unknown>;
+    if (stream.ownerId !== userId) return null;
+    const entries = Object.entries(connections).filter(([key]) => {
+        const parts = key.split(":");
+        return parts.at(-1) === userId && parts.at(-2) === stream.channelId;
+    });
+    if (entries.length !== 1) return null;
+    const [key, connection] = entries[0];
+    if (!connection || typeof connection !== "object") return null;
+    const { state } = connection as { state?: unknown };
+    if (typeof state !== "string") return null;
+    return { key, connected: state === "RTC_CONNECTED" };
+}
+
+export class StreamTunnelObserver {
+    private key = "";
+    private connectedSince: number | null = null;
+    private requested = false;
+
+    public observe(sample: OwnStreamConnection | null, now: number): string | null {
+        if (sample === null) {
+            this.connectedSince = null;
+            return null;
+        }
+        if (sample?.key !== this.key) {
+            this.key = sample?.key ?? "";
+            this.connectedSince = null;
+            this.requested = false;
+        }
+        if (!sample?.connected) {
+            this.connectedSince = null;
+            return null;
+        }
+        this.connectedSince ??= now;
+        if (this.requested || now - this.connectedSince < 5_000) return null;
+        this.requested = true;
+        return this.key;
+    }
+}
+
+type StreamTunnelResult = Pick<VpnOperationResult, "success" | "suppressed" | "error">;
+
+export class StreamTunnelSessions {
+    private readonly requests = new Map<string, { sent: boolean }>();
+    private observer = new StreamTunnelObserver();
+    private cancelledWatchKey: string | null = null;
+
+    public async start(key: string, prepare: () => Promise<StreamTunnelResult>, send: () => void): Promise<StreamTunnelResult> {
+        if (this.requests.get(key)?.sent) {
+            send();
+            return { success: true };
+        }
+        const request = { sent: false };
+        this.requests.set(key, request);
+        this.cancelledWatchKey = null;
+        this.resetObservation();
+        try {
+            const result = await prepare();
+            if (this.requests.get(key) !== request) return { success: false, suppressed: true };
+            if (!result.success) {
+                this.stop(key);
+                return result;
+            }
+            request.sent = true;
+            send();
+            return result;
+        } catch (error) {
+            if (this.requests.get(key) !== request) return { success: false, suppressed: true };
+            this.stop(key);
+            throw error;
+        }
+    }
+
+    public observe(activeStream: unknown, userId: unknown, connections: unknown, now: number): string | null {
+        if (activeStream === undefined || !connections || typeof connections !== "object") return this.observer.observe(null, now);
+        const own = ownStreamConnection(activeStream, userId, connections);
+        const samples: Array<OwnStreamConnection | null> = [];
+        if (this.requests.has("own") || own?.key) samples.push(own);
+        for (const key of this.requests.keys()) {
+            if (key === "own") continue;
+            const connection = (connections as Record<string, { state?: unknown }>)[key];
+            samples.push({ key, connected: connection?.state === "RTC_CONNECTED" });
+        }
+        const cancelled = samples.length === 0 && own?.key === "" ? this.cancelledWatchKey : null;
+        const key = samples.find(sample => sample?.key)?.key ?? cancelled ?? "";
+        const connected = samples.length > 0
+            && samples.every(sample => sample?.connected)
+            && [...this.requests.values()].every(request => request.sent);
+        if (own?.connected && !this.requests.has("own")) this.requests.set("own", { sent: true });
+        return this.observer.observe({ key, connected: connected || cancelled !== null }, now);
+    }
+
+    public stop(key: string): void {
+        if (this.requests.delete(key) && key !== "own") this.cancelledWatchKey = key;
+        this.resetObservation();
+    }
+
+    public resetObservation(): void {
+        this.observer = new StreamTunnelObserver();
+    }
+
+    public clear(): void {
+        this.requests.clear();
+        this.cancelledWatchKey = null;
+        this.resetObservation();
+    }
+}

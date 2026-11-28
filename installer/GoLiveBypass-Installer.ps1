@@ -81,6 +81,7 @@ $PluginFiles = @(
     'goLiveBypass/update-security.ts',
     'goLiveBypass/proton-manual-selection.ts',
     'goLiveBypass/stability.ts',
+    'goLiveBypass/stream-tunnel.ts',
     'goLiveBypass/vpn-controller.ts',
     'goLiveBypass/vpn-proton.ts',
     'goLiveBypass/vpn-types.ts',

@@ -45,6 +45,7 @@ export function protonUsernamesMatch(expected: string, actual: string): boolean 
 }
 
 export interface VpnSettings {
+    automaticStreamTunnel?: boolean;
     mode: VpnMode;
     customConfigPath: string;
     protonUsername: string;
@@ -94,6 +95,7 @@ export interface VpnRouteInfo {
 }
 
 export interface VpnStatus {
+    streamTunnelPaused?: boolean;
     state: VpnState;
     platform: VpnPlatform;
     architecture: string;
@@ -123,6 +125,8 @@ export type VpnOperationCode =
     | "AUTHORIZATION_TIMEOUT";
 
 export interface VpnOperationResult {
+    /** O renderer deve retomar o gateway antes de enviar o pedido da live. */
+    tunnelStarted?: boolean;
     success: boolean;
     state: VpnState;
     code?: VpnOperationCode;
@@ -138,6 +142,7 @@ export interface WireGuardConfigValidation {
 }
 
 export const DEFAULT_VPN_SETTINGS: Readonly<VpnSettings> = Object.freeze({
+    automaticStreamTunnel: true,
     mode: "proton",
     customConfigPath: "",
     protonUsername: "",
@@ -161,6 +166,7 @@ export function normalizeVpnSettings(raw: unknown): VpnSettings {
         .join(",");
 
     return {
+        automaticStreamTunnel: value.automaticStreamTunnel !== false,
         mode,
         customConfigPath: text("customConfigPath", 2048),
         protonUsername: text("protonUsername", 320),

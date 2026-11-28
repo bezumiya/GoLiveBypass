@@ -21,7 +21,7 @@ import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { findStoreLazy } from "@webpack";
 import * as WebpackCommon from "@webpack/common";
-import { closeModal as closeDiscordModal, Constants, MaskedLink, Modal, openModal, React, RestAPI, SearchableSelect, TextArea, TextInput, useEffect, UserStore, useState } from "@webpack/common";
+import { closeModal as closeDiscordModal, Constants, FluxDispatcher, MaskedLink, Modal, openModal, React, RestAPI, SearchableSelect, TextArea, TextInput, useEffect, UserStore, useState } from "@webpack/common";
 
 import {
     formatProtonRoutePing,
@@ -48,6 +48,7 @@ import {
     type StreamObservation,
     type StreamObservationStatus,
 } from "./stability";
+import { StreamTunnelGateway, StreamTunnelSessions, StreamTunnelStops, type StreamGatewaySocket } from "./stream-tunnel";
 import { formatVpnRouteSummary, protonUsernamesMatch, safeDiagnosticDetail, vpnRouteStateLabel, type VpnPlatform, type VpnRouteInfo, type VpnState } from "./vpn-types";
 
 type PluginUpdateChannel = "stable" | "beta";
@@ -172,6 +173,7 @@ const ApexExperimentStore: ApexExperiments & DiagnosticStore = findStoreLazy("Ap
 const ApplicationStreamingStore: DiagnosticStore = findStoreLazy("ApplicationStreamingStore");
 const StreamRTCConnectionStore: DiagnosticStore = findStoreLazy("StreamRTCConnectionStore");
 const RTCConnectionStore: DiagnosticStore = findStoreLazy("RTCConnectionStore");
+const GatewayConnectionStore: { getSocket(): StreamGatewaySocket } = findStoreLazy("GatewayConnectionStore");
 
 const VIDEO_GUARD = "2026-08-video-guard";
 
@@ -189,6 +191,10 @@ const STREAM_KEYS: "streamRegion"[] = ["streamRegion"];
 
 let original: RegionStore | undefined;
 let streamClaimTimer: ReturnType<typeof setInterval> | null = null;
+let streamTunnelTimer: ReturnType<typeof setInterval> | null = null;
+const streamTunnelSessions = new StreamTunnelSessions();
+const streamTunnelGateway = new StreamTunnelGateway();
+const streamTunnelStops = new StreamTunnelStops();
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let lastNotifiedPendingVersion: string | null = null;
 let lastNotifiedUpdateErrorKey: string | null = null;
@@ -2070,6 +2076,12 @@ function PluginUpdateSettings() {
 }
 
 const settings = definePluginSettings({
+    automaticStreamTunnel: {
+        type: OptionType.BOOLEAN,
+        description: "Túnel automático para lives (Windows): inicia a VPN automaticamente ao transmitir ou assistir a uma live e desliga 5 s após as conexões ficarem prontas, sem reiniciar o Discord. Usa a configuração salva; a primeira preparação pode pedir permissão do Windows para controlar o serviço.",
+        hidden: () => IS_WEB || !navigator.platform.startsWith("Win"),
+        default: true
+    },
     voiceRegion: {
         type: OptionType.COMPONENT,
         component: VoiceRegionPicker,
@@ -2160,6 +2172,7 @@ const settings = definePluginSettings({
 });
 
 interface PluginVpnStatus {
+    streamTunnelPaused?: boolean;
     state: VpnState | string;
     managedConflict?: boolean;
     platform?: VpnPlatform | string;
@@ -2183,7 +2196,7 @@ interface PluginVpnStatus {
 }
 
 function VpnPanel() {
-    const { vpnMode, customConfigPath, protonCountry, protonFreeOnly, protonAutoPing } = settings.use(["vpnMode", "customConfigPath", "protonCountry", "protonFreeOnly", "protonAutoPing"]);
+    const { vpnMode, customConfigPath, protonCountry, protonFreeOnly, protonAutoPing, automaticStreamTunnel } = settings.use(["vpnMode", "customConfigPath", "protonCountry", "protonFreeOnly", "protonAutoPing", "automaticStreamTunnel"]);
     const customMode = vpnMode === "custom";
     const [status, setStatus] = useState<PluginVpnStatus | null>(null);
     const [username, setUsername] = useState("");
@@ -2459,6 +2472,11 @@ function VpnPanel() {
     return (
         <section aria-label="Painel de controle da VPN do GoLiveBypass">
             <Paragraph><strong>VPN do plugin</strong> — {statusLabel} ({platformLabel})</Paragraph>
+            {status?.streamTunnelPaused && (
+                <Paragraph>{automaticStreamTunnel
+                    ? "Túnel pausado automaticamente. O Discord usa a conexão direta; o túnel será retomado antes de transmitir ou assistir a outra live."
+                    : "Túnel pausado. O Discord usa a conexão direta; ative a VPN no painel para voltar ao túnel."}</Paragraph>
+            )}
             {isAuthorizing && status?.platform === "linux" && (
                 <Paragraph role="status" aria-live="assertive" aria-busy="true">
                     <strong>Autorização necessária:</strong> Uma janela do sistema solicitará a senha administrativa. Informe a senha do sistema, não a senha da conta Proton.
@@ -2861,6 +2879,83 @@ function pollStreamClaim() {
     }
 }
 
+function pollStreamTunnel() {
+    try {
+        if (settings.store.automaticStreamTunnel === false || typeof Native?.pauseStreamTunnel !== "function") {
+            streamTunnelSessions.resetObservation();
+            return;
+        }
+        const active = readStore(ApplicationStreamingStore, "getCurrentUserActiveStream");
+        const connections = readStore(StreamRTCConnectionStore, "getRTCConnections");
+        if (streamTunnelGateway.isPreparing()) {
+            streamTunnelSessions.resetObservation();
+            return;
+        }
+        const key = streamTunnelSessions.observe(
+            active.known ? active.value : undefined,
+            UserStore.getCurrentUser()?.id,
+            connections.known ? connections.value : undefined,
+            Date.now()
+        );
+        if (!key) return;
+        const generation = pluginLifecycleGeneration;
+        void Native.pauseStreamTunnel(key).then(result => {
+            if (generation !== pluginLifecycleGeneration || result.success || result.suppressed) return;
+            showToast(result.error || "Não consegui pausar o túnel da live. Confira o painel VPN.", "failure");
+        }).catch(error => recordRendererError("Falha ao pausar o túnel da live", error));
+    } catch (error) {
+        recordRendererError("Falha ao observar a live para o túnel automático", error);
+    }
+}
+
+function requestStreamWithTunnel(key: string, send: () => void) {
+    streamTunnelStops.confirm(key);
+    if (settings.store.automaticStreamTunnel === false || typeof Native?.prepareStreamTunnel !== "function") return send();
+    const generation = pluginLifecycleGeneration;
+    void streamTunnelSessions.start(key, async () => {
+        const result = await Native.prepareStreamTunnel();
+        if (!result.success || result.suppressed || generation !== pluginLifecycleGeneration) return result;
+        record(`stream.gateway | aguardando sessão do Discord | tunnel_started=${result.tunnelStarted === true}`);
+        await streamTunnelGateway.prepare(GatewayConnectionStore.getSocket(), FluxDispatcher, result.tunnelStarted === true);
+        record("stream.gateway | sessão confirmada; liberando pedido da live");
+        return result;
+    }, send).then(result => {
+        if (generation !== pluginLifecycleGeneration || result.success || result.suppressed) return;
+        showToast(result.error || "Não consegui preparar o túnel para a live.", "failure");
+    }).catch(error => {
+        if (generation !== pluginLifecycleGeneration) return;
+        recordRendererError("Falha ao preparar o túnel da live", error);
+        showToast("Não consegui preparar o túnel para a live. Confira o painel VPN.", "failure");
+    });
+}
+
+function streamTunnelSessionKey(key: string): string {
+    return key.split(":").at(-1) === UserStore.getCurrentUser()?.id ? "own" : key;
+}
+
+function stopStreamTunnelSession(event: { streamKey?: string }) {
+    if (event.streamKey) streamTunnelSessions.stop(streamTunnelSessionKey(event.streamKey));
+}
+
+function stopStreamWithTunnel(key: string, send: () => void) {
+    if (IS_WEB || !navigator.platform.startsWith("Win") || settings.store.automaticStreamTunnel === false || typeof Native?.prepareStreamTunnel !== "function") {
+        const { connectionState } = GatewayConnectionStore.getSocket();
+        if (connectionState === "SESSION_ESTABLISHED" || connectionState === "RESUMING") send();
+        return;
+    }
+    stopStreamTunnelSession({ streamKey: key });
+    const generation = pluginLifecycleGeneration;
+    record("stream.stop | aguardando gateway para encerrar a live");
+    void streamTunnelStops.request(streamTunnelSessionKey(key),
+        () => streamTunnelGateway.prepare(GatewayConnectionStore.getSocket(), FluxDispatcher, false),
+        () => { record("stream.stop | enviando encerramento da live"); send(); }
+    ).catch(error => {
+        if (generation !== pluginLifecycleGeneration) return;
+        recordRendererError("Falha ao encerrar a live", error);
+        showToast("O Discord não confirmou o encerramento da live. Confira os logs do GoLiveBypass.", "failure");
+    });
+}
+
 function startStreamClaimWatch() {
     if (streamClaimTimer !== null) return;
     streamClaimState = initialStreamClaimState();
@@ -2871,9 +2966,15 @@ function startStreamClaimWatch() {
     lastSelectedStreamRegion = null;
     pollStreamClaim();
     streamClaimTimer = setInterval(pollStreamClaim, 5_000);
+    streamTunnelTimer = setInterval(pollStreamTunnel, 1_000);
 }
 
 function stopStreamClaimWatch() {
+    if (streamTunnelTimer !== null) clearInterval(streamTunnelTimer);
+    streamTunnelTimer = null;
+    streamTunnelSessions.clear();
+    streamTunnelStops.clear();
+    streamTunnelGateway.cancel();
     if (streamClaimTimer !== null) clearInterval(streamClaimTimer);
     streamClaimTimer = null;
     streamClaimState = initialStreamClaimState();
@@ -3121,12 +3222,42 @@ export default definePlugin({
         },
         {
             find: ".STREAM_CREATE,{type:",
+            replacement: [
+                {
+                    match: /(?<=\.STREAM_CREATE,\{.{0,80}?preferred_region:)\i/,
+                    replace: "$self.pickStreamRegion($&)"
+                },
+                {
+                    match: /this\.send\((\i)\.STREAM_CREATE,(\{type:[^{}]+\})\)/,
+                    replace: "$self.startStreamWithTunnel(()=>this.send($1.STREAM_CREATE,$2))"
+                }
+            ]
+        },
+        {
+            find: ".STREAM_WATCH,{stream_key:",
             replacement: {
-                match: /(?<=\.STREAM_CREATE,\{.{0,80}?preferred_region:)\i/,
-                replace: "$self.pickStreamRegion($&)"
+                match: /this\.send\((\i)\.STREAM_WATCH,(\{stream_key:(\i)[^{}]*\})\)/,
+                replace: "$self.watchStreamWithTunnel($3,()=>this.send($1.STREAM_WATCH,$2))"
+            }
+        },
+        {
+            find: '"GatewayConnectionStore"',
+            replacement: {
+                match: /(\i)\.isSessionEstablished\(\)&&\1\.streamDelete\((\i)\)/,
+                replace: "$self.stopStreamWithTunnel($2,()=>$1.streamDelete($2))"
             }
         }
     ],
+
+    startStreamWithTunnel(send: () => void) {
+        return requestStreamWithTunnel("own", send);
+    },
+
+    watchStreamWithTunnel(key: string, send: () => void) {
+        return requestStreamWithTunnel(key, send);
+    },
+
+    stopStreamWithTunnel,
 
     pickStreamRegion(fallback: string | null) {
         const region = settings.store.streamRegion;
@@ -3148,11 +3279,26 @@ export default definePlugin({
     ],
 
     flux: {
+        STREAM_STOP: stopStreamTunnelSession,
+        STREAM_DELETE(event: { streamKey?: string; unavailable?: boolean }) {
+            stopStreamTunnelSession(event);
+            if (!event.streamKey || event.unavailable) return;
+            if (streamTunnelStops.confirm(streamTunnelSessionKey(event.streamKey)))
+                record("stream.stop | encerramento confirmado pelo Discord");
+        },
         CONNECTION_OPEN() {
+            streamTunnelStops.retry();
             reportSession();
         },
 
+        CONNECTION_RESUMED() {
+            streamTunnelStops.retry();
+        },
+
         LOGOUT() {
+            streamTunnelSessions.clear();
+            streamTunnelStops.clear();
+            streamTunnelGateway.cancel();
             record("voce saiu da conta; a VPN do plugin permanece isolada e nao troca a rota automaticamente");
         }
     },

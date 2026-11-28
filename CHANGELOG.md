@@ -73,6 +73,20 @@ Versão estável que consolida a `2.0.21-beta-1` e a `2.0.21-beta-2`, sem mudan�
 
   **Lacuna conhecida:** no teste de velocidade com o túnel ativo, o arquivo da janela fica no disco durante a medição, até a reativação terminar.
 
+### Adicionado
+
+- **Plugin Windows: túnel automático para iniciar e assistir a lives, ligado por padrão neste fork.** Usando a configuração salva, o plugin inicia o túnel antes de `STREAM_CREATE` e `STREAM_WATCH`, espera cinco segundos com todas as conexões RTC solicitadas prontas e pausa somente o túnel que controla, sem reiniciar o Discord. O Discord inteiro passa à conexão direta e permanece assim entre lives. A primeira preparação pode pedir UAC para conceder somente ao usuário atual consulta/início/parada do serviço WireSock; as trocas seguintes reutilizam o serviço configurado sem elevação. A opção continua disponível e preserva quem a desligou explicitamente. Restaurar a rede ou desativar o plugin cancela preparações em andamento; uma nova solicitação de live inicia outro ciclo. Em teste real no Windows em 28/11/2026, a média do ping da call caiu de 235,4 ms para 4,3 ms e a live continuou enviando mídia com um receptor após a pausa. Não é roteamento exclusivo do vídeo. GUI, standalone, Linux e macOS mantêm o comportamento atual.
+
+### Corrigido
+
+- **Encerramento da live durante a reconexão após pausar o túnel.** O plugin intercepta o pedido antes da guarda do Discord que o descartava sem gateway estabelecido. Aguarda a sessão e mantém o encerramento pendente até `STREAM_DELETE`, reenviando após `CONNECTION_RESUMED` ou `CONNECTION_OPEN` se a confirmação ainda não chegou. Encerrar não ativa a VPN nem força reconexão com mídia ativa. Uma nova solicitação para a mesma live, logout ou desativação cancela reenvios antigos; a espera é limitada a 30 segundos. Coberto por testes; o usuário confirmou o encerramento no Discord real em 28/11/2026. GUI, standalone, Linux e macOS mantêm o comportamento anterior quando o túnel automático está desativado ou indisponível.
+
+- **Erro 2001 no primeiro clique após iniciar ou retomar o túnel.** Nos logs reais, o pedido da live saía antes de o WebSocket do gateway fechar com código 1006 e retomar a sessão; o servidor não criava a conexão RTC. A preparação agora reconecta o gateway preservando a sessão e aguarda `CONNECTION_RESUMED` ou `CONNECTION_OPEN` antes de enviar `STREAM_CREATE` ou `STREAM_WATCH`. Isso substitui a espera fixa de dois segundos, que não resolveu o caso. Transmitir e assistir compartilham a mesma reconexão pendente; cancelamento e timeout não enviam pedidos atrasados. Não usa probes ou geolocalização como condição de ativação. O fluxo foi coberto por testes; o usuário confirmou a inicialização da live no Discord real em 28/11/2026.
+
+- **Iniciar uma live com o túnel desligado, inclusive após reabrir o Discord.** A preparação agora inicia a VPN com a conta/perfil salvos e configura automaticamente o controle de pausa, em vez de exigir "Ative a VPN no painel". Reutiliza o serviço já preparado e só solicita elevação para configurá-lo quando necessário. Vale também para assistir a lives; não reinicia o Discord e preserva recursos externos e o cancelamento de ações pendentes.
+
+- **Entrar na live de outra pessoa depois de o túnel pausar a própria transmissão.** O pedido de assistir agora aguarda a retomada da VPN, mesmo com uma live própria em andamento. A pausa aguarda também as novas conexões assistidas; cancelar uma entrada impede seu envio atrasado e permite voltar à rede direta. Reconexões da mesma sessão não iniciam outro ciclo. A coordenação cobre transmitir e assistir simultaneamente, múltiplas lives assistidas e início da própria live enquanto já assiste a outra. Esses cenários foram validados por testes; a recepção simultânea em um Discord real ainda precisa de confirmação.
+
 ## [2.0.20-beta-1] - 2026-11-27
 
 ### Adicionado
