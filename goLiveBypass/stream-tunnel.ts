@@ -157,7 +157,7 @@ export class StreamTunnelObserver {
             return null;
         }
         this.connectedSince ??= now;
-        if (this.requested || now - this.connectedSince < 5_000) return null;
+        if (this.requested || now - this.connectedSince < 1_000) return null;
         this.requested = true;
         return this.key;
     }

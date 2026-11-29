@@ -2080,7 +2080,7 @@ function PluginUpdateSettings() {
 const settings = definePluginSettings({
     automaticStreamTunnel: {
         type: OptionType.BOOLEAN,
-        description: "Túnel automático para lives (Windows): inicia a VPN automaticamente ao transmitir ou assistir a uma live e desliga 5 s após as conexões ficarem prontas, sem reiniciar o Discord. Usa a configuração salva; a primeira preparação pode pedir permissão do Windows para controlar o serviço.",
+        description: "Túnel automático para lives (Windows): inicia a VPN automaticamente ao transmitir ou assistir a uma live e solicita o desligamento após 1 s com as conexões prontas, sem reiniciar o Discord. Usa a configuração salva; a primeira preparação pode pedir permissão do Windows para controlar o serviço.",
         hidden: () => IS_WEB || !navigator.platform.startsWith("Win"),
         default: true
     },

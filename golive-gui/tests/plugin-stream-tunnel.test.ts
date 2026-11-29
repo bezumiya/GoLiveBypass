@@ -105,21 +105,33 @@ describe("identificação da live própria", () => {
         expect(ownStreamConnection(null, "3", {})).toEqual({ key: "", connected: false });
     });
 
-    it("aguarda cinco segundos contínuos e pausa só uma vez, inclusive após reconectar", () => {
+    it("reinicia a margem de um segundo se a leitura da conexão ficar desconhecida", () => {
         const observer = new StreamTunnelObserver();
         const connected = { key: KEY, connected: true };
         expect(observer.observe(connected, 0)).toBeNull();
-        expect(observer.observe({ key: KEY, connected: false }, 4_000)).toBeNull();
+        expect(observer.observe(null, 900)).toBeNull();
+        expect(observer.observe(connected, 1_000)).toBeNull();
+        expect(observer.observe(connected, 1_999)).toBeNull();
+        expect(observer.observe(connected, 2_000)).toBe(KEY);
+    });
+
+    it("aguarda um segundo contínuo e pausa só uma vez, inclusive após reconectar", () => {
+        const observer = new StreamTunnelObserver();
+        const connected = { key: KEY, connected: true };
+        expect(observer.observe(connected, 0)).toBeNull();
+        expect(observer.observe(connected, 999)).toBeNull();
+        expect(observer.observe({ key: KEY, connected: false }, 1_000)).toBeNull();
+        expect(observer.observe(connected, 2_000)).toBeNull();
+        expect(observer.observe(connected, 2_999)).toBeNull();
+        expect(observer.observe(connected, 3_000)).toBe(KEY);
+        observer.observe(null, 3_500);
+        observer.observe({ key: KEY, connected: false }, 4_000);
         expect(observer.observe(connected, 5_000)).toBeNull();
-        expect(observer.observe(connected, 9_999)).toBeNull();
-        expect(observer.observe(connected, 10_000)).toBe(KEY);
-        observer.observe(null, 11_000);
-        observer.observe({ key: KEY, connected: false }, 12_000);
-        expect(observer.observe(connected, 13_000)).toBeNull();
-        expect(observer.observe(connected, 20_000)).toBeNull();
-        observer.observe({ key: "", connected: false }, 21_000);
-        observer.observe(connected, 22_000);
-        expect(observer.observe(connected, 27_000)).toBe(KEY);
+        expect(observer.observe(connected, 10_000)).toBeNull();
+        observer.observe({ key: "", connected: false }, 11_000);
+        observer.observe(connected, 12_000);
+        expect(observer.observe(connected, 12_999)).toBeNull();
+        expect(observer.observe(connected, 13_000)).toBe(KEY);
     });
 });
 
@@ -143,7 +155,8 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         expect(send).toHaveBeenCalledOnce();
         expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: { state: "RTC_CONNECTING" } }, 12_000)).toBeNull();
         expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: ready }, 13_000)).toBeNull();
-        expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: ready }, 18_000)).toBe(KEY);
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: ready }, 13_999)).toBeNull();
+        expect(sessions.observe(STREAM, "3", { [KEY]: ready, [FRIEND]: ready }, 14_000)).toBe(KEY);
     });
 
     it("funciona somente assistindo e espera todas as lives assistidas pendentes", async () => {
@@ -154,7 +167,8 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         await sessions.start(OTHER, async () => ({ success: true }), vi.fn());
         expect(sessions.observe(null, "3", { [FRIEND]: ready }, 6_000)).toBeNull();
         sessions.observe(null, "3", { [FRIEND]: ready, [OTHER]: ready }, 7_000);
-        expect(sessions.observe(null, "3", { [FRIEND]: ready, [OTHER]: ready }, 12_000)).toBe(FRIEND);
+        expect(sessions.observe(null, "3", { [FRIEND]: ready, [OTHER]: ready }, 7_999)).toBeNull();
+        expect(sessions.observe(null, "3", { [FRIEND]: ready, [OTHER]: ready }, 8_000)).toBe(FRIEND);
     });
 
     it("iniciar a própria live enquanto assiste também aguarda a nova conexão", async () => {
@@ -166,7 +180,8 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         expect(sessions.observe(null, "3", { [FRIEND]: ready }, 6_000)).toBeNull();
         expect(sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: { state: "RTC_CONNECTING" } }, 15_000)).toBeNull();
         sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: ready }, 16_000);
-        expect(sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: ready }, 21_000)).toBe(KEY);
+        expect(sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: ready }, 16_999)).toBeNull();
+        expect(sessions.observe(STREAM, "3", { [FRIEND]: ready, [KEY]: ready }, 17_000)).toBe(KEY);
     });
 
     it("não reabre uma live assistida cancelada durante a preparação nem interfere na própria", async () => {
@@ -225,7 +240,8 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         sessions.stop(FRIEND);
         expect(sessions.observe(undefined, "3", {}, 0)).toBeNull();
         expect(sessions.observe(null, "3", {}, 1_000)).toBeNull();
-        expect(sessions.observe(null, "3", {}, 6_000)).toBe(FRIEND);
+        expect(sessions.observe(null, "3", {}, 1_999)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 2_000)).toBe(FRIEND);
     });
 
     it("uma segunda solicitação pendente substitui a anterior sem enviar pedidos atrasados", async () => {
