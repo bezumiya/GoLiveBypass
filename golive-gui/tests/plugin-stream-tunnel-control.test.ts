@@ -6,11 +6,47 @@ import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("child_process", () => ({ execFileSync: vi.fn(), execFile: vi.fn() }));
+vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
+    const childProcess = await import("child_process");
+    const run = async (file: string, args: string[]) => {
+        try {
+            return { ran: true, stdout: String(childProcess.execFileSync(file, args)) };
+        } catch (error) {
+            return { ran: true, stdout: null, error: { message: String(error) } };
+        }
+    };
+    return {
+        runWireSockCommandOutsideMainThread: vi.fn(run),
+        runWireSockSnapshotOutsideMainThread: vi.fn((script: string) => run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])),
+    };
+});
 
 import { ensureStreamTunnelControl, stopOwnedWireSock, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
 describe("início automático com serviço existente ou ainda não preparado", () => {
+    it.each([
+        { reliable: true, active: false, owned: false, allowed: true },
+        { reliable: true, active: true, owned: true, allowed: true },
+        { reliable: true, active: true, owned: false, allowed: false },
+        { reliable: false, active: false, owned: false, allowed: false },
+    ])("preserva a guarda de ownership na consulta assíncrona: %j", async ({ allowed, ...inspection }) => {
+        const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
+        const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+        const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "assertPluginServiceSlot")!;
+        const sandbox = {
+            inspectWireSockAsync: vi.fn(async () => inspection),
+            guard: null as unknown as (configPath: string) => Promise<void>,
+        };
+        const javascript = ts.transpileModule(declaration.getText(source), {
+            compilerOptions: { target: ts.ScriptTarget.ES2022 },
+        }).outputText;
+        vm.runInNewContext(`${javascript}; guard = assertPluginServiceSlot;`, sandbox);
+        if (allowed) await expect(sandbox.guard("fixture.conf")).resolves.toBeUndefined();
+        else await expect(sandbox.guard("fixture.conf")).rejects.toThrow();
+        expect(sandbox.inspectWireSockAsync).toHaveBeenCalledWith("fixture.conf");
+    });
+
     it.each([
         { mode: "reutiliza sem elevação", options: { preferExisting: true }, directFailure: false, configure: false, rejects: false },
         { mode: "configura quando ainda necessário", options: { preferExisting: true }, directFailure: true, configure: true, rejects: false },
@@ -30,7 +66,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             isWindows: () => true,
             formatAllowedApps: () => "Discord.exe",
             validateWireGuardProfile: () => ({ valid: true }),
-            inspectWireSock: () => ({ reliable: true, active: true, owned: true }),
+            inspectWireSockAsync: async () => ({ reliable: true, active: true, owned: true }),
             assertPluginServiceSlot: vi.fn(),
             ensureWireSockInstalled: async () => "fixture.exe",
             sanitizeWireGuardConfig: () => "fixture",
@@ -38,7 +74,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             resumeServiceScript: () => "resume",
             serviceScript: () => "configure",
             elevatedPowerShellArgs: () => ["elevated"],
-            execFileSync: shell,
+            runWindowsCommand: shell,
             logError: (error: Error) => error.message,
         };
         const javascript = ts.transpileModule(declaration.getText(source), {
@@ -69,8 +105,8 @@ describe("permissão de controle do serviço da live", () => {
         restoreHost();
     });
 
-    it("confere o perfil do serviço e concede apenas consulta, início e parada ao usuário atual", () => {
-        expect(ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(true);
+    it("confere o perfil do serviço e concede apenas consulta, início e parada ao usuário atual", async () => {
+        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(true);
         const [, args] = vi.mocked(execFileSync).mock.calls.find(([file]) => file === "powershell.exe")!;
         const script = Buffer.from(args![3] as string, "base64").toString("utf16le");
         expect(script).toContain("C:\\fixture\\wiresock-discord.conf");
@@ -81,18 +117,18 @@ describe("permissão de controle do serviço da live", () => {
         expect(script).not.toMatch(/Everyone|Authenticated Users|SetAccess|Purge|ChangeServiceConfig|Invoke-CimMethod/);
     });
 
-    it("recusa identidade desconhecida sem pedir elevação", () => {
+    it("recusa identidade desconhecida sem pedir elevação", async () => {
         vi.mocked(execFileSync).mockReturnValue('"fixture","S-1-5-18"' as never);
-        expect(ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
+        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
         expect(vi.mocked(execFileSync).mock.calls).toHaveLength(1);
     });
 
-    it("permissão negada não é apresentada como controle preparado", () => {
+    it("permissão negada não é apresentada como controle preparado", async () => {
         vi.mocked(execFileSync).mockImplementation(((file: string) => {
             if (file === "whoami.exe") return '"fixture","S-1-5-21-1-2-3-4"';
             throw new Error("fixture: permissão negada");
         }) as never);
-        expect(ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
+        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
     });
 
     it.each([false, true])("pausa sem encerrar processo nem elevar se a parada falhar: %s", async failStop => {

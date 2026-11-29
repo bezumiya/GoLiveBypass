@@ -21,7 +21,7 @@ import {
     type WireGuardConfigValidation,
 } from "./vpn-types";
 import { parseWireSockSnapshot, type WireSockSnapshot } from "./vpn-snapshot";
-import { runWireSockSnapshotOutsideMainThread } from "./vpn-snapshot-worker";
+import { runWireSockCommandOutsideMainThread, runWireSockSnapshotOutsideMainThread } from "./vpn-snapshot-worker";
 
 // 3.8.2.1 corrige o checksum TCP de fragmentos IPv4 recebidos (wiresock/WireSockUI#168);
 // também é o mínimo aceito, então uma instalação anterior é trocada pelo instalador fixado.
@@ -281,17 +281,10 @@ function readWireSockSnapshotInProcessAsync(script: string, names: readonly stri
     }
     return promise;
 }
-function assertPluginServiceSlot(configPath: string): void {
-    const name = VPN_SERVICE_NAMES[0];
-    if (!serviceExists(name)) return;
-    // Um registro parado não controla tráfego e pode ser retargeteado pelo
-    // script de inicialização abaixo; o bloqueio continua valendo para um
-    // serviço realmente ativo fora do perfil do plugin.
-    const running = serviceRunning(name);
-    if (running === null) throw new Error("Não foi possível confirmar o estado do serviço WireSock; operação interrompida por segurança.");
-    if (!running) return;
-    const command = serviceCommand(name);
-    if (!command || !configArgumentEquals(command, configPath))
+async function assertPluginServiceSlot(configPath: string): Promise<void> {
+    const inspection = await inspectWireSockAsync(configPath);
+    if (!inspection.reliable) throw new Error("Não foi possível confirmar o estado do serviço WireSock; operação interrompida por segurança.");
+    if (inspection.active && !inspection.owned)
         throw new Error("O serviço WireSock já está registrado com outro perfil (possivelmente pela GUI ou por outro plugin). Desative-o antes de usar a VPN do plugin.");
 }
 
@@ -525,6 +518,22 @@ function scanWireSockCandidates(env: NodeJS.ProcessEnv = process.env): WireSockC
             ? [{ ...pair, executableVersion, boosterVersion }]
             : [];
     });
+}
+
+async function scanWireSockCandidatesAsync(): Promise<WireSockCandidate[]> {
+    const candidates: WireSockCandidate[] = [];
+    for (const pair of candidatePairs()) {
+        const versions: string[] = [];
+        for (const file of [pair.executable, pair.booster]) {
+            try {
+                const script = `(Get-Item -LiteralPath ${quotePowerShell(file)}).VersionInfo.FileVersion`;
+                const version = (await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 5_000)).trim();
+                if (/^\d+\.\d+\.\d+\.\d+$/.test(version)) versions.push(version);
+            } catch { }
+        }
+        if (versions.length === 2) candidates.push({ ...pair, executableVersion: versions[0], boosterVersion: versions[1] });
+    }
+    return candidates;
 }
 
 export function findWireSockCandidate(env: NodeJS.ProcessEnv = process.env): WireSockCandidate | null {
@@ -1040,7 +1049,7 @@ export function ensureWireSockInstalled(log: WireSockLogger): Promise<string> {
 async function ensureWireSockInstalledOnce(log: WireSockLogger): Promise<string> {
     if (!isWindows()) throw new Error("A VPN do plugin nesta versão exige Windows x64.");
     if (process.arch !== "x64") throw new Error("A VPN do plugin nesta versão exige Windows x64.");
-    const candidates = scanWireSockCandidates();
+    const candidates = await scanWireSockCandidatesAsync();
     const existing = selectWireSockCandidate(candidates);
     if (existing) {
         lastWireSockSelection = { version: existing.executableVersion, upgrade: "nao_necessario" };
@@ -1185,10 +1194,10 @@ try {
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
 }
 
-export function ensureStreamTunnelControl(configPath: string, log: WireSockLogger): boolean {
+export async function ensureStreamTunnelControl(configPath: string, log: WireSockLogger): Promise<boolean> {
     if (!isWindows()) return false;
     try {
-        const identity = String(execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], { windowsHide: true, timeout: 10_000 }));
+        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000);
         const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
         if (!sid) throw new Error("Não consegui identificar o usuário Windows para controlar o túnel.");
         // Consulta, início e parada; não concede alteração de configuração nem de ACL.
@@ -1214,7 +1223,7 @@ try {
   & sc.exe sdset $name $updatedSddl
   if($LASTEXITCODE -ne 0){ throw 'Não consegui preparar o controle automático do túnel' }
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
-        return runAsAdministrator("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log);
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log);
     } catch (error) {
         log("warn", "não consegui preparar o controle automático do túnel", { erro: logError(error) });
         return false;
@@ -1256,10 +1265,10 @@ export async function startWireSockService(
     const validation = validateWireGuardProfile(rawConfig);
     if (!validation.valid) throw new Error(validation.error);
 
-    const current = inspectWireSock(configPath);
+    const current = await inspectWireSockAsync(configPath);
     if (!current.reliable) throw new Error(current.reason || UNKNOWN_WIRESOCK_STATE);
     if (current.active && !current.owned) throw new Error(current.reason || "WireSock externo já está ativo.");
-    assertPluginServiceSlot(configPath);
+    await assertPluginServiceSlot(configPath);
     const executable = await ensureWireSockInstalled(log);
     const target = path.resolve(configPath);
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -1272,18 +1281,14 @@ export async function startWireSockService(
         let resumed = false;
         if (options.resumeExisting || options.preferExisting) {
             try {
-                execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(resumeServiceScript(executable, target), "utf16le").toString("base64")], {
-                    windowsHide: true, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000,
-                });
+                await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(resumeServiceScript(executable, target), "utf16le").toString("base64")], 120_000);
                 resumed = true;
             } catch (error) {
                 if (options.resumeExisting) throw error;
             }
         }
         if (!resumed) {
-            execFileSync("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, target)), {
-                windowsHide: true, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000,
-            });
+            await runWindowsCommand("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, target)), 120_000);
         }
     } catch (error) {
         try { fs.rmSync(staging, { force: true }); } catch {}
@@ -1291,7 +1296,7 @@ export async function startWireSockService(
         throw new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
     }
 
-    const inspection = inspectWireSock(target);
+    const inspection = await inspectWireSockAsync(target);
     if (!inspection.reliable) {
         log("error", "WireSock não confirmou o perfil próprio após a ativação", { motivo: inspection.reason || UNKNOWN_WIRESOCK_STATE });
         throw new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação.");
@@ -1303,6 +1308,30 @@ export async function startWireSockService(
     // Sanitized profiles omit DNS; activation cannot reset another adapter's saved DNS.
     log("info", "serviço WireSock ativo com filtro por aplicativo", { config: target, allowedApps });
     return { executable, configPath: target, allowedApps };
+}
+
+async function runWindowsCommand(file: string, args: string[], timeoutMs: number): Promise<string> {
+    const result = await runWireSockCommandOutsideMainThread(file, args, timeoutMs);
+    if (!result.ran) throw new Error("Não foi possível executar o controle WireSock fora do processo principal.");
+    if (result.error) throw Object.assign(new Error(result.error.message), { code: result.error.code });
+    return result.stdout ?? "";
+}
+
+async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger): Promise<boolean> {
+    try {
+        await runWindowsCommand(file, args, 30_000);
+        return true;
+    } catch {
+        try {
+            const argumentList = args.map(arg => quotePowerShell(arg)).join(",");
+            const script = `$p=Start-Process -FilePath ${quotePowerShell(file)} -ArgumentList @(${argumentList}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode`;
+            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 30_000);
+            return true;
+        } catch (error) {
+            log("warn", "operação elevada do WireSock falhou", { erro: logError(error) });
+            return false;
+        }
+    }
 }
 
 function runAsAdministrator(file: string, args: string[], log: WireSockLogger): boolean {
@@ -1374,7 +1403,7 @@ export async function stopOwnedWireSock(
     // ativação) uma inspeção desconhecida continua recusando a parada.
     const manual = options?.manual === true;
     const serviceOnly = options?.serviceOnly === true && !manual;
-    const initial = confirmedInspection ?? inspectWireSock(configPath);
+    const initial = confirmedInspection ?? (serviceOnly ? await inspectWireSockAsync(configPath) : inspectWireSock(configPath));
     if (!initial.reliable && !manual) {
         const error = initial.reason || UNKNOWN_WIRESOCK_STATE;
         log("warn", "limpeza adiada porque o estado do WireSock é desconhecido", { motivo: error });
@@ -1393,10 +1422,13 @@ export async function stopOwnedWireSock(
     for (const name of initial.services) {
         // Serviços listados são os que a leitura confirmou em execução; na ação
         // manual a parada segue mesmo sem o argumento de configuração legível.
-        if (manual || containsConfig(serviceCommand(name), configPath)) {
+        const command = serviceOnly
+            ? await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$s=Get-CimInstance Win32_Service -Filter "Name='${name.replace(/'/g, "''")}'"; if($s){$s.PathName}`], 5_000).catch(() => null)
+            : serviceCommand(name);
+        if (manual || containsConfig(command, configPath)) {
             if (serviceOnly) {
                 try {
-                    execFileSync("sc.exe", ["stop", name], { stdio: "ignore", windowsHide: true, timeout: 10_000 });
+                    await runWindowsCommand("sc.exe", ["stop", name], 10_000);
                 } catch (error) {
                     log("warn", "não consegui pausar o serviço WireSock sem elevação", { erro: logError(error) });
                 }
@@ -1407,7 +1439,7 @@ export async function stopOwnedWireSock(
     if (manual && initial.processIds.length) killProcesses(initial.processIds, "da restauração manual", log);
     for (let attempt = 0; attempt < (serviceOnly ? 20 : 2); attempt++) {
         await wait(500);
-        const current = await inspectWireSockUntilReliable(configPath);
+        const current = await (serviceOnly ? inspectWireSockUntilReliableAsync(configPath) : inspectWireSockUntilReliable(configPath));
         if (!current.reliable) {
             if (!manual) {
                 const error = current.reason || UNKNOWN_WIRESOCK_STATE;
@@ -1438,12 +1470,13 @@ export async function stopOwnedWireSock(
     // authorize a global lock or DNS reset, including for an external adapter down.
     const networkLockReset = false;
     const dnsCleared = false;
-    const residual = await inspectWireSockUntilReliable(configPath);
+    const residual = await (serviceOnly ? inspectWireSockUntilReliableAsync(configPath) : inspectWireSockUntilReliable(configPath));
     const stopped = residual.reliable && !residual.active;
     let dnsFlushed = false;
     if (stopped && initial.active && initial.owned) {
         try {
-            execFileSync("ipconfig.exe", ["/flushdns"], { stdio: "ignore", windowsHide: true, timeout: 10_000 });
+            if (serviceOnly) await runWindowsCommand("ipconfig.exe", ["/flushdns"], 10_000);
+            else execFileSync("ipconfig.exe", ["/flushdns"], { stdio: "ignore", windowsHide: true, timeout: 10_000 });
             dnsFlushed = true;
         } catch (error) {
             log("warn", "flushdns falhou", { erro: logError(error) });

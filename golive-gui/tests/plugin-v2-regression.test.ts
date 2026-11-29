@@ -442,7 +442,7 @@ describe("recuperação segura para inspeção WireSock desconhecida", () => {
 describe("plugin v2 WireSock ownership regression", () => {
     it("does not treat a stopped legacy service registration as an active external tunnel", () => {
         expect(windowsSource).toMatch(
-            /function assertPluginServiceSlot\(configPath: string\): void \{[\s\S]*?const running = serviceRunning\(name\);[\s\S]*?if \(running === null\) throw[\s\S]*?if \(!running\) return;/,
+            /async function assertPluginServiceSlot\(configPath: string\): Promise<void> \{[\s\S]*?await inspectWireSockAsync\(configPath\);[\s\S]*?if \(!inspection.reliable\) throw[\s\S]*?if \(inspection.active && !inspection.owned\)/,
         );
         expect(windowsSource).toContain(
             "O serviço WireSock já está registrado com outro perfil",
@@ -450,7 +450,7 @@ describe("plugin v2 WireSock ownership regression", () => {
     });
 
     it("keeps the active external service guard before service retargeting", () => {
-        const inspection = windowsSource.indexOf("const current = inspectWireSock(configPath);");
+        const inspection = windowsSource.indexOf("const current = await inspectWireSockAsync(configPath);");
         const activeGuard = windowsSource.indexOf(
             'if (!current.reliable) throw new Error(current.reason || UNKNOWN_WIRESOCK_STATE);',
             inspection,

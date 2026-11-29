@@ -1042,8 +1042,8 @@ export function shutdown(_: IpcMainInvokeEvent) {
     // chamadas em andamento. No Linux, contudo, um processo dentro de netns não consegue
     // voltar à rede host sem relaunch; portanto pedimos relaunch externo apenas no Linux.
     controller.cancelProtonLogin();
-    disposeWireSockSnapshotWorker();
-    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux"));
+    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux"))
+        .finally(disposeWireSockSnapshotWorker);
 }
 
 export function restoreNetwork(_: IpcMainInvokeEvent) {

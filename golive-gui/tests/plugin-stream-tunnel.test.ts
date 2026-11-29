@@ -497,7 +497,7 @@ describe("ciclo automático do túnel Windows", () => {
         vi.spyOn(windows, "inspectWireSockUntilReliableAsync").mockImplementation(async () => inspection);
         vi.spyOn(windows, "diagnoseWindowsNetwork").mockResolvedValue({ ok: true, detail: "fixture" } as never);
         vi.spyOn(proton, "findProtonConfgenExe").mockImplementation(() => { throw new Error("fixture sem probe"); });
-        vi.spyOn(windows, "ensureStreamTunnelControl").mockReturnValue(true);
+        vi.spyOn(windows, "ensureStreamTunnelControl").mockResolvedValue(true);
         vi.spyOn(windows, "stopOwnedWireSock").mockImplementation(async () => {
             inspection = { ...inspection, active: false, owned: false, services: [], processIds: [] };
             return { stopped: true, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false };

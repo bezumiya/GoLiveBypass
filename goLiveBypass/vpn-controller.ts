@@ -843,7 +843,7 @@ export class PluginVpnController {
                     return { success: false, state: this.state, suppressed: true };
                 this.streamTunnelPaused = false;
             }
-            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = windows.ensureStreamTunnelControl(this.serviceConfigPath, this.options.log);
+            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(this.serviceConfigPath, this.options.log);
             return this.streamTunnelControlReady
                 ? { success: true, state: this.state, tunnelStarted: !inspection.active }
                 : { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
@@ -2200,7 +2200,9 @@ export class PluginVpnController {
         // otimização, rota, boot) nada muda — leitura desconhecida continua adiando
         // a parada em modo diagnóstico.
         const manual = options.manual === true;
-        let inspection = this.inspectWindows();
+        let inspection = options.serviceOnly
+            ? await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath)
+            : this.inspectWindows();
         const owner = this.readOwner();
         if (isUnknownWireSockInspection(inspection)) {
             const ownershipProven = Boolean(owner && owner.configPath === this.serviceConfigPath && !this.isLiveForeignOwner(owner));
