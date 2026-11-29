@@ -6,6 +6,8 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.20] - 2026-11-28
+
 ### Corrigido
 
 - **Linux: trocar de rota com o túnel ativo volta a pedir a senha do sudo uma vez só.** Desde a 2.0.20-beta-1, o `--uninstall` sempre autoriza o sudo antes de fechar o Discord (#473, a correção do #471). Os fluxos que desativam e reativam numa mesma operação passaram a pedir a senha duas vezes, porque o `linuxDeactivate` e o `linuxActivate` criavam cada um o próprio fallback de senha, com arquivo próprio:
