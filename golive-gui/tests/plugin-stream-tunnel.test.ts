@@ -504,7 +504,7 @@ describe("ciclo automático do túnel Windows", () => {
         });
         vi.spyOn(windows, "startWireSockService").mockImplementation(async (configPath, _raw, apps) => {
             inspection = { ...inspection, active: true, owned: true };
-            return { configPath, executable: "fixture.exe", allowedApps: apps.join(", ") };
+            return { configPath, executable: "fixture.exe", allowedApps: apps.join(", "), serviceReused: true };
         });
         instance = new PluginVpnController({
             dataDir: root,
@@ -540,7 +540,7 @@ describe("ciclo automático do túnel Windows", () => {
         expect(windows.stopOwnedWireSock).toHaveBeenCalledTimes(1);
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
         expect(windows.startWireSockService).toHaveBeenCalledTimes(1);
-        expect(windows.startWireSockService).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(String), expect.any(Array), expect.any(Function), { preferExisting: true });
+        expect(windows.startWireSockService).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(String), expect.any(Array), expect.any(Function), expect.objectContaining({ preferExisting: true, confirmedInspection: expect.objectContaining({ reliable: true, active: false }) }));
         expect(instance.getStatus(inspection)).toMatchObject({ active: true, streamTunnelPaused: false });
         expect(relaunch).not.toHaveBeenCalled();
     });
@@ -550,6 +550,27 @@ describe("ciclo automático do túnel Windows", () => {
         await instance.pauseStreamTunnel(KEY);
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, tunnelStarted: true });
         expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("reutiliza as permissões e uma única inspeção por etapa nos ciclos seguintes", async () => {
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        vi.mocked(windows.inspectWireSockUntilReliableAsync).mockClear();
+        await instance.pauseStreamTunnel(KEY);
+        expect(windows.inspectWireSockUntilReliableAsync).toHaveBeenCalledOnce();
+        await instance.prepareStreamTunnel();
+        expect(windows.inspectWireSockUntilReliableAsync).toHaveBeenCalledTimes(2);
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    it("refaz as permissões quando o serviço precisou ser recriado", async () => {
+        await instance.pauseStreamTunnel(KEY);
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        vi.mocked(windows.startWireSockService).mockImplementationOnce(async (configPath, _raw, apps) => {
+            inspection = { ...inspection, active: true, owned: true };
+            return { configPath, executable: "fixture.exe", allowedApps: apps.join(", "), serviceReused: false };
+        });
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
     });
 
     it("inicia automaticamente após reabrir o Discord com a VPN desligada", async () => {
@@ -565,7 +586,7 @@ describe("ciclo automático do túnel Windows", () => {
         await instance.initialize();
         expect(instance.getStatus(inspection).state).toBe("inactive");
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
-        expect(windows.startWireSockService).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(String), expect.any(Array), expect.any(Function), { preferExisting: true });
+        expect(windows.startWireSockService).toHaveBeenCalledWith(instance.paths.serviceConfigPath, expect.any(String), expect.any(Array), expect.any(Function), expect.objectContaining({ preferExisting: true }));
         expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
         expect(relaunch).not.toHaveBeenCalled();
     });

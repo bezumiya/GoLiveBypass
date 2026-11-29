@@ -72,6 +72,10 @@ describe("início automático com serviço existente ou ainda não preparado", (
             sanitizeWireGuardConfig: () => "fixture",
             fs: { mkdirSync: vi.fn(), writeFileSync: vi.fn(), renameSync: vi.fn(), rmSync: vi.fn() },
             resumeServiceScript: () => "resume",
+            wireSockSnapshotScript: () => "snapshot",
+            VPN_SERVICE_NAMES: ["wiresock-client-service"],
+            parseWireSockSnapshot: () => ({ fixture: true }),
+            inspectWireSock: () => ({ reliable: true, active: true, owned: true }),
             serviceScript: () => "configure",
             elevatedPowerShellArgs: () => ["elevated"],
             runWindowsCommand: shell,
@@ -81,11 +85,15 @@ describe("início automático com serviço existente ou ainda não preparado", (
             compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
         }).outputText;
         vm.runInNewContext(javascript, sandbox);
-        const operation = sandbox.exports.startWireSockService("fixture.conf", "fixture", ["Discord.exe"], vi.fn(), options);
+        const inspectAsync = vi.spyOn(sandbox, "inspectWireSockAsync");
+        const operation = sandbox.exports.startWireSockService("fixture.conf", "fixture", ["Discord.exe"], vi.fn(), {
+            ...options, confirmedInspection: { reliable: true, active: false, owned: false } as WireSockInspection,
+        });
         if (rejects) await expect(operation).rejects.toThrow("Não foi possível configurar/iniciar");
         else await expect(operation).resolves.toMatchObject({ executable: "fixture.exe" });
         expect(shell.mock.calls.filter(([, args]) => args[0] === "elevated")).toHaveLength(configure ? 1 : 0);
         expect(shell).toHaveBeenCalledTimes(configure ? 2 : 1);
+        expect(inspectAsync).toHaveBeenCalledTimes(configure ? 1 : 0);
     });
 });
 
@@ -137,9 +145,9 @@ describe("permissão de controle do serviço da live", () => {
         const command = `"C:\\fixture\\wiresock-client.exe" service -config "${config}"`;
         let snapshots = 0;
         vi.mocked(execFileSync).mockImplementation(((file: string, args: string[]) => {
-            if (file === "sc.exe" && args[0] === "stop" && failStop) throw new Error("fixture: acesso negado");
+            if (file === "powershell.exe" && args[3]?.includes("sc.exe stop") && failStop) throw new Error("fixture: acesso negado");
             if (file === "powershell.exe" && args[3]?.includes("ConvertTo-Json")) {
-                const running = failStop || ++snapshots < 3;
+                const running = failStop || (!args[3].includes("sc.exe stop") && ++snapshots < 3);
                 return JSON.stringify({
                     services: [
                         { name: "wiresock-client-service", state: running ? "Running" : "Stopped", command, processId: running ? 4242 : 0 },
@@ -156,7 +164,14 @@ describe("permissão de controle do serviço da live", () => {
         await vi.runAllTimersAsync();
         const cleanup = await result;
         expect(cleanup.stopped, cleanup.error).toBe(!failStop);
-        expect(vi.mocked(execFileSync).mock.calls.filter(([file, args]) => file === "sc.exe" && args?.[0] === "stop")).toHaveLength(1);
+        const commands = vi.mocked(execFileSync).mock.calls;
+        const pauseCommands = commands.filter(([file, args]) => file === "powershell.exe" && String(args?.[3]).includes("sc.exe stop"));
+        expect(pauseCommands).toHaveLength(1);
+        const script = String(pauseCommands[0][1]?.[3]);
+        expect(script.indexOf("O serviço WireSock não usa o perfil do plugin")).toBeLessThan(script.indexOf("sc.exe stop"));
+        expect(script).not.toContain("Stop-Service");
+        if (!failStop) expect(commands).toHaveLength(1);
+        expect(cleanup.dnsFlushed).toBe(false);
         expect(vi.mocked(execFileSync).mock.calls.some(([file, args]) => file === "taskkill.exe" || args?.includes("-EncodedCommand"))).toBe(false);
     });
 });

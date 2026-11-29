@@ -836,8 +836,7 @@ export class PluginVpnController {
             if (!inspection.reliable || (inspection.active && !inspection.owned))
                 return { success: false, state: this.state, error: "Não consegui confirmar o túnel próprio para iniciar a live. Confira o painel VPN." };
             if (!inspection.active || this.state !== "active") {
-                this.streamTunnelControlReady = false;
-                const result = await this.startInternal(false, { automatic: true });
+                const result = await this.startInternal(false, { automatic: true, inspection });
                 if (!result.success) return result;
                 if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
                     return { success: false, state: this.state, suppressed: true };
@@ -865,7 +864,8 @@ export class PluginVpnController {
             if (revision !== this.streamTunnelRevision || startId !== this.streamTunnelStartId || this.state !== "active"
                 || !inspection.reliable || !inspection.active || !inspection.owned)
                 return { success: true, state: this.state, suppressed: true };
-            const result = await this.stopInternal(false, { serviceOnly: true });
+            const result = await this.stopInternal(false, { serviceOnly: true, inspection });
+            if (!result.success) this.streamTunnelControlReady = false;
             if (result.success && revision === this.streamTunnelRevision) {
                 this.streamTunnelPaused = true;
                 this.options.log("info", "túnel pausado após conexão da live; Discord continua na rede direta");
@@ -1852,14 +1852,14 @@ export class PluginVpnController {
         this.options.log("warn", "VPN recusada para preservar WireSock externo", { motivo: this.externalReason });
     }
 
-    private async startInternal(relaunch: boolean, options: { automatic?: boolean } = {}): Promise<VpnOperationResult> {
+    private async startInternal(relaunch: boolean, options: { automatic?: boolean; inspection?: windows.WireSockInspection } = {}): Promise<VpnOperationResult> {
         if (isLinux()) return this.startLinuxInternal(relaunch);
         if (!isSupportedWindowsArchitecture(process.platform, process.arch)) {
             this.state = "blocked_external";
             this.externalReason = "A VPN do plugin nesta versão está disponível somente no Windows x64.";
             return { success: false, state: this.state, error: this.externalReason };
         }
-        const existing = await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
+        const existing = options.inspection ?? await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
         if (isUnknownWireSockInspection(existing)) {
             this.state = "recovery_required";
             this.externalReason = null;
@@ -1952,7 +1952,7 @@ export class PluginVpnController {
                 }
                 try {
                     startedResult = options.automatic
-                        ? await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log, { preferExisting: true })
+                        ? await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log, { preferExisting: true, confirmedInspection: attempt === 0 ? existing : undefined })
                         : await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log);
                 } catch (startError) {
                     // Uma instância gerenciada pode reaparecer entre o preflight e a
@@ -1969,6 +1969,7 @@ export class PluginVpnController {
                 }
             }
             if (!startedResult) throw new Error("Não foi possível iniciar o serviço WireSock após a retomada.");
+            if (options.automatic && !startedResult.serviceReused) this.streamTunnelControlReady = false;
             started = true;
             owner.configPath = startedResult.configPath;
             owner.restarting = relaunch;
@@ -2190,7 +2191,7 @@ export class PluginVpnController {
         }
     }
 
-    private async stopInternal(relaunch: boolean, options: { manual?: boolean; serviceOnly?: boolean } = {}): Promise<VpnOperationResult> {
+    private async stopInternal(relaunch: boolean, options: { manual?: boolean; serviceOnly?: boolean; inspection?: windows.WireSockInspection } = {}): Promise<VpnOperationResult> {
         if (isLinux()) return this.stopLinuxInternal(relaunch);
         if (!isSupportedWindowsArchitecture(process.platform, process.arch)) return { success: false, state: "blocked_external", error: "A VPN do plugin nesta versão exige Windows x64." };
         this.stopWatchdog();
@@ -2200,9 +2201,9 @@ export class PluginVpnController {
         // otimização, rota, boot) nada muda — leitura desconhecida continua adiando
         // a parada em modo diagnóstico.
         const manual = options.manual === true;
-        let inspection = options.serviceOnly
+        let inspection = options.inspection ?? (options.serviceOnly
             ? await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath)
-            : this.inspectWindows();
+            : this.inspectWindows());
         const owner = this.readOwner();
         if (isUnknownWireSockInspection(inspection)) {
             const ownershipProven = Boolean(owner && owner.configPath === this.serviceConfigPath && !this.isLiveForeignOwner(owner));

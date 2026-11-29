@@ -450,7 +450,7 @@ describe("plugin v2 WireSock ownership regression", () => {
     });
 
     it("keeps the active external service guard before service retargeting", () => {
-        const inspection = windowsSource.indexOf("const current = await inspectWireSockAsync(configPath);");
+        const inspection = windowsSource.indexOf("const current = options.confirmedInspection ?? await inspectWireSockAsync(configPath);");
         const activeGuard = windowsSource.indexOf(
             'if (!current.reliable) throw new Error(current.reason || UNKNOWN_WIRESOCK_STATE);',
             inspection,
