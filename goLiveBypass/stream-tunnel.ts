@@ -43,7 +43,7 @@ export class StreamTunnelGateway {
                 else resolve();
             };
             const ready = () => finish();
-            const timer = setTimeout(() => finish(new Error("O gateway do Discord não confirmou a reconexão para iniciar a live.")), 15_000);
+            const timer = setTimeout(() => finish(new Error("O gateway do Discord não confirmou a reconexão para iniciar a live.")), 30_000);
             this.cancelPending = () => finish(new Error("Preparação da live cancelada."));
             try {
                 events.subscribe("CONNECTION_OPEN", ready);

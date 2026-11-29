@@ -289,7 +289,7 @@ describe("confirmação do gateway antes do pedido da live", () => {
         vi.useRealTimers();
     });
 
-    it("o primeiro clique reconecta preservando a sessão e só envia após RESUMED", async () => {
+    it.each([2_000, 20_279])("o primeiro clique só envia após RESUMED, mesmo com reconexão de %i ms", async delay => {
         const sessions = new StreamTunnelSessions();
         const send = vi.fn();
         const pending = sessions.start("own", async () => {
@@ -298,7 +298,7 @@ describe("confirmação do gateway antes do pedido da live", () => {
         }, send);
         expect(socket.close).toHaveBeenCalledWith(true);
         expect(socket.connect).toHaveBeenCalledOnce();
-        await vi.advanceTimersByTimeAsync(2_000);
+        await vi.advanceTimersByTimeAsync(delay);
         expect(send).not.toHaveBeenCalled();
         expect(gateway.isPreparing()).toBe(true);
         emit("CONNECTION_RESUMED");
@@ -461,19 +461,25 @@ describe("confirmação do gateway antes do pedido da live", () => {
         const sessions = new StreamTunnelSessions();
         const send = vi.fn();
         const pending = sessions.start("own", async () => { await gateway.prepare(socket, events, true); return { success: true }; }, send);
+        await vi.advanceTimersByTimeAsync(16_000);
         sessions.stop("own");
+        await vi.advanceTimersByTimeAsync(4_279);
         emit("CONNECTION_RESUMED");
         expect(await pending).toMatchObject({ success: false, suppressed: true });
         expect(send).not.toHaveBeenCalled();
     });
 
     it("timeout libera recursos e permite outra tentativa sem enviar o pedido perdido", async () => {
-        const pending = gateway.prepare(socket, events, true);
+        const sessions = new StreamTunnelSessions();
+        const send = vi.fn();
+        const pending = sessions.start("own", async () => { await gateway.prepare(socket, events, true); return { success: true }; }, send);
         const rejected = expect(pending).rejects.toThrow("não confirmou a reconexão");
-        await vi.advanceTimersByTimeAsync(15_000);
+        await vi.advanceTimersByTimeAsync(30_000);
         await rejected;
         expect(gateway.isPreparing()).toBe(false);
         expect([...listeners.values()].every(set => set.size === 0)).toBe(true);
+        emit("CONNECTION_RESUMED");
+        expect(send).not.toHaveBeenCalled();
         const retry = gateway.prepare(socket, events, false);
         emit("CONNECTION_RESUMED");
         await retry;
