@@ -27,7 +27,9 @@ function functionText(name: string): string {
 type RunCall = { args: string[]; env: Record<string, string> };
 
 function createFallback(overrides: {
-  results: Array<{ code: number; stdout?: string; stderr?: string }>;
+  // `signal`: o que o script sinaliza ao falhar. Sem ele, toda falha e o
+  // provider_missing de quem ainda nao tem a senha da janela.
+  results: Array<{ code: number; stdout?: string; stderr?: string; signal?: "provider_missing" | "incorrect" | "none" }>;
   password?: string | null;
   errorChunks?: string[];
 }) {
@@ -52,11 +54,17 @@ function createFallback(overrides: {
   const runScript = async (args: string[], forward?: unknown, env?: Record<string, string>) => {
     calls.push({ args, env: { ...(env ?? {}) } });
     const result = results.shift() ?? { code: 0, stdout: "", stderr: "" };
-    if (result.code !== 0 && typeof forward === "function") {
+    const signal = result.signal ?? "provider_missing";
+    if (result.code !== 0 && typeof forward === "function" && signal === "provider_missing") {
       (forward as (chunk: string) => void)(
         "[elevation] prompt.unavailable provider=none result=unavailable input=not_applicable reason=provider_missing\n",
       );
       for (const extra of overrides.errorChunks ?? []) (forward as (chunk: string) => void)(extra);
+    }
+    if (result.code !== 0 && typeof forward === "function" && signal === "incorrect") {
+      (forward as (chunk: string) => void)(
+        "[elevation] sudo.validation provider=gui result=rejected code=1 phase=password reason=incorrect_password\n",
+      );
     }
     return result;
   };
@@ -78,8 +86,9 @@ function createFallback(overrides: {
     parserState: { pending: string; providerMissing: boolean; guiPasswordRejected: boolean },
     forward: (chunk: string) => void,
   ) => {
-    run: (args: string[], onChunk: (chunk: string) => void) => Promise<{ code: number }>;
+    run: (args: string[], onChunk: (chunk: string) => void) => Promise<{ code: number; stderr?: string }>;
     dispose: () => void;
+    declined: () => boolean;
   };
   return { fallback: factory(state, forwardChunk), calls, prompts: () => prompts, uiChunks };
 }
@@ -134,5 +143,52 @@ describe("fallback de senha da GUI (uma senha por operacao)", () => {
     const cancel = createFallback({ password: null, results: [{ code: 1 }], errorChunks: [erro] });
     await cancel.fallback.run(["--yes"], () => {});
     expect(cancel.uiChunks.some((chunk) => chunk.includes("resultado unavailable"))).toBe(true);
+  });
+
+  // Troca de rota: o mesmo fallback cobre a desativacao e a reativacao. O
+  // provider_missing do primeiro spawn nao pode valer para o seguinte: uma falha
+  // comum da ativacao, com a senha ja aceita, reabria a janela e repetia o spawn.
+  it("falha depois da senha aceita nao reabre a janela no spawn seguinte da operacao", async () => {
+    const { fallback, calls, prompts } = createFallback({
+      results: [{ code: 1 }, { code: 0 }, { code: 1, signal: "none" }],
+    });
+    expect((await fallback.run(["--uninstall"], () => {})).code).toBe(0);
+    const activated = await fallback.run(["--yes", "--cleanup-legacy"], () => {});
+    expect(activated.code).toBe(1);
+    expect(prompts()).toBe(1);
+    expect(calls.map((call) => call.args.join(" "))).toEqual(["--uninstall", "--uninstall", "--yes --cleanup-legacy"]);
+    expect(calls[2]?.env.GOLIVE_SUDO_PASS_FILE).toBe(calls[1]?.env.GOLIVE_SUDO_PASS_FILE);
+    expect(fallback.declined()).toBe(false);
+    fallback.dispose();
+  });
+
+  it("cancelar a janela encerra a operacao: o spawn seguinte nao roda nem reabre a janela", async () => {
+    const { fallback, calls, prompts } = createFallback({ password: null, results: [{ code: 1 }] });
+    expect((await fallback.run(["--uninstall"], () => {})).code).toBe(1);
+    expect(fallback.declined()).toBe(true);
+    const next = await fallback.run(["--yes", "--cleanup-legacy"], () => {});
+    expect(next.code).not.toBe(0);
+    expect(next.stderr).toContain("cancelada ou recusada");
+    expect(prompts()).toBe(1);
+    expect(calls).toHaveLength(1);
+    fallback.dispose();
+  });
+
+  it("tres senhas recusadas encerram a operacao e o arquivo da ultima some na hora", async () => {
+    const { fallback, calls, prompts } = createFallback({
+      password: "senha-errada",
+      results: [{ code: 1 }, { code: 1, signal: "incorrect" }, { code: 1, signal: "incorrect" }, { code: 1, signal: "incorrect" }],
+    });
+    expect((await fallback.run(["--uninstall"], () => {})).code).toBe(1);
+    expect(prompts()).toBe(3);
+    expect(fallback.declined()).toBe(true);
+    const files = calls.map((call) => call.env.GOLIVE_SUDO_PASS_FILE).filter((file): file is string => Boolean(file));
+    expect(files).toHaveLength(3);
+    // Nem a ultima senha recusada espera o dispose no disco.
+    expect(files.some((file) => fs.existsSync(file))).toBe(false);
+    await fallback.run(["--yes", "--cleanup-legacy"], () => {});
+    expect(prompts()).toBe(3);
+    expect(calls).toHaveLength(4);
+    fallback.dispose();
   });
 });

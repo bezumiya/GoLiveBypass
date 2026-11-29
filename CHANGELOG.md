@@ -6,6 +6,32 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Linux: trocar de rota com o túnel ativo volta a pedir a senha do sudo uma vez só.** Desde a 2.0.20-beta-1, o `--uninstall` sempre autoriza o sudo antes de fechar o Discord (#473, a correção do #471). Os fluxos que desativam e reativam numa mesma operação passaram a pedir a senha duas vezes, porque o `linuxDeactivate` e o `linuxActivate` criavam cada um o próprio fallback de senha, com arquivo próprio:
+  - a seleção manual de rota com o bypass ativo pedia duas vezes, e o rollback dela podia pedir mais duas. Cancelar a primeira janela abria outra no rollback;
+  - o teste de velocidade com o bypass ativo pedia uma vez antes da medição e outra para reativar.
+
+  Agora a troca inteira é uma operação só. Um fallback criado por quem conduz a troca cobre a desativação, a reativação e o rollback, e o arquivo 0600 da janela é apagado no `finally`. A autorização do script não mudou: o `--uninstall` continua autorizando sempre que há sudo.
+  - **Cancelar a janela, ou errar a senha nas três tentativas, encerra a operação.** Nenhum spawn seguinte reabre a janela. Na seleção manual, o rollback não roda os spawns elevados: o script autoriza antes de mexer no túnel, então a rota anterior continua ativa, o perfil e as preferências voltam ao que eram e os vigias do túnel voltam a rodar. O arquivo com a última senha recusada é apagado na hora.
+  - **Cada spawn decide pelos próprios sinais.** O `provider_missing` de um spawn anterior da operação não reabre mais a janela num spawn seguinte que falhou por outro motivo. Isso já acontecia na ativação avulsa que prepara as dependências antes de ativar: uma falha comum depois da senha aceita pedia a senha de novo e repetia a ativação.
+  - A bandeja, o Sair e os botões de ativar e desativar continuam com o fallback da própria chamada, uma senha por clique. A troca de rota sem medição (`--refresh-route`) já pedia uma vez e passa a usar o mesmo fallback da operação.
+
+  **Verificado:**
+  - um harness que roda o código real da GUI contra o standalone real, em `dash` e em `bash`. O fallback, o parser de elevação, o `linuxDeactivate`/`linuxActivate`, o `applyProtonRouteResult` e o handler `optimize-proton-route` saem do `main.ts`. O `sudo`, o `ip`, o `wg`, o `flatpak` e afins são stubs num PATH só do sandbox, e nada privilegiado roda. Vezes que a senha foi pedida, da `main` para a correção:
+    - rota manual: 2 → 1;
+    - teste de velocidade: 2 → 1;
+    - rota manual cancelando a janela: 2 → 1, ou 3 → 1 quando a pessoa aceita a segunda;
+    - rota manual com rollback (preflight reprovado depois de desativar): 3 → 1;
+    - ativação falhando depois da senha aceita: 4 → 1 na rota manual e 2 → 1 no teste de velocidade. Sem zerar os sinais por spawn, o fallback compartilhado ainda pediria 3 e 2;
+    - nas chamadas avulsas segue 1, e nenhum arquivo de senha sobra no fim.
+  - `golive-gui/tests/linux-password-operation.test.ts`, novo, e três casos novos em `linux-password-fallback.test.ts`. Contra o `main.ts` da `main`, 8 deles falham com essas contagens.
+  - `npm run typecheck:electron` e `bash -n standalone/golivebypass-standalone.sh`.
+
+  **Não verificado:** a troca de rota numa distro real, com sudo, namespace e Discord de verdade.
+
+  **Lacuna conhecida:** no teste de velocidade com o túnel ativo, o arquivo da janela fica no disco durante a medição, até a reativação terminar.
+
 ## [2.0.20-beta-1] - 2026-11-27
 
 ### Adicionado

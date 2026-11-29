@@ -2161,6 +2161,13 @@ async function applyProtonRouteResult(
   if (context.status !== "ACTIVE") return saved;
 
   let installsForWindows: DiscordInstall[] = [];
+  // No Linux a troca inteira e uma operacao so: desativar, reativar e o rollback
+  // usam o mesmo fallback, entao a senha e pedida no maximo uma vez e o arquivo
+  // da janela e apagado no finally.
+  const linuxFallback = IS_LINUX ? createLinuxOperationPasswordFallback() : undefined;
+  // O --uninstall autoriza antes de fechar o Discord: ate ele terminar, a rota
+  // anterior continua ativa.
+  let linuxTunnelDown = false;
   try {
     if (IS_WINDOWS) {
       installsForWindows = await getDiscordInstallsAsync({ forceRefresh: true });
@@ -2181,12 +2188,13 @@ async function applyProtonRouteResult(
       startWindowsRouteWatchdog();
       iniciarWgStatsWatchdog(wgStatsProvider);
     } else if (IS_LINUX) {
-      await linuxDeactivate(() => {});
+      await linuxDeactivate(() => {}, linuxFallback);
+      linuxTunnelDown = true;
       const preflight = await linuxPreflight();
       if (!preflight.ok && !linuxPreflightRepairable(preflight)) {
         throw new Error(`${linuxPreflightMessage(preflight)}${preflight.installCommand ? ` Execute: ${preflight.installCommand}` : ""}`);
       }
-      await linuxActivate(() => {});
+      await linuxActivate(() => {}, linuxFallback);
     }
     return saved;
   } catch (error) {
@@ -2220,15 +2228,26 @@ async function applyProtonRouteResult(
         windowsRouteState = "active";
         startWindowsRouteWatchdog();
         iniciarWgStatsWatchdog(wgStatsProvider);
+      } else if (IS_LINUX && linuxFallback?.declined()) {
+        // Senha cancelada ou recusada: a operacao para aqui, sem reabrir a janela
+        // no rollback. Se o tunel nao caiu, a rota anterior segue ativa com o perfil
+        // restaurado; os vigias que o linuxDeactivate parou voltam a rodar.
+        logger.warn("proton", "rota manual.rollback.sem-senha", { tunel: linuxTunnelDown ? "desativado" : "rota-anterior" });
+        if (!linuxTunnelDown) {
+          iniciarWgStatsWatchdog(linuxWgStats);
+          startLinuxHealthWatchdog();
+        }
       } else if (IS_LINUX) {
-        await linuxDeactivate(() => {});
-        await linuxActivate(() => {});
+        await linuxDeactivate(() => {}, linuxFallback);
+        await linuxActivate(() => {}, linuxFallback);
       }
     } catch (rollbackError) {
       if (IS_WINDOWS) windowsRouteState = "recovery_required";
       logger.error("proton", "rota manual.rollback.falhou", { erro: String((rollbackError as Error)?.message ?? rollbackError) });
     }
     return { ...generated, success: false, manual: true, error: `A rota ${generated.server ?? "selecionada"} não ficou pronta: ${message}` };
+  } finally {
+    linuxFallback?.dispose();
   }
 }
 
@@ -3030,6 +3049,9 @@ const LINUX_GUI_PASSWORD_ATTEMPTS = 3;
 type LinuxPasswordFallback = {
   run: (args: string[], onChunk: (chunk: string) => void) => Promise<{ code: number | null; stdout: string; stderr: string }>;
   dispose: () => void;
+  // true depois que a pessoa cancelou a janela ou esgotou as tentativas: a operacao
+  // para ali e nenhum spawn seguinte dela abre a janela de novo.
+  declined: () => boolean;
 };
 
 function promptLinuxSudoPassword(incorrect: boolean): Promise<string | null> {
@@ -3094,6 +3116,7 @@ function createLinuxPasswordFallback(
 ): LinuxPasswordFallback {
   let passFile: string | null = null;
   let passDir: string | null = null;
+  let declined = false;
   const cleanupFile = () => {
     // O script também apaga no EXIT; aqui vale para cancelamento e erro antes do spawn.
     if (passFile) {
@@ -3114,6 +3137,11 @@ function createLinuxPasswordFallback(
     return passFile;
   };
   const run = async (args: string[], onChunk: (chunk: string) => void) => {
+    // Cancelou ou errou a senha nas tentativas: a operacao para aqui. O spawn
+    // seguinte nem roda, entao a janela nao reabre no meio da mesma operacao.
+    if (declined) {
+      return { code: 1, stdout: "", stderr: "[X] Falha: a senha do sudo foi cancelada ou recusada nesta operação; este passo não foi executado.\n" };
+    }
     const held: string[] = [];
     const emit = (chunk: string) => {
       forwardChunk(chunk);
@@ -3139,10 +3167,19 @@ function createLinuxPasswordFallback(
     // abre zenity/kdialog/pkexec (um dialogo por spawn) e sinaliza
     // provider_missing para o modal responder uma unica vez; o arquivo 0600
     // que ele devolve e reaproveitado pelos demais spawns da operacao
-    // (preparo + ativacao) e apagado no dispose().
+    // (preparo + ativacao; desativar + reativar na troca de rota) e apagado
+    // no dispose().
+    // Cada spawn tem o proprio stderr: o provider_missing ou a senha recusada de
+    // um spawn anterior da operacao nao podem reabrir a janela neste.
+    const spawnScript = (extraEnv: Record<string, string>) => {
+      state.pending = "";
+      state.providerMissing = false;
+      state.guiPasswordRejected = false;
+      return runScript(args, forward, extraEnv);
+    };
     const extraEnv: Record<string, string> = { GOLIVE_SUDO_UI: "1" };
     if (passFile) extraEnv.GOLIVE_SUDO_PASS_FILE = passFile;
-    let result = await runScript(args, forward, extraEnv);
+    let result = await spawnScript(extraEnv);
     if (result.code === 0 || !state.providerMissing) {
       releaseHeld();
       return result;
@@ -3151,14 +3188,15 @@ function createLinuxPasswordFallback(
     // repetir com a senha da GUI é seguro e resolve sozinho (NixOS enxuto, spins).
     let incorrect = false;
     for (let attempt = 0; attempt < LINUX_GUI_PASSWORD_ATTEMPTS; attempt += 1) {
-      state.guiPasswordRejected = false;
       const password = await promptLinuxSudoPassword(incorrect);
       if (password === null) {
+        declined = true;
+        cleanupFile();
         releaseHeld();
         return result;
       }
       const file = storePassword(password);
-      result = await runScript(args, forward, { GOLIVE_SUDO_PASS_FILE: file, GOLIVE_SUDO_UI: "1" });
+      result = await spawnScript({ GOLIVE_SUDO_PASS_FILE: file, GOLIVE_SUDO_UI: "1" });
       if (result.code === 0) return result;
       if (!state.guiPasswordRejected) {
         releaseHeld();
@@ -3166,23 +3204,40 @@ function createLinuxPasswordFallback(
       }
       incorrect = true;
     }
+    // Recusada em todas as tentativas: o arquivo guarda a ultima senha, errada.
+    declined = true;
+    cleanupFile();
     releaseHeld();
     return result;
   };
-  return { run, dispose: cleanupFile };
+  return { run, dispose: cleanupFile, declined: () => declined };
 }
 
-async function linuxActivate(onChunk: (c: string) => void) {
+// Fallback de uma operacao inteira da GUI que encadeia spawns elevados (troca de
+// rota: desativar, reativar e o rollback dela). Quem cria passa o mesmo objeto a
+// linuxDeactivate/linuxActivate e o descarta no finally: a janela responde uma vez
+// e o arquivo 0600 cobre todos os spawns. O parser de elevacao e dele, entao quem
+// recebe o fallback emprestado so repassa o callback da UI.
+function createLinuxOperationPasswordFallback(): LinuxPasswordFallback {
+  const state: LinuxElevationParserState = { pending: "", providerMissing: false, guiPasswordRejected: false };
+  return createLinuxPasswordFallback(state, (chunk) => consumeLinuxElevationEvents(chunk, state));
+}
+
+// `operationFallback`: o fallback de uma operacao que encadeia spawns (troca de
+// rota), criado por createLinuxOperationPasswordFallback. Ele ja consome os eventos
+// de elevacao, entao aqui so segue o callback da UI (consumir duas vezes duplicaria
+// o log), e o dispose fica com quem o criou. Sem ele, o fallback e desta chamada.
+async function linuxActivate(onChunk: (c: string) => void, operationFallback?: LinuxPasswordFallback) {
   const elevationParserState: LinuxElevationParserState = { pending: "", providerMissing: false, guiPasswordRejected: false };
   const forwardLinuxChunk = (chunk: string) => {
     consumeLinuxElevationEvents(chunk, elevationParserState);
     onChunk(chunk);
   };
-  const passwordFallback = createLinuxPasswordFallback(elevationParserState, forwardLinuxChunk);
+  const passwordFallback = operationFallback ?? createLinuxPasswordFallback(elevationParserState, forwardLinuxChunk);
   try {
-    await linuxActivateInner(onChunk, forwardLinuxChunk, passwordFallback);
+    await linuxActivateInner(onChunk, operationFallback ? onChunk : forwardLinuxChunk, passwordFallback);
   } finally {
-    passwordFallback.dispose();
+    if (!operationFallback) passwordFallback.dispose();
   }
 }
 
@@ -3255,7 +3310,8 @@ async function linuxActivateInner(
   persistBypassEnabled(true);
 }
 
-async function linuxDeactivate(onChunk: (c: string) => void) {
+// `operationFallback`: o mesmo contrato do linuxActivate (emprestado, sem dispose aqui).
+async function linuxDeactivate(onChunk: (c: string) => void, operationFallback?: LinuxPasswordFallback) {
   stopProtonFailoverMonitor();
   pararWgStatsWatchdog();
   stopLinuxHealthWatchdog();
@@ -3264,9 +3320,9 @@ async function linuxDeactivate(onChunk: (c: string) => void) {
     consumeLinuxElevationEvents(chunk, elevationParserState);
     onChunk(chunk);
   };
-  const passwordFallback = createLinuxPasswordFallback(elevationParserState, forwardLinuxChunk);
+  const passwordFallback = operationFallback ?? createLinuxPasswordFallback(elevationParserState, forwardLinuxChunk);
   try {
-    const { code, stderr } = await passwordFallback.run(["--uninstall"], forwardLinuxChunk);
+    const { code, stderr } = await passwordFallback.run(["--uninstall"], operationFallback ? onChunk : forwardLinuxChunk);
     if (code !== 0) {
       // Sem manter o marker: o disco continua "nosso"; o boot seguinte reverte a orfa assim
       // que o cliente estiver fechado. O erro vai inteiro para a UI (stderr cortado no fim da
@@ -3277,7 +3333,7 @@ async function linuxDeactivate(onChunk: (c: string) => void) {
       );
     }
   } finally {
-    passwordFallback.dispose();
+    if (!operationFallback) passwordFallback.dispose();
   }
   clearSessionMarker();
   linuxStatusCache = null;
@@ -4685,6 +4741,10 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
   const measurementSessions = typeof manualMeasurementSessions !== "undefined" ? manualMeasurementSessions : undefined;
   measurementSessions?.delete(event.sender.id);
   const signal = operation.controller.signal;
+  // Linux com o tunel ativo: desativar antes da medicao e reativar depois (ou so o
+  // --refresh-route) sao uma operacao so. Um fallback de senha cobre todos os spawns
+  // e o arquivo da janela e apagado no finally do fim deste handler.
+  let linuxRouteFallback: LinuxPasswordFallback | undefined;
   let lastProgress: proton.ProtonOptimizationProgress = { phase: "ping", total: 0, tested: 0, succeeded: 0 };
   const sendProgress = (progress: proton.ProtonOptimizationProgress) => {
     if (!protonOptimizations.isCurrent(operation) || event.sender.isDestroyed()) return;
@@ -4778,7 +4838,8 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
             windowsRouteState = "inactive";
             refreshWindowStatus();
           } else if (IS_LINUX && status === "ACTIVE") {
-            await linuxDeactivate(() => {});
+            linuxRouteFallback ??= createLinuxOperationPasswordFallback();
+            await linuxDeactivate(() => {}, linuxRouteFallback);
           }
         } catch (error) {
           return { success: false, error: `Não foi possível preparar a medição: ${String((error as Error)?.message ?? error)}` };
@@ -4865,24 +4926,18 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
             if (!preflight.ok && !linuxPreflightRepairable(preflight)) {
               throw new Error(`${linuxPreflightMessage(preflight)}${preflight.installCommand ? ` Execute: ${preflight.installCommand}` : ""}`);
             }
+            // Com a medicao, a desativacao acima ja criou o fallback: a senha dada
+            // la cobre a reativacao, sem segunda janela.
+            linuxRouteFallback ??= createLinuxOperationPasswordFallback();
             if (speedTest) {
-              await linuxActivate(() => {});
+              await linuxActivate(() => {}, linuxRouteFallback);
             } else {
               // A troca de rota tambem passa pelo fallback de senha: a janela do
               // app responde uma vez e o arquivo cobre os spawns da operacao
               // (antes este spawn abria o dialogo do sistema por conta propria).
-              const routeElevationState: LinuxElevationParserState = { pending: "", providerMissing: false, guiPasswordRejected: false };
-              const routePasswordFallback = createLinuxPasswordFallback(
-                routeElevationState,
-                (chunk) => consumeLinuxElevationEvents(chunk, routeElevationState),
-              );
-              try {
-                const refreshed = await routePasswordFallback.run(["--refresh-route"], () => {});
-                if (refreshed.code !== 0) {
-                  throw new Error(tailErroScript(refreshed.stderr, 4) || "falha ao atualizar a rota WireGuard");
-                }
-              } finally {
-                routePasswordFallback.dispose();
+              const refreshed = await linuxRouteFallback.run(["--refresh-route"], () => {});
+              if (refreshed.code !== 0) {
+                throw new Error(tailErroScript(refreshed.stderr, 4) || "falha ao atualizar a rota WireGuard");
               }
             }
           }
@@ -4930,6 +4985,8 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
     sendProgress({ ...lastProgress, phase: "failed" });
     return { success: false, error: String((error as Error)?.message ?? error) };
   }).finally(() => {
+    // Todo caminho passa aqui (cancelamento, falha da medicao, erro ou sucesso).
+    linuxRouteFallback?.dispose();
     event.sender.removeListener("destroyed", senderDestroyed);
     protonOptimizations.finish(operation);
   });
