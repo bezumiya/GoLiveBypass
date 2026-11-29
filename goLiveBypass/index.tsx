@@ -195,6 +195,8 @@ let streamTunnelTimer: ReturnType<typeof setInterval> | null = null;
 const streamTunnelSessions = new StreamTunnelSessions();
 const streamTunnelGateway = new StreamTunnelGateway();
 const streamTunnelStops = new StreamTunnelStops();
+const streamTunnelToastTimes = new Map<string, number>();
+let streamTunnelFeedbackRevision = 0;
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let lastNotifiedPendingVersion: string | null = null;
 let lastNotifiedUpdateErrorKey: string | null = null;
@@ -2879,6 +2881,14 @@ function pollStreamClaim() {
     }
 }
 
+function showStreamTunnelFeedback(text: string, kind: PluginToastKind = "message") {
+    const now = Date.now();
+    const previous = streamTunnelToastTimes.get(text);
+    if (previous !== undefined && now - previous < 3_000) return;
+    streamTunnelToastTimes.set(text, now);
+    showToast(text, kind, { duration: kind === "message" ? 8_000 : 5_000 });
+}
+
 function pollStreamTunnel() {
     try {
         if (settings.store.automaticStreamTunnel === false || typeof Native?.pauseStreamTunnel !== "function") {
@@ -2899,10 +2909,19 @@ function pollStreamTunnel() {
         );
         if (!key) return;
         const generation = pluginLifecycleGeneration;
+        const revision = streamTunnelFeedbackRevision;
         void Native.pauseStreamTunnel(key).then(result => {
-            if (generation !== pluginLifecycleGeneration || result.success || result.suppressed) return;
+            if (generation !== pluginLifecycleGeneration || revision !== streamTunnelFeedbackRevision || result.suppressed) return;
+            if (result.success) {
+                showStreamTunnelFeedback("AST: túnel desligado. Sua call voltou à conexão direta.", "success");
+                return;
+            }
             showToast(result.error || "Não consegui pausar o túnel da live. Confira o painel VPN.", "failure");
-        }).catch(error => recordRendererError("Falha ao pausar o túnel da live", error));
+        }).catch(error => {
+            if (generation !== pluginLifecycleGeneration || revision !== streamTunnelFeedbackRevision) return;
+            recordRendererError("Falha ao pausar o túnel da live", error);
+            showToast("AST: não consegui desligar o túnel. Confira o painel VPN.", "failure");
+        });
     } catch (error) {
         recordRendererError("Falha ao observar a live para o túnel automático", error);
     }
@@ -2910,9 +2929,15 @@ function pollStreamTunnel() {
 
 function requestStreamWithTunnel(key: string, send: () => void) {
     streamTunnelStops.confirm(key);
-    if (settings.store.automaticStreamTunnel === false || typeof Native?.prepareStreamTunnel !== "function") return send();
+    if (IS_WEB || !navigator.platform.startsWith("Win") || settings.store.automaticStreamTunnel === false || typeof Native?.prepareStreamTunnel !== "function") return send();
     const generation = pluginLifecycleGeneration;
+    let prepared = false;
     void streamTunnelSessions.start(key, async () => {
+        prepared = true;
+        streamTunnelFeedbackRevision++;
+        showStreamTunnelFeedback(key === "own"
+            ? "AST: preparando a VPN para iniciar sua live..."
+            : "AST: preparando a VPN para assistir à live...");
         const result = await Native.prepareStreamTunnel();
         if (!result.success || result.suppressed || generation !== pluginLifecycleGeneration) return result;
         record(`stream.gateway | aguardando sessão do Discord | tunnel_started=${result.tunnelStarted === true}`);
@@ -2920,7 +2945,11 @@ function requestStreamWithTunnel(key: string, send: () => void) {
         record("stream.gateway | sessão confirmada; liberando pedido da live");
         return result;
     }, send).then(result => {
-        if (generation !== pluginLifecycleGeneration || result.success || result.suppressed) return;
+        if (generation !== pluginLifecycleGeneration || result.suppressed) return;
+        if (result.success) {
+            if (prepared) showStreamTunnelFeedback("AST: conectando a live. Aguarde...");
+            return;
+        }
         showToast(result.error || "Não consegui preparar o túnel para a live.", "failure");
     }).catch(error => {
         if (generation !== pluginLifecycleGeneration) return;
@@ -2974,6 +3003,8 @@ function stopStreamClaimWatch() {
     streamTunnelTimer = null;
     streamTunnelSessions.clear();
     streamTunnelStops.clear();
+    streamTunnelToastTimes.clear();
+    streamTunnelFeedbackRevision++;
     streamTunnelGateway.cancel();
     if (streamClaimTimer !== null) clearInterval(streamClaimTimer);
     streamClaimTimer = null;
@@ -3298,6 +3329,8 @@ export default definePlugin({
         LOGOUT() {
             streamTunnelSessions.clear();
             streamTunnelStops.clear();
+            streamTunnelToastTimes.clear();
+            streamTunnelFeedbackRevision++;
             streamTunnelGateway.cancel();
             record("voce saiu da conta; a VPN do plugin permanece isolada e nao troca a rota automaticamente");
         }

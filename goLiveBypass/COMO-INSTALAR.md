@@ -49,6 +49,10 @@ sem reiniciar o Discord. Isso também vale quando você transmite e assiste ao m
 tempo. A conexão direta permanece entre lives. A primeira preparação pode pedir
 autorização do Windows para controlar o serviço WireSock.
 
+Os toasts do AST avisam quando a VPN está sendo preparada para transmitir ou
+assistir, quando a conexão da live é solicitada e quando o túnel foi desligado
+para retornar à rede direta. Falhas aparecem como avisos de erro.
+
 Ao encerrar uma live, o plugin aguarda o gateway e a confirmação do Discord. Se a
 conexão cair durante o pedido, reenvia o encerramento após retomar a sessão, sem
 reativar a VPN. Os logs `stream.stop` registram o envio e a confirmação.

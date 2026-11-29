@@ -75,6 +75,8 @@ Versão estável que consolida a `2.0.21-beta-1` e a `2.0.21-beta-2`, sem mudan�
 
 ### Adicionado
 
+- **Feedback das etapas do AST.** O plugin Windows mostra toasts ao preparar a VPN para transmitir ou assistir, ao enviar o pedido de conexão e depois de pausar o túnel e voltar à rede direta. Mensagens idênticas próximas são agrupadas; reconexões da mesma sessão, cancelamentos e operações suprimidas não geram confirmações novas. Falhas na pausa também aparecem para o usuário.
+
 - **Plugin Windows: túnel automático para iniciar e assistir a lives, ligado por padrão neste fork.** Usando a configuração salva, o plugin inicia o túnel antes de `STREAM_CREATE` e `STREAM_WATCH`, espera cinco segundos com todas as conexões RTC solicitadas prontas e pausa somente o túnel que controla, sem reiniciar o Discord. O Discord inteiro passa à conexão direta e permanece assim entre lives. A primeira preparação pode pedir UAC para conceder somente ao usuário atual consulta/início/parada do serviço WireSock; as trocas seguintes reutilizam o serviço configurado sem elevação. A opção continua disponível e preserva quem a desligou explicitamente. Restaurar a rede ou desativar o plugin cancela preparações em andamento; uma nova solicitação de live inicia outro ciclo. Em teste real no Windows em 28/11/2026, a média do ping da call caiu de 235,4 ms para 4,3 ms e a live continuou enviando mídia com um receptor após a pausa. Não é roteamento exclusivo do vídeo. GUI, standalone, Linux e macOS mantêm o comportamento atual.
 
 ### Corrigido
