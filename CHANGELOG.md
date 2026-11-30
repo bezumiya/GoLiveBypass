@@ -6,6 +6,17 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Seleção manual de rota: a rota escolhida passa a ter os 15 s de teste que a GUI já permitia, em vez de 6 s (#485, #486).** A escolha manual manda o helper validar o servidor com `-manual-probe`, e essa validação estava presa ao mesmo orçamento de 6 s da triagem automática de finalistas (`candidateProbeTimeout`), dentro de um contexto externo de 15 s que nunca chegava a valer. Numa rota grátis distante, o handshake a frio mais DNS e TLS não cabiam nessa janela, e o helper devolvia `manual route preflight failed: … context deadline exceeded` — o erro que aparece nos dois relatos, com a rota anterior mantida e o usuário sem conseguir trocar de rota. Agora:
+  - `speedtest.ProbeManualCandidate` usa um orçamento próprio de 15 s, separado do `ProbeCandidate` de 6 s, para que o limite maior não afrouxe a triagem automática;
+  - o `main.go` dá 25 s ao contexto externo, para o orçamento interno de 15 s realmente valer.
+  O plugin, o macOS e a GUI já esperavam até 60 s (o plugin, 25 s) por esse helper, então nenhum chamador mudou.
+
+  **Verificado:** `go test ./...`, `go vet ./...` e `gofmt -l` em `tools/proton-confgen`.
+
+  **Não verificado:** a troca de rota numa rede real. **Lacuna conhecida:** o `proton-confgen` Linux embutido em `goLiveBypass/vpn-proton.ts` continua com o orçamento de 6 s até ser regerado de `tools/proton-confgen`, como no #444; no plugin Linux a seleção manual segue sujeita ao limite antigo.
+
 ## [2.0.20] - 2026-11-28
 
 ### Corrigido

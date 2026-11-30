@@ -358,8 +358,10 @@ func generateConfig(cfg *config.Config, vpnClient *vpn.Client) error {
 			})
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		probeErr := speedtest.ProbeCandidate(ctx, cfg.ClientPrivateKey, *server)
+		// The outer guard has to outlast the manual probe budget, otherwise the
+		// inner 15 s window never applies and a slow free route is rejected at 6 s.
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		probeErr := speedtest.ProbeManualCandidate(ctx, cfg.ClientPrivateKey, *server)
 		cancel()
 		if progress != nil {
 			status := "success"
