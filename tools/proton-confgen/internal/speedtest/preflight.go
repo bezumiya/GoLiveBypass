@@ -18,23 +18,36 @@ const (
 	// not use the 1.2s ping budget here. The optimized pool retries rejected
 	// handshakes serially because Proton can briefly reject several tunnels
 	// opened with the same freshly registered client key.
-	candidateProbeTimeout  = 6 * time.Second
+	candidateProbeTimeout = 6 * time.Second
+	// A manual selection has no second candidate to fall back on: the user
+	// picked this exact route and a rejection is final, so it gets the wider
+	// budget the GUI, the plugin and the macOS service already allow. The
+	// tunnel only starts on the first packet, so this window has to cover a
+	// cold handshake, DNS and TLS to a distant free server.
+	manualProbeTimeout     = 15 * time.Second
 	discordGatewayEndpoint = "https://discord.com/api/v9/gateway"
 )
 
 // ProbeCandidate performs the lightweight tunnel check used before the
 // bandwidth comparison. It never creates a host interface or a system route.
 func ProbeCandidate(ctx context.Context, privateKey string, server api.LogicalServer) error {
-	return probeCandidate(ctx, privateKey, server, false)
+	return probeCandidate(ctx, privateKey, server, false, candidateProbeTimeout)
 }
 
 // ProbeCandidateForDiscord also rejects routes that cannot reach Discord's
 // gateway API through the same userspace tunnel.
 func ProbeCandidateForDiscord(ctx context.Context, privateKey string, server api.LogicalServer) error {
-	return probeCandidate(ctx, privateKey, server, true)
+	return probeCandidate(ctx, privateKey, server, true, candidateProbeTimeout)
 }
 
-func probeCandidate(ctx context.Context, privateKey string, server api.LogicalServer, requireDiscord bool) error {
+// ProbeManualCandidate probes the exact route the user chose. It is separate
+// from ProbeCandidate so the wider manual budget cannot leak into the
+// automatic finalist triage, which keeps its bounded 6 s check.
+func ProbeManualCandidate(ctx context.Context, privateKey string, server api.LogicalServer) error {
+	return probeCandidate(ctx, privateKey, server, false, manualProbeTimeout)
+}
+
+func probeCandidate(ctx context.Context, privateKey string, server api.LogicalServer, requireDiscord bool, budget time.Duration) error {
 	peer := vpn.GetBestWireGuardPhysicalServer(&server)
 	if peer == nil {
 		return errors.New("servidor sem um peer WireGuard utilizável")
@@ -44,7 +57,7 @@ func probeCandidate(ctx context.Context, privateKey string, server api.LogicalSe
 		return err
 	}
 	defer closeTunnel()
-	probeCtx, cancel := context.WithTimeout(ctx, candidateProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	return probeHTTP(probeCtx, client, requireDiscord)
 }
