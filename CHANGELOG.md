@@ -6,6 +6,8 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.21-beta-1] - 2026-11-29
+
 ### Corrigido
 
 - **Seleção manual de rota: a rota escolhida passa a ter os 15 s de teste que a GUI já permitia, em vez de 6 s (#485, #486).** A escolha manual manda o helper validar o servidor com `-manual-probe`, e essa validação estava presa ao mesmo orçamento de 6 s da triagem automática de finalistas (`candidateProbeTimeout`), dentro de um contexto externo de 15 s que nunca chegava a valer. Numa rota grátis distante, o handshake a frio mais DNS e TLS não cabiam nessa janela, e o helper devolvia `manual route preflight failed: … context deadline exceeded` — o erro que aparece nos dois relatos, com a rota anterior mantida e o usuário sem conseguir trocar de rota. Agora:
