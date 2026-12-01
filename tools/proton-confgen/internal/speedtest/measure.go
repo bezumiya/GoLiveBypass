@@ -37,8 +37,10 @@ type Result struct {
 }
 
 // ProgressEvent describes public progress from route discovery or measurement.
-// It is deliberately limited to public server metrics; it never contains
-// credentials, keys, or tunnel details.
+// It is deliberately limited to public server metrics and, for a failed
+// candidate, the failure class and the request that failed; it never contains
+// credentials, keys, or tunnel details. ErrorClass and ErrorStep are optional
+// additions: clients that predate them ignore unknown fields.
 type ProgressEvent struct {
 	Phase        string  `json:"phase"`
 	Total        int     `json:"total"`
@@ -55,6 +57,8 @@ type ProgressEvent struct {
 	PingMs       int     `json:"pingMs,omitempty"`
 	ElapsedMs    int     `json:"elapsedMs,omitempty"`
 	Status       string  `json:"status,omitempty"`
+	ErrorClass   string  `json:"errorClass,omitempty"`
+	ErrorStep    string  `json:"errorStep,omitempty"`
 }
 
 // ProgressFunc receives progress synchronously after each state transition.
@@ -67,14 +71,15 @@ type ProgressFunc func(ProgressEvent)
 func MeasureCandidate(ctx context.Context, privateKey string, server api.LogicalServer) (Measurement, error) {
 	peer := vpn.GetBestWireGuardPhysicalServer(&server)
 	if peer == nil {
-		return Measurement{}, errors.New("servidor sem um peer WireGuard utilizável")
+		return Measurement{}, configFailure(errors.New("servidor sem um peer WireGuard utilizável"))
 	}
-	client, closeTunnel, err := tunnelClient(privateKey, *peer)
+	client, closeTunnel, handshook, err := tunnelClient(privateKey, *peer)
 	if err != nil {
-		return Measurement{}, err
+		return Measurement{}, configFailure(err)
 	}
 	defer closeTunnel()
-	return measureHTTP(ctx, client, speedEndpoint, downloadBytes, uploadBytes)
+	measurement, err := measureHTTP(ctx, client, speedEndpoint, downloadBytes, uploadBytes)
+	return measurement, withHandshake(err, handshook)
 }
 
 type countingReader struct {
@@ -94,7 +99,9 @@ func request(ctx context.Context, client *http.Client, method, url string, body 
 	if method == http.MethodPost {
 		requestBody = sent
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, requestBody)
+	// The trace only observes how far the request got, for the failure class.
+	trace := &requestTrace{}
+	req, err := http.NewRequestWithContext(trace.attach(ctx), method, url, requestBody)
 	if err != nil {
 		return 0, err
 	}
@@ -103,14 +110,20 @@ func request(ctx context.Context, client *http.Client, method, url string, body 
 		req.ContentLength = int64(len(body))
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
+	expiredBefore := ctx.Err() != nil
 	start := time.Now()
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		if res != nil {
+			// A refused redirect still carries its status.
+			return 0, httpFailure(res.StatusCode, err)
+		}
+		uploadPending := method == http.MethodPost && sent.count.Load() < int64(len(body))
+		return 0, classifyRequest(ctx, err, trace, expiredBefore, uploadPending)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("medição HTTP %d", res.StatusCode)
+		return 0, httpFailure(res.StatusCode, fmt.Errorf("medição HTTP %d", res.StatusCode))
 	}
 	// Download must have exactly the requested bytes. Upload response is small
 	// and untrusted: consume at most 64 KiB, accepting only completed responses.
@@ -120,13 +133,18 @@ func request(ctx context.Context, client *http.Client, method, url string, body 
 	}
 	n, err := io.Copy(io.Discard, io.LimitReader(res.Body, limit))
 	if err != nil {
-		return 0, err
+		return 0, bodyFailure(ctx, err)
 	}
 	if (expected >= 0 && n != expected) || (expected < 0 && n >= limit) {
-		return 0, errors.New("resposta de medição incompleta ou inválida")
+		// Fewer bytes than requested is a cut transfer; more is not a valid reply.
+		class := classInvalidResponse
+		if expected >= 0 && n < expected {
+			class = classShortRead
+		}
+		return 0, &candidateError{class: class, err: errors.New("resposta de medição incompleta ou inválida")}
 	}
 	if method == http.MethodPost && sent.count.Load() != int64(len(body)) {
-		return 0, errors.New("upload não foi enviado por completo")
+		return 0, &candidateError{class: classShortRead, err: errors.New("upload não foi enviado por completo")}
 	}
 	return time.Since(start), nil
 }
@@ -134,28 +152,28 @@ func request(ctx context.Context, client *http.Client, method, url string, body 
 func measureHTTP(ctx context.Context, client *http.Client, base string, downBytes, upBytes int64) (Measurement, error) {
 	// Warm up WireGuard, DNS and TLS; do not count their setup as transfer RTT.
 	if _, err := request(ctx, client, http.MethodGet, base+"/__down?bytes=0", nil, 0); err != nil {
-		return Measurement{}, err
+		return Measurement{}, failureAt(err, stepWarmup)
 	}
 	latencies := make([]int, 0, 3)
 	for range 3 {
 		elapsed, err := request(ctx, client, http.MethodGet, base+"/__down?bytes=0", nil, 0)
 		if err != nil {
-			return Measurement{}, err
+			return Measurement{}, failureAt(err, stepLatency)
 		}
 		latencies = append(latencies, max(1, int(elapsed.Milliseconds())))
 	}
 	slices.Sort(latencies)
 	down, err := request(ctx, client, http.MethodGet, fmt.Sprintf("%s/__down?bytes=%d", base, downBytes), nil, downBytes)
 	if err != nil {
-		return Measurement{}, err
+		return Measurement{}, failureAt(err, stepDownload)
 	}
 	payload := make([]byte, upBytes)
 	if _, err := rand.Read(payload); err != nil {
-		return Measurement{}, err
+		return Measurement{}, failureAt(err, stepUpload)
 	}
 	up, err := request(ctx, client, http.MethodPost, base+"/__up", payload, -1)
 	if err != nil {
-		return Measurement{}, err
+		return Measurement{}, failureAt(err, stepUpload)
 	}
 	// Mesmo piso de 1 ms da latencia: no Windows o relogio monotonico do Go tem resolucao
 	// grossa e uma transferencia rapida media 0, virando +Inf Mbps (capacity() = 0).
@@ -242,6 +260,7 @@ func selectMeasured(ctx context.Context, candidates []api.LogicalServer, measure
 func selectMeasuredWithProgress(ctx context.Context, candidates []api.LogicalServer, measure func(context.Context, api.LogicalServer) (Measurement, error), progress ProgressFunc) (Result, error) {
 	var results []Result
 	tested := 0
+	failures := map[string]int{}
 	emit := func(event ProgressEvent) {
 		if progress != nil {
 			progress(event)
@@ -263,7 +282,9 @@ func selectMeasuredWithProgress(ctx context.Context, candidates []api.LogicalSer
 			results = append(results, Result{Server: s, Measurement: m})
 			emit(ProgressEvent{Phase: "testing", Total: len(candidates), Tested: tested, Succeeded: len(results), Server: s.Name, DownloadMbps: m.DownloadMbps, UploadMbps: m.UploadMbps, PingMs: m.LatencyMs, ElapsedMs: elapsedMs, Status: "success"})
 		} else {
-			emit(ProgressEvent{Phase: "testing", Total: len(candidates), Tested: tested, Succeeded: len(results), Server: s.Name, ElapsedMs: elapsedMs, Status: "failed"})
+			class, step := FailureOf(err)
+			failures[class]++
+			emit(ProgressEvent{Phase: "testing", Total: len(candidates), Tested: tested, Succeeded: len(results), Server: s.Name, ElapsedMs: elapsedMs, Status: "failed", ErrorClass: class, ErrorStep: step})
 		}
 	}
 	// A global deadline means the comparison was incomplete. Do not promote a
@@ -273,9 +294,12 @@ func selectMeasuredWithProgress(ctx context.Context, candidates []api.LogicalSer
 	// candidate may still be returned.
 	if tested < len(candidates) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		emit(ProgressEvent{Phase: "finalizing", Total: len(candidates), Tested: tested, Succeeded: len(results)})
-		return Result{Tested: tested, Succeeded: len(results)}, ctx.Err()
+		return Result{Tested: tested, Succeeded: len(results)}, withFailureSummary(ctx.Err(), failures)
 	}
 	result, err := best(results)
+	if err != nil {
+		err = withFailureSummary(err, failures)
+	}
 	result.Tested, result.Succeeded = tested, len(results)
 	event := ProgressEvent{Phase: "finalizing", Total: len(candidates), Tested: tested, Succeeded: len(results)}
 	if err == nil {
@@ -294,6 +318,7 @@ func selectMeasuredWithFallbacks(ctx context.Context, primary, fallbacks []api.L
 	}
 	target = min(max(1, target), len(allCandidates))
 	tested, succeeded := 0, 0
+	failures := map[string]int{}
 	results := make([]Result, 0, target)
 	total := min(len(primary), len(allCandidates))
 	if total == 0 {
@@ -328,15 +353,20 @@ func selectMeasuredWithFallbacks(ctx context.Context, primary, fallbacks []api.L
 			succeeded++
 			emit(ProgressEvent{Phase: "testing", Total: total, Tested: tested, Succeeded: succeeded, Server: server.Name, DownloadMbps: measurement.DownloadMbps, UploadMbps: measurement.UploadMbps, PingMs: measurement.LatencyMs, ElapsedMs: elapsedMs, Status: "success"})
 		} else {
-			emit(ProgressEvent{Phase: "testing", Total: total, Tested: tested, Succeeded: succeeded, Server: server.Name, ElapsedMs: elapsedMs, Status: "failed"})
+			class, step := FailureOf(err)
+			failures[class]++
+			emit(ProgressEvent{Phase: "testing", Total: total, Tested: tested, Succeeded: succeeded, Server: server.Name, ElapsedMs: elapsedMs, Status: "failed", ErrorClass: class, ErrorStep: step})
 		}
 	}
 
 	if tested < len(allCandidates) && succeeded < target && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		emit(ProgressEvent{Phase: "finalizing", Total: total, Tested: tested, Succeeded: succeeded})
-		return Result{Tested: tested, Succeeded: succeeded}, ctx.Err()
+		return Result{Tested: tested, Succeeded: succeeded}, withFailureSummary(ctx.Err(), failures)
 	}
 	result, err := best(results)
+	if err != nil {
+		err = withFailureSummary(err, failures)
+	}
 	result.Tested, result.Succeeded = tested, succeeded
 	event := ProgressEvent{Phase: "finalizing", Total: total, Tested: tested, Succeeded: succeeded}
 	if err == nil {

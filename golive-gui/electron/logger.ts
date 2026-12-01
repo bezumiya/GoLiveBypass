@@ -127,6 +127,14 @@ export function clipLogText(value: unknown, max = 2000): string {
   return text.length > limit ? text.slice(0, limit) + "…" : text;
 }
 
+// Como clipLogText, mas guarda o FIM: na saida de um processo que falhou, o motivo fica nas ultimas
+// linhas, e o comeco e so o progresso de antes.
+export function clipLogTail(value: unknown, max = 2000): string {
+  const limit = Math.max(1, Math.floor(max));
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? "…" + text.slice(-limit) : text;
+}
+
 const SENSITIVE_LOG_KEY = /password|senha|token|secret|private(?:key|_key)?|session|credential|auth/i;
 
 export function redactLogValue(value: unknown, key = ""): string {

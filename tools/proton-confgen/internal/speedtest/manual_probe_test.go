@@ -59,6 +59,38 @@ func TestProbeCandidateHonorsCanceledContext(t *testing.T) {
 	}
 }
 
+// A peer that never answers the handshake must be reported as a tunnel
+// failure by both entry points. The traffic stays on loopback: the only
+// packets are handshake initiations to 127.0.0.1:51820, where nothing
+// listens, and the HTTPS request never leaves the userspace tunnel.
+func TestCandidateWithoutHandshakeIsReportedAsTunnelFailure(t *testing.T) {
+	server := api.LogicalServer{
+		Name: "US#silent",
+		Servers: []api.PhysicalServer{{
+			Status:          constants.StatusOnline,
+			EntryIP:         "127.0.0.1",
+			X25519PublicKey: manualProbeKey(t),
+		}},
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelProbe()
+	if class, step := FailureOf(ProbeCandidate(probeCtx, manualProbeKey(t), server)); class != classTunnel || step != stepPreflight {
+		t.Fatalf("ProbeCandidate failure = %q/%q, want %q/%q", class, step, classTunnel, stepPreflight)
+	}
+
+	measureCtx, cancelMeasure := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelMeasure()
+	_, err := MeasureCandidate(measureCtx, manualProbeKey(t), server)
+	if class, step := FailureOf(err); class != classTunnel || step != stepWarmup {
+		t.Fatalf("MeasureCandidate failure = %q/%q, want %q/%q (err=%v)", class, step, classTunnel, stepWarmup, err)
+	}
+
+	if class, _ := FailureOf(ProbeCandidate(context.Background(), manualProbeKey(t), api.LogicalServer{Name: "no-peer"})); class != classConfig {
+		t.Fatalf("a server without a usable peer: class %q, want %q", class, classConfig)
+	}
+}
+
 func TestManualProbeFilteringUsesOneBoundedProbeAndNoSpeedMeasurement(t *testing.T) {
 	candidates := []api.LogicalServer{{Name: "US#manual"}}
 	var calls int

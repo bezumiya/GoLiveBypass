@@ -50,27 +50,30 @@ func ProbeManualCandidate(ctx context.Context, privateKey string, server api.Log
 func probeCandidate(ctx context.Context, privateKey string, server api.LogicalServer, requireDiscord bool, budget time.Duration) error {
 	peer := vpn.GetBestWireGuardPhysicalServer(&server)
 	if peer == nil {
-		return errors.New("servidor sem um peer WireGuard utilizável")
+		return configFailure(errors.New("servidor sem um peer WireGuard utilizável"))
 	}
-	client, closeTunnel, err := tunnelClient(privateKey, *peer)
+	client, closeTunnel, handshook, err := tunnelClient(privateKey, *peer)
 	if err != nil {
-		return err
+		return configFailure(err)
 	}
 	defer closeTunnel()
 	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	return probeHTTP(probeCtx, client, requireDiscord)
+	return withHandshake(probeHTTP(probeCtx, client, requireDiscord), handshook)
 }
 
 func probeHTTP(ctx context.Context, client *http.Client, requireDiscord bool) error {
 	if _, err := request(ctx, client, http.MethodGet, speedEndpoint+"/__down?bytes=0", nil, 0); err != nil {
-		return err
+		return failureAt(err, stepPreflight)
 	}
 	if !requireDiscord {
 		return nil
 	}
 	if _, err := request(ctx, client, http.MethodGet, discordGatewayEndpoint, nil, -1); err != nil {
-		return errors.New("Discord HTTPS inacessível pelo túnel")
+		// The message stays generic; the class keeps what the request saw.
+		failure := failureAt(err, stepDiscord)
+		failure.err = errors.New("Discord HTTPS inacessível pelo túnel")
+		return failure
 	}
 	return nil
 }
@@ -211,6 +214,10 @@ func filterReachableCandidatesWithConcurrency(ctx context.Context, privateKey st
 				// tested already includes this route's first attempt. Emit the
 				// corrected status without inflating the total counter.
 				emitPreflightProgress(progress, candidates[index].Name, len(candidates), tested, succeeded, nil, elapsedMs)
+			} else if retryErr != nil {
+				// The serial retry may fail for another reason than the
+				// overlapping attempt; publish it, again without counting twice.
+				emitPreflightProgress(progress, candidates[index].Name, len(candidates), tested, succeeded, retryErr, elapsedMs)
 			}
 		}
 	}
@@ -218,7 +225,14 @@ func filterReachableCandidatesWithConcurrency(ctx context.Context, privateKey st
 		return nil, ctx.Err()
 	}
 	if succeeded == 0 {
-		return nil, errors.New("nenhum candidato respondeu pelo túnel na verificação rápida")
+		failures := map[string]int{}
+		for _, err := range errorsByIndex {
+			if err != nil {
+				class, _ := FailureOf(err)
+				failures[class]++
+			}
+		}
+		return nil, withFailureSummary(errors.New("nenhum candidato respondeu pelo túnel na verificação rápida"), failures)
 	}
 
 	selected := make([]api.LogicalServer, 0, min(target, succeeded))
@@ -245,13 +259,16 @@ func emitPreflightProgress(progress ProgressFunc, server string, total, tested, 
 	if err == nil {
 		status = "success"
 	}
+	errorClass, errorStep := FailureOf(err)
 	progress(ProgressEvent{
-		Phase:     "preparing",
-		Total:     total,
-		Tested:    tested,
-		Succeeded: succeeded,
-		Server:    server,
-		ElapsedMs: elapsedMs,
-		Status:    status,
+		Phase:      "preparing",
+		Total:      total,
+		Tested:     tested,
+		Succeeded:  succeeded,
+		Server:     server,
+		ElapsedMs:  elapsedMs,
+		Status:     status,
+		ErrorClass: errorClass,
+		ErrorStep:  errorStep,
 	})
 }

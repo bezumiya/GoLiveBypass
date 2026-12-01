@@ -105,6 +105,43 @@ describe("logs do helper Proton", () => {
         expect(JSON.stringify(logs)).not.toContain("203.0.113.9");
     });
 
+    // O helper passou a mandar errorClass/errorStep (e elapsedMs também no preflight manual). O plugin
+    // ainda não os usa: até o helper embutido ser regerado, ele precisa só ignorá-los.
+    it("ignora os campos de falha do helper novo sem perder o progresso nem o erro final", async () => {
+        const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "golive-helper-log-"));
+        temporaryRoots.push(root);
+        const executable = path.join(root, "proton-confgen");
+        fs.writeFileSync(executable, "helper");
+        fs.chmodSync(executable, 0o700);
+        const erro = "nenhum servidor concluiu download e upload pelo túnel; a rota anterior foi preservada (1 tempo_esgotado, 1 http_429)";
+        helperState.stdout = `${JSON.stringify({ success: false, error: erro })}\n`;
+        helperState.stderr = [
+            'GOLIVE_PROGRESS {"phase":"preparing","total":2,"tested":1,"succeeded":0,"server":"NL-FREE#4","elapsedMs":6001,"status":"failed","errorClass":"tunel","errorStep":"preflight"}',
+            'GOLIVE_PROGRESS {"phase":"testing","total":2,"tested":1,"succeeded":0,"server":"US-FREE#9","elapsedMs":12002,"status":"failed","errorClass":"tempo_esgotado","errorStep":"download"}',
+            'GOLIVE_PROGRESS {"phase":"testing","total":2,"tested":2,"succeeded":0,"server":"US-FREE#12","elapsedMs":340,"status":"failed","errorClass":"http_429","errorStep":"aquecimento"}',
+        ].join("\n") + "\n";
+        helperState.code = 1;
+        const logs: Array<{ level: string; event: string; data?: Record<string, unknown> }> = [];
+        const telas: Array<Record<string, unknown>> = [];
+
+        const result = await runConfgen({
+            exePath: executable,
+            args: ["-speed-test", "-progress-json"],
+            log: (level, event, data) => logs.push({ level, event, data }),
+            onProgress: progress => telas.push({ ...progress }),
+        });
+
+        expect(result.code).toBe(1);
+        expect(result.json).toEqual({ success: false, error: erro });
+        expect(String(result.json?.error)).toContain("nenhum servidor concluiu download e upload pelo túnel");
+        expect(telas).toEqual([
+            { phase: "preparing", total: 2, tested: 1, succeeded: 0, server: "NL-FREE#4", status: "failed" },
+            { phase: "testing", total: 2, tested: 1, succeeded: 0, server: "US-FREE#9", status: "failed" },
+            { phase: "testing", total: 2, tested: 2, succeeded: 0, server: "US-FREE#12", status: "failed" },
+        ]);
+        expect(logs.at(-1)?.data).toMatchObject({ exit_code: 1, servidores: "US-FREE#9:falhou,US-FREE#12:falhou" });
+    });
+
     it("o resumo da busca passa pelo filtro do log do plugin sem perder campos", () => {
         const logger = createPluginLogger({ component: "plugin.native" });
         const resumo = criarResumoDeProgresso();
