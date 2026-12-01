@@ -104,6 +104,7 @@ import { caminhoDoConfgenStub, removeConfgenStub, simularHelperEmbutidoAusente }
 import { automaticExcludedCountries } from '../electron/route-failover';
 import { canReuseMeasuredProfile, generateManualProtonConfig, generateOptimalProtonConfig, generateProtonRouteCatalog, generateProtonRoutePool, findProtonConfgenExe, MEASUREMENT_CRITERION_VERSION, removeStagedProtonConfig, runConfgen } from '../electron/proton';
 import * as logger from '../electron/logger';
+import { montarResumo } from '../electron/relato-resumo';
 
 afterAll(removeConfgenStub);
 
@@ -391,6 +392,87 @@ describe('medidor isolado da regra WireSock', () => {
     expect(progress[0]).toMatchObject({ phase: 'testing', total: 6, tested: 1, succeeded: 1, server: 'US#1', downloadMbps: 20 });
     expect(progress[1]).not.toHaveProperty('secret');
     expect(progress[1]).not.toHaveProperty('downloadMbps');
+  });
+
+  it('repassa classe, etapa e tempo do candidato reprovado e descarta tokens estranhos', async () => {
+    state.progressChunks = [
+      'GOLIVE_PROGRESS {"phase":"preparing","total":12,"tested":3,"succeeded":2,"server":"NL-FREE#4","elapsedMs":6001,"status":"failed","errorClass":"tunel","errorStep":"preflight"}\n',
+      'GOLIVE_PROGRESS {"phase":"testing","total":6,"tested":1,"succeeded":0,"server":"US-FREE#9","elapsedMs":12002,"status":"failed","errorClass":"http_429","errorStep":"aquecimento"}\n',
+      'GOLIVE_PROGRESS {"phase":"testing","total":6,"tested":2,"succeeded":0,"server":"US-FREE#10","elapsedMs":-1,"status":"failed","errorClass":"<b>x</b>","errorStep":"Download 4 MiB"}\n',
+    ];
+    const progress: any[] = [];
+    await runConfgen({ args: ['-progress-json'], exePath: findProtonConfgenExe(), onProgress: (value) => progress.push(value) });
+    expect(progress[0]).toEqual({ phase: 'preparing', total: 12, tested: 3, succeeded: 2, server: 'NL-FREE#4', elapsedMs: 6001, status: 'failed', errorClass: 'tunel', errorStep: 'preflight' });
+    expect(progress[1]).toMatchObject({ server: 'US-FREE#9', elapsedMs: 12002, errorClass: 'http_429', errorStep: 'aquecimento' });
+    expect(progress[2]).toEqual({ phase: 'testing', total: 6, tested: 2, succeeded: 0, server: 'US-FREE#10', status: 'failed' });
+  });
+
+  it('registra cada candidato reprovado num aviso que entra no resumo do relato', async () => {
+    state.success = false;
+    state.code = 1;
+    state.error = 'nenhum servidor concluiu download e upload pelo túnel; a rota anterior foi preservada (1 tempo_esgotado, 1 sem_primeiro_byte)';
+    state.progressChunks = [
+      'GOLIVE_PROGRESS {"phase":"ping","total":24,"tested":1,"succeeded":0,"server":"MX-FREE#1","status":"failed"}\n',
+      'GOLIVE_PROGRESS {"phase":"preparing","total":12,"tested":1,"succeeded":0,"server":"NL-FREE#4","elapsedMs":6001,"status":"failed","errorClass":"tunel","errorStep":"preflight"}\n',
+      'GOLIVE_PROGRESS {"phase":"preparing","total":12,"tested":2,"succeeded":1,"server":"US-FREE#9","elapsedMs":812,"status":"success"}\n',
+      'GOLIVE_PROGRESS {"phase":"testing","total":6,"tested":1,"succeeded":0,"server":"US-FREE#9","elapsedMs":12002,"status":"failed","errorClass":"tempo_esgotado","errorStep":"download"}\n',
+      'GOLIVE_PROGRESS {"phase":"testing","total":6,"tested":2,"succeeded":0,"server":"US-FREE#12","elapsedMs":12001,"status":"failed","errorClass":"sem_primeiro_byte","errorStep":"aquecimento"}\n',
+    ];
+    logger._resetForTests();
+    const forwarded: any[] = [];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'golive-candidate-log-'));
+    try {
+      const result = await generateOptimalProtonConfig(dir, { username: 'test', speedTest: true, onProgress: (event) => forwarded.push(event) });
+      expect(result).toEqual({ success: false, error: state.error });
+      expect(forwarded).toHaveLength(5);
+      const recent = logger.getRecent();
+      const linhas = recent.split('\n').filter((linha) => linha.includes('rota candidata reprovada'));
+      expect(linhas).toHaveLength(3);
+      expect(linhas[0]).toContain('[warn][proton] rota candidata reprovada | fase=verificacao server=NL-FREE#4 classe=tunel etapa=preflight elapsedMs=6001');
+      expect(linhas[1]).toContain('fase=velocidade server=US-FREE#9 classe=tempo_esgotado etapa=download elapsedMs=12002');
+      expect(linhas[2]).toContain('fase=velocidade server=US-FREE#12 classe=sem_primeiro_byte etapa=aquecimento elapsedMs=12001');
+      expect(recent).not.toContain('server=MX-FREE#1');
+      expect(recent).toContain('(1 tempo_esgotado, 1 sem_primeiro_byte)');
+      // O resumo abre o relato e nunca é cortado: o último candidato reprovado fica nele, com a contagem.
+      const resumo = montarResumo(recent, logger.stamp());
+      expect(resumo).toContain('server=US-FREE#12 classe=sem_primeiro_byte etapa=aquecimento elapsedMs=12001 [3x no log]');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a rota manual reprovada também registra classe, etapa e tempo', async () => {
+    state.success = false;
+    state.code = 1;
+    state.error = 'manual route preflight failed (tunel, 15.0 s): Get "https://speed.cloudflare.com/__down?bytes=0": context deadline exceeded';
+    state.progressChunks = [
+      'GOLIVE_PROGRESS {"phase":"preparing","total":1,"tested":1,"succeeded":0,"server":"US#8","elapsedMs":15002,"status":"failed","errorClass":"tunel","errorStep":"preflight"}\n',
+    ];
+    logger._resetForTests();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'golive-manual-candidate-log-'));
+    try {
+      const result = await generateManualProtonConfig(dir, { username: 'test@example.test', server: 'US#8' });
+      expect(result).toEqual({ success: false, error: state.error });
+      expect(state.args).toContain('-progress-json');
+      expect(logger.getRecent()).toContain('rota candidata reprovada | fase=verificacao server=US#8 classe=tunel etapa=preflight elapsedMs=15002');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('o stderrTail de uma chamada que falhou guarda o fim do stderr', async () => {
+    state.success = false;
+    state.code = 1;
+    state.progressChunks = [
+      'PRIMEIRA LINHA DO STDERR\n',
+      'GOLIVE_PROGRESS {"phase":"ping","total":24,"tested":1,"succeeded":1,"server":"NL#12","pingMs":42,"status":"success"}\n'.repeat(40),
+      'ULTIMA LINHA: o motivo que importa\n',
+    ];
+    logger._resetForTests();
+    const res = await runConfgen({ args: ['-progress-json'], exePath: findProtonConfgenExe() });
+    expect(res.code).toBe(1);
+    const linha = logger.getRecent().split('\n').find((item) => item.includes('confgen.complete')) ?? '';
+    const tail = linha.slice(linha.indexOf('stderrTail=') + 'stderrTail='.length);
+    expect(tail.startsWith('…')).toBe(true);
+    expect(tail).toContain('ULTIMA LINHA: o motivo que importa');
+    expect(tail).not.toContain('PRIMEIRA LINHA');
+    expect(tail.length).toBeLessThanOrEqual(1201);
   });
 
   it('aceita a fase de ping da triagem no mesmo canal da medição', async () => {

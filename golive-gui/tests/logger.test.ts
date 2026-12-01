@@ -136,6 +136,15 @@ describe("logger", () => {
     expect(logger.redactLogValue("PrivateKey=xyz")).toBe("PrivateKey=[redacted]");
   });
 
+  it("clipLogTail guarda o fim, onde fica o motivo de um processo que falhou", () => {
+    expect(logger.clipLogTail("123456789", 5)).toBe("…56789");
+    expect(logger.clipLogTail("  curto \n texto ", 50)).toBe("curto texto");
+    expect(logger.clipLogTail(undefined, 5)).toBe("");
+    const saida = `${"progresso do ping\n".repeat(200)}Error: motivo real da falha\n`;
+    expect(logger.clipLogTail(saida, 60)).toMatch(/motivo real da falha$/);
+    expect(logger.clipLogText(saida, 60)).not.toContain("motivo real");
+  });
+
   it("tee de console absorve EIO e preserva no ring sem arquivo", () => {
     logger._resetForTests();
     logger.initLogger("/dev/null/caminho-impossivel");

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,23 @@ func TestJSONErrorResponseClassifiesAuthenticationFailures(t *testing.T) {
 				t.Fatalf("success = %v, want false", response["success"])
 			}
 		})
+	}
+}
+
+// The GUI shows the manual preflight error as is and the plugin keeps only its
+// first 200 characters: the class and the time must come before the raw error.
+func TestManualPreflightErrorPutsTheClassBeforeTheRawError(t *testing.T) {
+	raw := fmt.Errorf("Get \"https://speed.cloudflare.com/__down?bytes=0\": %w", context.DeadlineExceeded)
+	err := manualPreflightError(raw, 15002)
+	want := `manual route preflight failed (tempo_esgotado, 15.0 s): Get "https://speed.cloudflare.com/__down?bytes=0": context deadline exceeded`
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("the manual preflight error must keep the wrapped cause")
+	}
+	if response := jsonErrorResponse(err); response["error"] != want || response["success"] != false {
+		t.Fatalf("JSON response = %v", response)
 	}
 }
 

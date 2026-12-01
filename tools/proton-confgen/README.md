@@ -125,6 +125,26 @@ protonvpn-wg-confgen -username myusername -auto-ping -speed-test -speed-test-tra
 
 The trace prints counters for ping, shortlist, tunnel preflight, and speed measurement to stderr. `-progress-json` remains available for machine-readable events; both outputs describe the same run.
 
+#### Failure classes
+
+Every failed candidate, in the tunnel preflight (`"phase":"preparing"`, including `-manual-probe`) and in the speed measurement (`"phase":"testing"`), carries `elapsedMs` (absent below 1 ms), an `errorClass` and, when a request was sent, the `errorStep` that failed: `preflight` or `discord` in the preflight; `aquecimento` (warm-up), `latencia`, `download` or `upload` in the measurement. Both fields are optional; older clients ignore them. When no candidate succeeds, the final error appends the count per class, most frequent first, for example `nenhum servidor concluiu download e upload pelo túnel; a rota anterior foi preservada (6 tempo_esgotado, 4 sem_primeiro_byte, 2 http_429)`. A rejected `-manual-probe` reports its class and time right after the prefix: `manual route preflight failed (tunel, 15.0 s): …`.
+
+| `errorClass` | How it is detected |
+| --- | --- |
+| `configuracao` | No usable WireGuard peer, or the local userspace tunnel could not be built (key, entry IP, netstack). Nothing was sent. |
+| `tunel` | The request failed before any connection existed and the WireGuard device never recorded a completed handshake (read from the device state after the failure). |
+| `dns` | The handshake completed, but the resolver inside the tunnel returned an error before the budget ran out. |
+| `conexao` | The handshake completed, but the TCP connection through the tunnel was refused, reset or did not open within the budget; or the connection dropped before the response started. |
+| `tls` | TCP connected through the tunnel, but the TLS handshake failed or timed out. |
+| `sem_primeiro_byte` | Connection ready and request sent, but no response byte arrived within the budget. |
+| `http_<status>` | A response other than 200, including a refused redirect (`http_302`, `http_429`, `http_503`...). |
+| `leitura_curta` | The response started but ended before the expected size (EOF or reset mid-body), or the upload was not sent in full. |
+| `resposta_invalida` | The body was larger than requested (download) or allowed (64 KiB upload reply). |
+| `tempo_esgotado` | The candidate budget ran out while a body was in transit (download being received or upload being sent), or before the request started. |
+| `outro` | Anything else, including cancellation. |
+
+The stage of a request comes from `net/http/httptrace` (TLS started, connection obtained, first response byte), which only observes the request; budgets, retries and endpoints are unchanged.
+
 ## Examples
 
 ```bash

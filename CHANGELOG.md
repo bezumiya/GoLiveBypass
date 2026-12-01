@@ -6,6 +6,26 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Adicionado
+
+- **Medição de rota Proton: cada rota reprovada passa a dizer o que falhou (#491, #492, #493; #485, #486).** Os relatos da otimização chegam só com `nenhum servidor concluiu download e upload pelo túnel`, e os da rota manual com `manual route preflight failed: … context deadline exceeded`, sem pista do motivo. O helper publicava só sucesso ou falha de cada candidata, a GUI descartava os outros campos do progresso e o `stderrTail` do log guardava o começo do stderr (o ping), não o fim. Nenhum limite mudou: orçamentos, tentativas, endpoints e o User-Agent da medição são os mesmos. Agora:
+  - **Helper:** cada candidata reprovada sai no `GOLIVE_PROGRESS` com `elapsedMs` (que a GUI descartava e a `-manual-probe` não mandava), a classe da falha (`errorClass`) e a requisição que falhou (`errorStep`: `preflight`, `discord`, `aquecimento`, `latencia`, `download` ou `upload`). Vale para a verificação rápida, inclusive a `-manual-probe` e a repetição serial depois da verificação paralela, e para a medição. As classes são `configuracao`, `tunel`, `dns`, `conexao`, `tls`, `sem_primeiro_byte`, `http_<status>`, `leitura_curta`, `resposta_invalida`, `tempo_esgotado` e `outro`, e o README de `tools/proton-confgen` diz como cada uma é detectada. O estágio de cada requisição vem de um `httptrace` que só observa; `tunel` (o handshake WireGuard nunca concluiu) vem do estado do dispositivo, lido depois da falha.
+  - **Erro final:** quando nenhuma rota passa, a mensagem de sempre ganha no fim a contagem por classe: `nenhum servidor concluiu download e upload pelo túnel; a rota anterior foi preservada (6 tempo_esgotado, 4 sem_primeiro_byte, 2 http_429)`. O mesmo vale para `nenhum candidato respondeu pelo túnel na verificação rápida` e para o `context deadline exceeded` do limite global de 180 s. Na rota manual, classe e tempo vêm logo depois do prefixo, para sobreviver ao corte de 200 a 500 caracteres dos clientes: `manual route preflight failed (tunel, 15.0 s): …`.
+  - **GUI:** o progresso repassa os três campos, e cada rota reprovada vira um `warn` `rota candidata reprovada | fase=… server=… classe=… etapa=… elapsedMs=…`. A linha entra no ring buffer do relato, e a última, com a contagem, no resumo. A seleção manual passa a pedir `-progress-json` só para isso. A mensagem de erro da tela já traz a contagem, porque vem do helper.
+  - **`stderrTail`:** o `confgen.complete` de uma chamada que falhou guarda o fim do stderr, com o `logger.clipLogTail` novo. Os outros usos de `clipLogText` querem o começo e não mudaram: os argumentos do helper, o resultado e o stderr do WireSock (o marcador vem na frente) e o teto dos valores do log.
+
+  **Verificado:**
+  - `go test ./...` e `go vet ./...` em `tools/proton-confgen`, e `go test -race` nos pacotes alterados (`internal/speedtest` e `cmd/protonvpn-wg`). Os testes novos usam só servidores `httptest` locais e túneis WireGuard em espaço de usuário no loopback: 429, redirecionamento, servidor parado antes do primeiro byte e no meio do corpo (HTTP/1.1 e HTTP/2), conexão derrubada antes da resposta e no meio do corpo, corpo curto e longo, certificado não confiável, TLS sem resposta, conexão recusada, erro de DNS, handshake sem resposta (`tunel`) e conexão recusada com o handshake concluído (`conexao`). Sem o trace, sem a checagem do handshake, sem a repetição publicada ou sem a contagem, algum teste quebra;
+  - `golive-gui/tests/logger.test.ts`, `proton-speed-selection.test.ts` e `plugin-proton-helper-logging.test.ts`, com casos novos para o repasse dos campos, o log por rota (inclusive no resumo do relato e na rota manual) e o `stderrTail`; e `npm run typecheck:electron`;
+  - compatibilidade: o plugin, sem mudança, ignora os campos novos (teste novo com o `runConfgen` dele), e o `classifyFailure` do macOS, sem mudança, devolve o mesmo código para as mensagens antigas e as novas.
+
+  **Não verificado:** uma medição real contra a Proton e a Cloudflare, e as classes que as redes dos relatos vão mostrar. Isso só aparece quando eles mandarem o log de uma versão com esta mudança.
+
+  **Lacuna conhecida:**
+  - o plugin no Linux usa o `proton-confgen` embutido em `goLiveBypass/vpn-proton.ts`, que só ganha a classificação quando for regerado de `tools/proton-confgen` (como no #444). No Windows, o helper do plugin é compilado de `tools/proton-confgen` no workflow da release;
+  - o macOS só recebe o helper novo quando o app for recompilado (`golive-gui-mac/scripts/build-proton.mjs`). Mesmo assim, `nenhum servidor…` continua virando `no_servers`, com o texto fixo "Nenhum servidor free disponível agora." e sem a contagem; os outros erros a levam no detalhe;
+  - o plugin e o macOS não registram os campos por rota: só a mensagem final chega a eles.
+
 ## [2.0.21-beta-1] - 2026-11-29
 
 ### Corrigido

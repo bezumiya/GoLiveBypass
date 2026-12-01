@@ -361,7 +361,9 @@ func generateConfig(cfg *config.Config, vpnClient *vpn.Client) error {
 		// The outer guard has to outlast the manual probe budget, otherwise the
 		// inner 15 s window never applies and a slow free route is rejected at 6 s.
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		probeStarted := time.Now()
 		probeErr := speedtest.ProbeManualCandidate(ctx, cfg.ClientPrivateKey, *server)
+		probeElapsedMs := max(0, int(time.Since(probeStarted).Milliseconds()))
 		cancel()
 		if progress != nil {
 			status := "success"
@@ -370,13 +372,15 @@ func generateConfig(cfg *config.Config, vpnClient *vpn.Client) error {
 				status = "failed"
 				succeeded = 0
 			}
+			errorClass, errorStep := speedtest.FailureOf(probeErr)
 			progress(speedtest.ProgressEvent{
 				Phase: "preparing", Total: 1, Tested: 1, Succeeded: succeeded,
-				Server: server.Name, Status: status,
+				Server: server.Name, ElapsedMs: probeElapsedMs, Status: status,
+				ErrorClass: errorClass, ErrorStep: errorStep,
 			})
 		}
 		if probeErr != nil {
-			return fmt.Errorf("manual route preflight failed: %w", probeErr)
+			return manualPreflightError(probeErr, probeElapsedMs)
 		}
 	} else if cfg.SpeedTest {
 		const (
@@ -703,6 +707,15 @@ func boolInt(value bool) int {
 	return 0
 }
 
+// manualPreflightError puts the failure class and the time spent right after
+// the prefix: the clients show this message but keep only its first 200 to
+// 500 characters, so the diagnosis must not depend on the length of the raw
+// error. The time is in seconds with one decimal, never a long run of digits.
+func manualPreflightError(probeErr error, elapsedMs int) error {
+	class, _ := speedtest.FailureOf(probeErr)
+	return fmt.Errorf("manual route preflight failed (%s, %.1f s): %w", class, float64(elapsedMs)/1000, probeErr)
+}
+
 // printSpeedTrace is the human-readable counterpart of the JSON progress
 // stream consumed by the GUI. It deliberately reports only route names and
 // measurements, never keys, tokens, or tunnel internals.
@@ -725,7 +738,7 @@ func printSpeedTrace(event speedtest.ProgressEvent) {
 			fmt.Fprintf(os.Stderr, "[3/4] Túnel: validando %d rotas selecionadas\n", event.Total)
 			return
 		}
-		status := "descartada"
+		status := "descartada" + formatFailure(event)
 		if event.Status == "success" {
 			status = "respondeu"
 		}
@@ -741,7 +754,7 @@ func printSpeedTrace(event speedtest.ProgressEvent) {
 		case "success":
 			fmt.Fprintf(os.Stderr, "[4/4] Velocidade %d/%d · %s · ↓ %.1f Mbps · ↑ %.1f Mbps%s\n", event.Tested, event.Total, event.Server, event.DownloadMbps, event.UploadMbps, formatElapsed(event.ElapsedMs))
 		default:
-			fmt.Fprintf(os.Stderr, "[4/4] Velocidade %d/%d · %s · falhou%s\n", event.Tested, event.Total, event.Server, formatElapsed(event.ElapsedMs))
+			fmt.Fprintf(os.Stderr, "[4/4] Velocidade %d/%d · %s · falhou%s%s\n", event.Tested, event.Total, event.Server, formatFailure(event), formatElapsed(event.ElapsedMs))
 		}
 	case "finalizing":
 		fmt.Fprintf(os.Stderr, "[4/4] Velocidade concluída: %d/%d medições válidas\n", event.Succeeded, event.Total)
@@ -753,6 +766,18 @@ func formatElapsed(elapsedMs int) string {
 		return ""
 	}
 	return fmt.Sprintf(" · %d ms", elapsedMs)
+}
+
+// formatFailure is the trace counterpart of errorClass/errorStep.
+func formatFailure(event speedtest.ProgressEvent) string {
+	switch {
+	case event.ErrorClass == "":
+		return ""
+	case event.ErrorStep == "":
+		return fmt.Sprintf(" (%s)", event.ErrorClass)
+	default:
+		return fmt.Sprintf(" (%s em %s)", event.ErrorClass, event.ErrorStep)
+	}
 }
 
 func printSpeedShortlist(candidates []api.LogicalServer, pings map[string]int) {

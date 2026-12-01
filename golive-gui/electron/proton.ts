@@ -135,7 +135,12 @@ export interface ProtonOptimizationProgress {
   downloadMbps?: number;
   uploadMbps?: number;
   pingMs?: number;
+  elapsedMs?: number;
   status?: 'testing' | 'success' | 'failed';
+  /** Candidato que falhou: classe estável do helper (tunel, tempo_esgotado, http_429...). */
+  errorClass?: string;
+  /** Requisição que falhou: preflight, discord, aquecimento, latencia, download ou upload. */
+  errorStep?: string;
 }
 
 export function recordManualMeasurementProgress(
@@ -194,11 +199,31 @@ function validProgress(value: any): ProtonOptimizationProgress | undefined {
   for (const key of ['server', 'country', 'city', 'tier'] as const) {
     if (typeof value[key] === 'string' && value[key].length <= 200) result[key] = value[key];
   }
-  for (const key of ['downloadMbps', 'uploadMbps', 'pingMs', 'load', 'score'] as const) {
+  for (const key of ['downloadMbps', 'uploadMbps', 'pingMs', 'load', 'score', 'elapsedMs'] as const) {
     if (Number.isFinite(value[key]) && value[key] >= 0) result[key] = value[key];
   }
   if (value.status === 'testing' || value.status === 'success' || value.status === 'failed') result.status = value.status;
+  // Os tokens vão para o log e para a janela: só minúsculas, dígitos e "_".
+  for (const key of ['errorClass', 'errorStep'] as const) {
+    if (typeof value[key] === 'string' && /^[a-z0-9_]{1,40}$/.test(value[key])) result[key] = value[key];
+  }
   return result;
+}
+
+/**
+ * Cada rota reprovada na verificação rápida ou na medição de velocidade vira uma linha `warn`: o ring
+ * buffer do relato guarda todas, e o resumo do relato mostra a última com a contagem. Antes só
+ * sobrava "nenhum servidor concluiu…", sem dizer o que falhou em cada rota.
+ */
+export function logFailedCandidate(progress: ProtonOptimizationProgress): void {
+  if (progress.status !== 'failed' || !progress.server || (progress.phase !== 'preparing' && progress.phase !== 'testing')) return;
+  logger.warn('proton', 'rota candidata reprovada', {
+    fase: progress.phase === 'preparing' ? 'verificacao' : 'velocidade',
+    server: progress.server,
+    classe: progress.errorClass ?? 'desconhecida',
+    ...(progress.errorStep ? { etapa: progress.errorStep } : {}),
+    ...(progress.elapsedMs !== undefined ? { elapsedMs: progress.elapsedMs } : {}),
+  });
 }
 
 export function parseConfgenJson(stdout: string): any | undefined {
@@ -321,7 +346,8 @@ export function runConfgen(options: RunConfgenOptions): Promise<{ code: number |
           ...contextoDeFalha,
           stdoutBytes: Buffer.byteLength(stdout, 'utf8'),
           stderrBytes: Buffer.byteLength(stderr, 'utf8'),
-          stderrTail: logger.clipLogText(stderr, 1200),
+          // O fim do stderr: o começo é só o progresso do ping.
+          stderrTail: logger.clipLogTail(stderr, 1200),
         }),
       });
       resolve({ code, stdout, stderr, json: parsedJson });
@@ -845,12 +871,17 @@ export async function generateOptimalProtonConfig(
     autoPing: options.autoPing !== false,
   });
 
+  const onProgress = (progress: ProtonOptimizationProgress) => {
+    logFailedCandidate(progress);
+    options.onProgress?.(progress);
+  };
+
   // Older WireSock filters may include the normal helper. A uniquely named
   // copy outside Discord directories also avoids nesting with those profiles.
   let res;
   try {
     res = options.speedTest
-      ? await runIsolatedSpeedSelection(args, options.signal, options.onProgress, exePath)
+      ? await runIsolatedSpeedSelection(args, options.signal, onProgress, exePath)
       : await runConfgen({ args, timeoutMs: 60000, signal: options.signal, onProgress: options.onProgress, exePath });
   } catch (error) {
     try { fs.rmSync(stagingFile, { force: true }); } catch {}
@@ -982,6 +1013,8 @@ export async function generateManualProtonConfig(
     '-ipv6',
     '-manual-probe',
     '-exclude-countries', 'BR',
+    // Só para o log: a rota reprovada sai com classe, etapa e tempo, como na medição.
+    '-progress-json',
   ];
   if (options.autoPing !== false) args.push('-auto-ping');
   if (options.freeOnly !== false) args.push('-free-only');
@@ -999,6 +1032,7 @@ export async function generateManualProtonConfig(
       args,
       timeoutMs: 60_000,
       signal: options.signal,
+      onProgress: logFailedCandidate,
       exePath,
     });
   } catch (error) {
