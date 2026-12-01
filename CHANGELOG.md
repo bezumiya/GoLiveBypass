@@ -6,6 +6,10 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.21] - 2026-11-30
+
+Versão estável que consolida a `2.0.21-beta-1` e a `2.0.21-beta-2`, sem mudanças adicionais: a seleção manual de rota passa a ter os 15 s que a GUI já esperava (#485, #486) e a medição diz o motivo de cada rota reprovada (#491, #492, #493). O detalhe de cada uma está nas seções das betas abaixo.
+
 ## [2.0.21-beta-2] - 2026-11-30
 
 ### Adicionado
