@@ -6,6 +6,8 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.21-beta-2] - 2026-11-30
+
 ### Adicionado
 
 - **Medição de rota Proton: cada rota reprovada passa a dizer o que falhou (#491, #492, #493; #485, #486).** Os relatos da otimização chegam só com `nenhum servidor concluiu download e upload pelo túnel`, e os da rota manual com `manual route preflight failed: … context deadline exceeded`, sem pista do motivo. O helper publicava só sucesso ou falha de cada candidata, a GUI descartava os outros campos do progresso e o `stderrTail` do log guardava o começo do stderr (o ping), não o fim. Nenhum limite mudou: orçamentos, tentativas, endpoints e o User-Agent da medição são os mesmos. Agora:
