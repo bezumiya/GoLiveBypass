@@ -1,5 +1,14 @@
 # GoLiveBypass — plugin do Vencord/Equicord
 
+O **Automatic Stream Tunnel (AST)** está disponível no plugin Vencord para Windows x64 e vem
+ativado por padrão. Antes de transmitir ou assistir a uma live, inicia a VPN salva; após um
+segundo com as conexões de mídia prontas, pausa o túnel sem reiniciar o Discord. Durante a
+preparação, todo o tráfego do Discord passa pelo túnel; a live permanece conectada quando a
+call volta à rede direta.
+
+O AST foi validado em uso real com Vencord no Windows x64. O Equicord compartilha o código,
+mas ainda não foi validado; Vesktop, plugin Linux, GUI e standalone não têm suporte AST
+confirmado.
 Este zip traz os arquivos fonte do plugin (`index.tsx`, `native.ts`, `stability.ts`,
 `vpn-*.ts` e `manifest.json`) e o helper x64 do Windows
 (`bin/win32-x64/proton-confgen.exe`), que não tem equivalente embutido. No Linux o pacote
@@ -35,6 +44,34 @@ O beta ainda não é um release estável. O updater ignora prereleases quando co
 canal estável; para testar esta linha, instale o código-fonte do plugin e recompile o
 checkout do Equicord/Vencord. A release usa `2.0.21`; a tag GitHub acrescenta
 apenas o prefixo `v`.
+
+## Túnel automático para lives no Windows
+
+**Túnel automático para lives** vem ligado por padrão nas configurações do
+GoLiveBypass. Com a conta Proton ou o arquivo WireGuard já configurado, transmita
+ou assista a uma live normalmente: o plugin inicia o túnel automaticamente antes
+de cada nova transmissão ou entrada em uma live, inclusive após reabrir o Discord.
+Quando o túnel é iniciado, retoma a sessão de conexão do Discord e aguarda sua
+confirmação antes de solicitar a live. Espera um segundo com todas as conexões
+de mídia solicitadas prontas e pausa o túnel
+sem reiniciar o Discord. Isso também vale quando você transmite e assiste ao mesmo
+tempo. A conexão direta permanece entre lives. A primeira preparação pode pedir
+autorização do Windows para controlar o serviço WireSock.
+
+O segundo é a margem de estabilidade antes de solicitar a pausa; o tempo que o
+Windows leva para parar o serviço é uma etapa adicional.
+
+Os toasts do AST avisam quando a VPN está sendo preparada para transmitir ou
+assistir, quando a conexão da live é solicitada e quando o túnel foi desligado
+para retornar à rede direta. Falhas aparecem como avisos de erro.
+
+Ao encerrar uma live, o plugin aguarda o gateway e a confirmação do Discord. Se a
+conexão cair durante o pedido, reenvia o encerramento após retomar a sessão, sem
+reativar a VPN. Os logs `stream.stop` registram o envio e a confirmação.
+
+Você pode desligar a opção para manter o túnel ativo durante a live. Quem já a
+desligou continua com essa preferência preservada. Esse modo se aplica ao plugin
+Windows; GUI, Linux e macOS mantêm o comportamento anterior.
 
 ## Atualizações do plugin
 

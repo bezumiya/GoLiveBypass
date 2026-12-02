@@ -33,6 +33,7 @@ describe("contratos da VPN do plugin", () => {
 
   it("normaliza o modo e os países sem carregar campos desconhecidos", () => {
     expect(normalizeVpnSettings({ mode: "custom", protonCountry: " us, nl, lixo ", unknown: "secret" })).toEqual({
+      automaticStreamTunnel: true,
       mode: "custom",
       customConfigPath: "",
       protonUsername: "",
@@ -43,6 +44,15 @@ describe("contratos da VPN do plugin", () => {
     });
     expect(normalizeVpnSettings({ protonAvoidFreeMexico: true }).protonAvoidFreeMexico).toBe(true);
     expect(normalizeVpnSettings({ protonAvoidFreeMexico: false }).protonAvoidFreeMexico).toBe(false);
+  });
+
+  it.each([
+    [undefined, true],
+    [{}, true],
+    [{ automaticStreamTunnel: true }, true],
+    [{ automaticStreamTunnel: false }, false],
+  ])("usa o túnel automático por padrão e preserva a escolha explícita: %j", (settings, enabled) => {
+    expect(normalizeVpnSettings(settings).automaticStreamTunnel).toBe(enabled);
   });
 
   it("mantém AllowedApps estreito e elimina DNS para o perfil WireSock", () => {

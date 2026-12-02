@@ -14,10 +14,10 @@ import { Worker } from "worker_threads";
 // persistente executa o mesmo PowerShell e devolve o stdout, que o processo principal
 // parseia com o mesmo parser (veredito idêntico ao da leitura síncrona).
 //
-// Só strings cruzam a fronteira. Nenhum objeto do Electron entra na worker, e a worker não
+// Só dados serializáveis cruzam a fronteira. Nenhum objeto do Electron entra na worker, e a worker não
 // usa API do Electron: ela é um `child_process` + `worker_threads` comuns.
 //
-// Uma worker só, para todas as leituras: o handler é síncrono, então watchdog, escada de
+// Uma worker só, para leituras e comandos do AST: o handler é síncrono, então watchdog, escada de
 // confirmação e status do painel são atendidos em série, na ordem em que chegam — sem fila
 // própria, sem worker nova por consulta e sem timer periódico.
 const WORKER_SOURCE = `
@@ -26,31 +26,34 @@ const { execFileSync } = require("child_process");
 
 parentPort.on("message", request => {
     let stdout = null;
+    let failure = null;
     try {
-        const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", request.script], {
+        const output = execFileSync(request.file || "powershell.exe", request.args || ["-NoProfile", "-NonInteractive", "-Command", request.script], {
             encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: request.timeoutMs,
         });
         stdout = String(output ?? "").trim() || null;
-    } catch {
+    } catch (error) {
         stdout = null;
+        failure = { message: String(error.message), code: error.status ?? error.code };
     }
-    parentPort.postMessage({ token: request.token, stdout });
+    parentPort.postMessage({ token: request.token, stdout, error: failure });
 });
 `;
 
 export type WireSockSnapshotRun =
-    | { ran: true; stdout: string | null }
+    | { ran: true; stdout: string | null; error?: { message: string; code?: string | number } }
     // A worker não atendeu: sem `worker_threads` neste ambiente, worker morta no meio da
     // consulta ou consulta que passou do limite de espera. Quem chama decide o que fazer —
     // hoje, voltar para a leitura dentro do processo, que é o comportamento anterior.
     | { ran: false; reason: "unavailable" | "interrupted" };
 
-// Folga sobre o timeout do PowerShell (8s): o `execFileSync` da worker já encerra a consulta
-// pendurada, este limite existe para uma worker que pare de responder por completo.
-const SNAPSHOT_GUARD_MS = 10_000;
+// A folga cobre os comandos em série; iniciar um serviço com UAC pode levar mais que uma
+// consulta de status. O timeout de cada processo continua sendo aplicado pela worker.
+const WORKER_GUARD_MARGIN_MS = 2_000;
 
 interface PendingRun {
     resolve: (run: WireSockSnapshotRun) => void;
+    timeoutMs: number;
 }
 
 const pending = new Map<number, PendingRun>();
@@ -75,14 +78,16 @@ function failPending(): void {
 // Um vigia para a worker inteira, armado só enquanto existe consulta em voo e desarmado
 // quando a última resposta chega. Não é timer por consulta nem timer periódico.
 function armGuard(): void {
-    if (guard !== null) return;
+    disarmGuard();
+    if (pending.size === 0) return;
+    const timeoutMs = [...pending.values()].reduce((sum, run) => sum + run.timeoutMs, WORKER_GUARD_MARGIN_MS);
     guard = setTimeout(() => {
         guard = null;
         const wedged = worker;
         worker = null;
         failPending();
         if (wedged) void wedged.terminate().catch(() => { });
-    }, SNAPSHOT_GUARD_MS);
+    }, timeoutMs);
 }
 
 function dropWorker(instance: Worker): void {
@@ -99,14 +104,14 @@ function ensureWorker(): Worker | null {
         // A worker não segura o processo do Discord aberto; `unref` cobre o encerramento
         // normal e `disposeWireSockSnapshotWorker` encerra explicitamente na saída.
         created.unref();
-        created.on("message", (message: { token?: unknown; stdout?: unknown; } | null) => {
+        created.on("message", (message: { token?: unknown; stdout?: unknown; error?: { message: string; code?: string | number } | null } | null) => {
             const token = Number(message?.token);
             const run = pending.get(token);
             if (!run) return;
             pending.delete(token);
-            if (pending.size === 0) disarmGuard();
+            armGuard();
             const stdout = typeof message?.stdout === "string" && message.stdout ? message.stdout : null;
-            run.resolve({ ran: true, stdout });
+            run.resolve({ ran: true, stdout, ...(message?.error ? { error: message.error } : {}) });
         });
         created.on("error", () => dropWorker(created));
         created.on("exit", () => dropWorker(created));
@@ -120,15 +125,15 @@ function ensureWorker(): Worker | null {
     }
 }
 
-export function runWireSockSnapshotOutsideMainThread(script: string, timeoutMs: number): Promise<WireSockSnapshotRun> {
+function runOutsideMainThread(request: { script?: string; file?: string; args?: string[]; timeoutMs: number }): Promise<WireSockSnapshotRun> {
     const instance = ensureWorker();
     if (!instance) return Promise.resolve({ ran: false, reason: "unavailable" });
     const token = nextToken++;
     return new Promise<WireSockSnapshotRun>(resolve => {
-        pending.set(token, { resolve });
+        pending.set(token, { resolve, timeoutMs: request.timeoutMs });
         armGuard();
         try {
-            instance.postMessage({ token, script, timeoutMs });
+            instance.postMessage({ token, ...request });
         } catch {
             pending.delete(token);
             if (pending.size === 0) disarmGuard();
@@ -136,6 +141,14 @@ export function runWireSockSnapshotOutsideMainThread(script: string, timeoutMs: 
             resolve({ ran: false, reason: "unavailable" });
         }
     });
+}
+
+export function runWireSockSnapshotOutsideMainThread(script: string, timeoutMs: number): Promise<WireSockSnapshotRun> {
+    return runOutsideMainThread({ script, timeoutMs });
+}
+
+export function runWireSockCommandOutsideMainThread(file: string, args: string[], timeoutMs: number): Promise<WireSockSnapshotRun> {
+    return runOutsideMainThread({ file, args, timeoutMs });
 }
 
 export function disposeWireSockSnapshotWorker(): void {

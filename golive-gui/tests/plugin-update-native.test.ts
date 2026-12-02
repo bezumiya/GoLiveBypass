@@ -20,6 +20,28 @@ function updateBlock(): string {
 }
 
 describe("updater nativo do plugin", () => {
+  it.each([false, true])("aguarda a restauração antes de encerrar a worker; falha: %s", async fail => {
+    const source = ts.createSourceFile("native.ts", native, ts.ScriptTarget.Latest, true);
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "shutdown")!;
+    const javascript = ts.transpileModule(declaration.getText(source), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    let complete!: () => void;
+    let disposed = false;
+    const pending = new Promise<void>((resolve, reject) => { complete = () => fail ? reject(new Error("fixture")) : resolve(); });
+    const controller = { cancelProtonLogin() {}, shutdown: () => pending };
+    const exports = {} as { shutdown: (event: unknown) => Promise<void> };
+    new Function("exports", "controller", "disposeWireSockSnapshotWorker", "runLogOperation", "process", javascript)(
+      exports, controller, () => { disposed = true; }, (_prefix: string, operation: () => Promise<void>) => operation(), { platform: "win32" },
+    );
+    const operation = exports.shutdown(null);
+    expect(disposed).toBe(false);
+    const result = fail ? expect(operation).rejects.toThrow("fixture") : expect(operation).resolves.toBeUndefined();
+    complete();
+    await result;
+    expect(disposed).toBe(true);
+  });
+
   it("consulta a coleção de releases e seleciona pelo canal", () => {
     expect(native).toContain("/repos/bezumiya/GoLiveBypass/releases?per_page=20");
     expect(native).not.toContain("/repos/pdl-clay/GoLiveBypass/releases/latest");

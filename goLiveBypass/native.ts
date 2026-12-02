@@ -113,6 +113,7 @@ function requiredFilesForPlatform(platform: NodeJS.Platform = process.platform, 
         "update-security.ts",
         "proton-manual-selection.ts",
         "stability.ts",
+        "stream-tunnel.ts",
         "vpn-controller.ts",
         "vpn-proton.ts",
         "vpn-types.ts",
@@ -404,6 +405,7 @@ function pluginEnabled(): boolean {
 function controllerSettings(): PluginSettingsRecord {
     const stored = pluginSettings();
     return {
+        automaticStreamTunnel: stored.automaticStreamTunnel !== false,
         mode: stored.vpnMode === "custom" ? "custom" : "proton",
         customConfigPath: typeof stored.customConfigPath === "string" ? stored.customConfigPath : "",
         protonUsername: typeof stored.protonUsername === "string" ? stored.protonUsername : "",
@@ -1027,13 +1029,21 @@ export function enableAutomatic(_: IpcMainInvokeEvent) {
     return runLogOperation("vpn-autostart", () => controller.enableAutomatic());
 }
 
+export function prepareStreamTunnel(_: IpcMainInvokeEvent) {
+    return runLogOperation("stream-tunnel-prepare", () => controller.prepareStreamTunnel());
+}
+
+export function pauseStreamTunnel(_: IpcMainInvokeEvent, streamKey: unknown) {
+    return runLogOperation("stream-tunnel-pause", () => controller.pauseStreamTunnel(streamKey));
+}
+
 export function shutdown(_: IpcMainInvokeEvent) {
     // Desativar o userplugin no Windows não reinicia o Discord para não interromper
     // chamadas em andamento. No Linux, contudo, um processo dentro de netns não consegue
     // voltar à rede host sem relaunch; portanto pedimos relaunch externo apenas no Linux.
     controller.cancelProtonLogin();
-    disposeWireSockSnapshotWorker();
-    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux"));
+    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux"))
+        .finally(disposeWireSockSnapshotWorker);
 }
 
 export function restoreNetwork(_: IpcMainInvokeEvent) {
