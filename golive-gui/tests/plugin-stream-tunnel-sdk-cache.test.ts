@@ -16,6 +16,9 @@ function fixture() {
     const candidate = { executable: "client.exe", booster: "booster.exe", executableVersion: "3.8.2.1", boosterVersion: "3.8.2.1" };
     const scan = vi.fn(async () => [candidate]);
     const sandbox = {
+        // O código transpilado roda em modo estrito: o slot precisa existir para a
+        // atribuição abaixo funcionar (`ensure = …`).
+        ensure: null as unknown,
         isWindows: () => true,
         process: { arch: "x64" },
         validatedSdk: null,
