@@ -6,6 +6,14 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.22-beta-2] - 2026-12-02
+
+### Corrigido
+
+- **Perfil e permissões do serviço WireSock no AST (Windows).** O perfil que o serviço lê ao iniciar deixou de ficar na pasta do usuário: o script elevado copia o perfil sanitizado para `%ProgramData%\GoLiveBypass`, confere o SHA-256 da cópia e aplica ACL restrita a SYSTEM/Administradores, com o usuário só podendo ler atributos. A permissão de iniciar/parar concedida ao AST é revogada ao desmarcar a opção, desativar o plugin ou usar **Restaurar rede**. O SDK do WireSock não é mais aceito de pastas graváveis pelo usuário (inclui WinGet por usuário) e o script elevado recusa a pasta do executável se ela permitir escrita a usuários. Diretivas que executam comandos no serviço (`PostUp`, `PreDown` e equivalentes) são removidas do perfil. Instalações anteriores são reconfiguradas para o perfil protegido no primeiro uso do AST, com uma nova elevação.
+
+  **Verificado:** suíte `golive-gui` no Linux, `typecheck:electron`, build do plugin e testes de script/ownership do AST. **Não verificado:** execução real no Windows das ACLs, `RemoveAccessSpecific` e da migração do serviço — precisa de validação em VM antes de promover a estável.
+
 ## [2.0.22-beta-1] - 2026-12-02
 
 ### Adicionado

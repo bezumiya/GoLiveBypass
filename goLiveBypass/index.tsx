@@ -177,7 +177,7 @@ const GatewayConnectionStore: { getSocket(): StreamGatewaySocket } = findStoreLa
 
 const VIDEO_GUARD = "2026-08-video-guard";
 
-const PLUGIN_VERSION = "2.0.22-beta-1";
+const PLUGIN_VERSION = "2.0.22-beta-2";
 const PLUGIN_UPDATE_STATUS_POLL_INTERVAL_MS = 15_000;
 const PLUGIN_UPDATE_STATUS_TIMEOUT_MS = 10_000;
 const PLUGIN_UPDATE_CHECK_TIMEOUT_MS = 2 * 60_000 + 15_000;
@@ -197,6 +197,7 @@ const streamTunnelGateway = new StreamTunnelGateway();
 const streamTunnelStops = new StreamTunnelStops();
 const streamTunnelToastTimes = new Map<string, number>();
 let streamTunnelFeedbackRevision = 0;
+let streamTunnelControlReleased = false;
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let lastNotifiedPendingVersion: string | null = null;
 let lastNotifiedUpdateErrorKey: string | null = null;
@@ -2891,7 +2892,20 @@ function showStreamTunnelFeedback(text: string, kind: PluginToastKind = "message
 
 function pollStreamTunnel() {
     try {
-        if (settings.store.automaticStreamTunnel === false || typeof Native?.pauseStreamTunnel !== "function") {
+        if (settings.store.automaticStreamTunnel === false) {
+            streamTunnelSessions.resetObservation();
+            if (!streamTunnelControlReleased) {
+                streamTunnelControlReleased = true;
+                if (typeof Native?.releaseStreamTunnelControl === "function") {
+                    void Native.releaseStreamTunnelControl().catch(error => {
+                        recordRendererError("Falha ao revogar o controle do túnel da live", error);
+                    });
+                }
+            }
+            return;
+        }
+        streamTunnelControlReleased = false;
+        if (typeof Native?.pauseStreamTunnel !== "function") {
             streamTunnelSessions.resetObservation();
             return;
         }

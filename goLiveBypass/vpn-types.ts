@@ -198,6 +198,9 @@ export function sanitizeWireGuardConfig(raw: string, allowedApps: string): strin
 
     const lines = raw.split(/\r?\n/)
         .filter(line => !/^\s*(?:#@ws:)?AllowedApps\s*=/i.test(line))
+        // O serviço WireSock lê este perfil como SYSTEM: comandos do perfil (PostUp e
+        // equivalentes) não entram no arquivo do serviço.
+        .filter(line => !/^\s*(?:#@ws:)?(?:PreUp|PostUp|PreDown|PostDown|SaveConfig)\s*=/i.test(line))
         .map(line => /^\s*DNS\s*=/i.test(line) ? "" : line);
     // O WireSock só lê AllowedApps dentro de [Peer]; em [Interface] a linha é ignorada e o
     // túnel vale para o computador inteiro. Vai no fim da primeira seção [Peer].

@@ -28,7 +28,7 @@ túnel, use a GUI (Windows e Linux), que aplica o mesmo WireGuard por aplicativo
 
 ## Linha v2 beta
 
-A versão atual do plugin é **2.0.22-beta-1**. Nesta linha, a VPN WireGuard/WireSock é
+A versão atual do plugin é **2.0.22-beta-2**. Nesta linha, a VPN WireGuard/WireSock é
 iniciada e controlada pelo próprio plugin, com estado privado em
 `%LOCALAPPDATA%\\GoLiveBypass\\plugin-vpn` no Windows ou
 `$XDG_DATA_HOME/GoLiveBypass/plugin-vpn` no Linux (por padrão `~/.local/share/GoLiveBypass/plugin-vpn`).
@@ -42,7 +42,7 @@ necessária para o build empacotado.
 
 O beta ainda não é um release estável. O updater ignora prereleases quando consulta o
 canal estável; para testar esta linha, instale o código-fonte do plugin e recompile o
-checkout do Equicord/Vencord. A release usa `2.0.22-beta-1`; a tag GitHub acrescenta
+checkout do Equicord/Vencord. A release usa `2.0.22-beta-2`; a tag GitHub acrescenta
 apenas o prefixo `v`.
 
 ## Túnel automático para lives no Windows
@@ -70,8 +70,13 @@ conexão cair durante o pedido, reenvia o encerramento após retomar a sessão, 
 reativar a VPN. Os logs `stream.stop` registram o envio e a confirmação.
 
 Você pode desligar a opção para manter o túnel ativo durante a live. Quem já a
-desligou continua com essa preferência preservada. Esse modo se aplica ao plugin
-Windows; GUI, Linux e macOS mantêm o comportamento anterior.
+desligou continua com essa preferência preservada. Ao desmarcar a opção, desativar
+o plugin ou usar **Restaurar rede**, o plugin revoga a permissão de iniciar/parar o
+serviço WireSock que havia sido concedida ao usuário; a próxima preparação pede a
+autorização do Windows de novo. O perfil que o serviço lê fica em
+`%ProgramData%\GoLiveBypass`, com acesso restrito a administradores e SYSTEM, e é
+reconfigurado no primeiro uso desta versão. Esse modo se aplica ao plugin Windows;
+GUI, Linux e macOS mantêm o comportamento anterior.
 
 ## Atualizações do plugin
 

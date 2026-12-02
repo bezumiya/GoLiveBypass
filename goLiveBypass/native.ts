@@ -82,7 +82,7 @@ import * as proton from "./vpn-proton";
 import { safeDiagnosticDetail } from "./vpn-types";
 import { createOperationId, createPluginLogger, formatarLinhaDoArquivo, montarResumoDoPlugin, pendingNamespaceRelaunch, trimJsonlTailByBytes, type PluginLogContext } from "./plugin-log";
 
-const PLUGIN_VERSION = "2.0.22-beta-1";
+const PLUGIN_VERSION = "2.0.22-beta-2";
 const PLUGIN_ASSET = "goLiveBypass-vencord.zip";
 const PLUGIN_CHECKSUM_ASSET = `${PLUGIN_ASSET}.sha256`;
 const GITHUB_RELEASES_URL = "https://api.github.com/repos/bezumiya/GoLiveBypass/releases?per_page=20";
@@ -1035,6 +1035,10 @@ export function prepareStreamTunnel(_: IpcMainInvokeEvent) {
 
 export function pauseStreamTunnel(_: IpcMainInvokeEvent, streamKey: unknown) {
     return runLogOperation("stream-tunnel-pause", () => controller.pauseStreamTunnel(streamKey));
+}
+
+export function releaseStreamTunnelControl(_: IpcMainInvokeEvent) {
+    return runLogOperation("stream-tunnel-release", () => controller.releaseStreamTunnelControl());
 }
 
 export function shutdown(_: IpcMainInvokeEvent) {

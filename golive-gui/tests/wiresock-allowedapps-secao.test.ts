@@ -7,7 +7,7 @@ import { sanitizeWireGuardConfig as perfilDoPlugin } from "../../goLiveBypass/vp
 // Fora dela a linha é ignorada e o túnel passa a valer para o computador inteiro: visto no
 // WireSock 3.4.8.1 real com a linha em [Interface], até um curl de controle entrou no túnel.
 const APPS = "C:\\Discord\\Discord.exe, C:\\Discord\\Update.exe";
-const INTERFACE = ["[Interface]", "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "Address = 10.2.0.2/32", "DNS = 10.2.0.1"];
+const INTERFACE = ["[Interface]", "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "Address = 10.2.0.2/32", "DNS = 10.2.0.1", "PostUp = powershell -c calc", "PreDown = cmd /c whoami", "SaveConfig = true"];
 const PEER = ["[Peer]", "PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", "AllowedIPs = 0.0.0.0/0", "Endpoint = 198.51.100.7:51820"];
 
 function secoesDoAllowedApps(conf: string): string[] {
@@ -36,6 +36,7 @@ for (const [nome, gerar] of [["GUI", perfilDaGui], ["plugin", perfilDoPlugin]] a
         expect(secoesDoAllowedApps(conf)).toEqual(["peer"]);
         expect(conf).toContain(`#@ws:AllowedApps = ${APPS}`);
         expect(conf).not.toMatch(/^\s*DNS\s*=/im);
+        expect(conf).not.toMatch(/^\s*(?:#@ws:)?(?:PostUp|PreDown|SaveConfig)\s*=/im);
         expect(conf).toContain("Endpoint = 198.51.100.7:51820");
       });
     }

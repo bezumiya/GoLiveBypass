@@ -23,9 +23,11 @@ function fixture() {
         Native: {
             prepareStreamTunnel: vi.fn(async () => ({ success: true, state: "active", tunnelStarted: true })),
             pauseStreamTunnel: vi.fn(async () => ({ success: true, state: "inactive", suppressed: false })),
+            releaseStreamTunnelControl: vi.fn(async () => true),
         },
         pluginLifecycleGeneration: 1,
         streamTunnelFeedbackRevision: 0,
+        streamTunnelControlReleased: false,
         streamTunnelToastTimes: new Map<string, number>(),
         streamTunnelSessions: new StreamTunnelSessions(),
         streamTunnelStops: new StreamTunnelStops(),
@@ -129,5 +131,14 @@ describe("feedback das etapas do AST", () => {
         await flush();
         expect(app.showToast).toHaveBeenCalledOnce();
         expect(app.showToast.mock.calls[0][1]).toBe("failure");
+    });
+
+    it("revoga o controle do serviço uma vez ao desmarcar a opção", async () => {
+        const app = fixture();
+        app.settings.store.automaticStreamTunnel = false;
+        app.pollStreamTunnel();
+        app.pollStreamTunnel();
+        await flush();
+        expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledOnce();
     });
 });

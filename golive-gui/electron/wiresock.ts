@@ -1320,6 +1320,9 @@ export function formatAllowedApps(paths: string[]): string {
 export function sanitizeWireGuardConfig(raw: string, allowedApps: string): string {
   const lines = raw.split(/\r?\n/)
     .filter((l) => !/^\s*(?:#@ws:)?AllowedApps\s*=/i.test(l))
+    // O serviço WireSock lê este perfil como SYSTEM: comandos do perfil (PostUp e
+    // equivalentes) não entram no arquivo do serviço.
+    .filter((l) => !/^\s*(?:#@ws:)?(?:PreUp|PostUp|PreDown|PostDown|SaveConfig)\s*=/i.test(l))
     // O DNS do perfil WireGuard pode ser aplicado pelo WireSock no escopo do
     // host. O bypass e split-tunnel: o DNS do Windows deve continuar sendo
     // resolvido pelo adaptador do usuario, nao por 10.2.0.1.

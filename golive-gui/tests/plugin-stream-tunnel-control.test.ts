@@ -1,4 +1,5 @@
 import { execFileSync } from "child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -21,7 +22,7 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
     };
 });
 
-import { ensureStreamTunnelControl, stopOwnedWireSock, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
 describe("início automático com serviço existente ou ainda não preparado", () => {
@@ -61,7 +62,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
         });
         const sandbox = {
             exports: {} as { startWireSockService: typeof import("../../goLiveBypass/vpn-windows").startWireSockService },
-            Buffer, path, Date,
+            Buffer, crypto, path, Date,
             process: { arch: "x64", pid: 1 },
             isWindows: () => true,
             formatAllowedApps: () => "Discord.exe",
@@ -69,6 +70,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             inspectWireSockAsync: async () => ({ reliable: true, active: true, owned: true }),
             assertPluginServiceSlot: vi.fn(),
             ensureWireSockInstalled: async () => "fixture.exe",
+            streamTunnelServiceConfigPath: () => String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`,
             sanitizeWireGuardConfig: () => "fixture",
             fs: { mkdirSync: vi.fn(), writeFileSync: vi.fn(), renameSync: vi.fn(), rmSync: vi.fn() },
             resumeServiceScript: () => "resume",
@@ -137,6 +139,34 @@ describe("permissão de controle do serviço da live", () => {
             throw new Error("fixture: permissão negada");
         }) as never);
         expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
+    });
+
+    it("revoga só o start/stop do perfil protegido, sem tocar em serviço de outro perfil", async () => {
+        const config = "C:\\ProgramData\\GoLiveBypass\\wiresock-discord.conf";
+        expect(await revokeStreamTunnelControl(vi.fn(), config)).toBe(true);
+        const [, args] = vi.mocked(execFileSync).mock.calls.find(([file]) => file === "powershell.exe")!;
+        const script = Buffer.from(args![3] as string, "base64").toString("utf16le");
+        expect(script).toContain("S-1-5-21-1-2-3-4");
+        expect(script).toContain("$mask=0x35");
+        expect(script).toContain("if(-not $service){ exit 0 }");
+        expect(script).toContain("RemoveAccessSpecific");
+        expect(script).toContain("sc.exe sdset");
+        expect(script).not.toContain("AddAccess");
+        expect(script.indexOf("if(-not $match.Success")).toBeLessThan(script.indexOf("sc.exe sdset"));
+    });
+
+    it("revogação sem identidade do usuário não edita a DACL", async () => {
+        vi.mocked(execFileSync).mockReturnValue('"fixture","S-1-5-18"' as never);
+        expect(await revokeStreamTunnelControl(vi.fn(), "C:\\ProgramData\\GoLiveBypass\\wiresock-discord.conf")).toBe(false);
+        expect(vi.mocked(execFileSync).mock.calls).toHaveLength(1);
+    });
+
+    it("usa um perfil protegido e não procura o SDK em pasta gravável pelo usuário", () => {
+        expect(streamTunnelServiceConfigPath({ ProgramData: "C:\\ProgramData" }))
+            .toBe("C:\\ProgramData\\GoLiveBypass\\wiresock-discord.conf");
+        const roots = wireSockSearchRoots({ ProgramFiles: "C:\\Program Files", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" });
+        expect(roots.some(root => root.includes("WinGet"))).toBe(false);
+        expect(roots.some(root => root.includes("Users"))).toBe(false);
     });
 
     it.each([false, true])("pausa sem encerrar processo nem elevar se a parada falhar: %s", async failStop => {

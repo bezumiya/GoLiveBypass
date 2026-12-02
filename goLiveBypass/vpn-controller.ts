@@ -820,8 +820,10 @@ export class PluginVpnController {
     }
 
     public prepareStreamTunnel(): Promise<VpnOperationResult> {
-        if (!isSupportedWindowsArchitecture(process.platform, process.arch) || !this.settings().automaticStreamTunnel)
+        if (!isSupportedWindowsArchitecture(process.platform, process.arch))
             return Promise.resolve({ success: true, state: this.state, suppressed: true });
+        if (!this.settings().automaticStreamTunnel)
+            return this.releaseStreamTunnelControl().then(() => ({ success: true, state: this.state, suppressed: true }));
         if (this.optimization || this.routeSelection || this.protonLogin)
             return Promise.resolve({ success: false, state: this.state, error: "Aguarde a operação VPN atual terminar antes de iniciar a live." });
         const revision = this.streamTunnelRevision;
@@ -835,18 +837,31 @@ export class PluginVpnController {
             if (revision !== this.streamTunnelRevision) return { success: false, state: this.state, suppressed: true };
             if (!inspection.reliable || (inspection.active && !inspection.owned))
                 return { success: false, state: this.state, error: "Não consegui confirmar o túnel próprio para iniciar a live. Confira o painel VPN." };
-            if (!inspection.active || this.state !== "active") {
-                const result = await this.startInternal(false, { automatic: true, inspection });
+            // Instalações anteriores apontavam o serviço para o perfil do usuário. Antes de
+            // conceder o controle do serviço, ele é reconfigurado para o perfil protegido.
+            const runtimeConfig = windows.streamTunnelServiceConfigPath();
+            const runtimeKey = runtimeConfig.trim().replace(/^"|"$/g, "").replace(/[\\/]+/g, "\\").toLowerCase();
+            const activeKey = inspection.configPath?.trim().replace(/^"|"$/g, "").replace(/[\\/]+/g, "\\").toLowerCase();
+            const needsMigration = inspection.active && inspection.owned && activeKey !== undefined && activeKey !== runtimeKey;
+            if (!inspection.active || this.state !== "active" || needsMigration) {
+                const result = await this.startInternal(false, { automatic: true, inspection, forceReconfigure: needsMigration });
                 if (!result.success) return result;
                 if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
                     return { success: false, state: this.state, suppressed: true };
                 this.streamTunnelPaused = false;
             }
-            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(this.serviceConfigPath, this.options.log);
+            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
             return this.streamTunnelControlReady
                 ? { success: true, state: this.state, tunnelStarted: !inspection.active }
                 : { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
         });
+    }
+
+    /** Remove o start/stop persistente do AST do serviço WireSock. */
+    public async releaseStreamTunnelControl(): Promise<boolean> {
+        if (!this.streamTunnelControlReady) return true;
+        this.streamTunnelControlReady = false;
+        return windows.revokeStreamTunnelControl(this.options.log, windows.streamTunnelServiceConfigPath());
     }
 
     public pauseStreamTunnel(streamKey: unknown): Promise<VpnOperationResult> {
@@ -923,15 +938,20 @@ export class PluginVpnController {
     }
 
     public shutdown(relaunch = true): Promise<VpnOperationResult> {
+        const controlReady = this.streamTunnelControlReady;
         this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
         this.cancelProtonRouteDiscovery();
         this.cancelProtonRouteSelection();
-        return this.serial(() => this.stopInternal(relaunch));
+        return this.serial(async () => {
+            if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+            return this.stopInternal(relaunch);
+        });
     }
 
     public restoreNetwork(): Promise<VpnOperationResult> {
+        const controlReady = this.streamTunnelControlReady;
         this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
@@ -940,7 +960,10 @@ export class PluginVpnController {
         // Ação explícita do usuário (#306): a restauração manual executa a limpeza
         // mesmo sem ownership comprovado. Boot, watchdog e desativação em segundo
         // plano continuam sem destruir recursos sem prova de ownership.
-        return this.serial(() => this.stopInternal(isLinux(), { manual: true }));
+        return this.serial(async () => {
+            if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+            return this.stopInternal(isLinux(), { manual: true });
+        });
     }
 
     public restartDiscord(): Promise<VpnOperationResult> {
@@ -1852,7 +1875,7 @@ export class PluginVpnController {
         this.options.log("warn", "VPN recusada para preservar WireSock externo", { motivo: this.externalReason });
     }
 
-    private async startInternal(relaunch: boolean, options: { automatic?: boolean; inspection?: windows.WireSockInspection } = {}): Promise<VpnOperationResult> {
+    private async startInternal(relaunch: boolean, options: { automatic?: boolean; inspection?: windows.WireSockInspection; forceReconfigure?: boolean } = {}): Promise<VpnOperationResult> {
         if (isLinux()) return this.startLinuxInternal(relaunch);
         if (!isSupportedWindowsArchitecture(process.platform, process.arch)) {
             this.state = "blocked_external";
@@ -1868,7 +1891,7 @@ export class PluginVpnController {
             this.options.log("warn", "ativação adiada porque o estado do WireSock é desconhecido", { mode: "diagnostic-only" });
             return { success: false, state: this.state, error };
         }
-        if (existing.active && existing.owned) {
+        if (existing.active && existing.owned && !options.forceReconfigure) {
             if (this.state !== "active") {
                 const owner = this.readOwner();
                 this.generation = Math.max(this.generation, owner?.generation ?? 0);

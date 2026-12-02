@@ -32,6 +32,16 @@ const WIRESOCK_DRIVER_NAMES = ["ndiswgc", "ndiswg", "NDISRD"] as const;
 const WIRESOCK_EXECUTABLE = "wiresock-client.exe";
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 
+/**
+ * Perfil que o serviço WireSock lê ao iniciar. Fica fora do perfil do usuário porque o
+ * serviço roda como SYSTEM: quem pode escrever no arquivo pode trocar a rota do computador
+ * ou executar PostUp como SYSTEM. A pasta é criada com ACL restrita pelo script elevado.
+ */
+export function streamTunnelServiceConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+    const programData = env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData";
+    return path.win32.join(programData, "GoLiveBypass", "wiresock-discord.conf");
+}
+
 export type WireSockLogger = (level: "info" | "warn" | "error", message: string, data?: Record<string, unknown>) => void;
 
 export interface WireSockCandidate {
@@ -54,6 +64,8 @@ export interface WireSockInspection {
     managedServices: string[];
     /** PIDs ativos cuja config aponta para o GoLiveBypass (plugin ou GUI). */
     managedProcessIds: number[];
+    /** Perfil do plugin lido do serviço ativo; permite detectar instalações antigas. */
+    configPath?: string;
 }
 
 /**
@@ -365,9 +377,11 @@ export function inspectWireSock(configPath?: string, guiConfigPath?: string, sna
         if (!argument || !guiConfigPath) return false;
         return argument === normalizedPath(guiConfigPath) || (guiPoolPrefix !== null && argument.startsWith(guiPoolPrefix));
     };
+    const pluginConfigPath = normalizedPath(configPath);
+    const runtimeConfigPath = normalizedPath(streamTunnelServiceConfigPath());
     const classify = (commandLine: string | null): "plugin" | "gui" | "external" | null => {
         const argument = configArgument(commandLine);
-        if (argument !== null && argument === normalizedPath(configPath)) return "plugin";
+        if (argument !== null && (argument === pluginConfigPath || argument === runtimeConfigPath)) return "plugin";
         if (isGuiConfig(argument)) return "gui";
         if (commandLine && commandLine.trim().length > 0) return "external";
         return null;
@@ -410,7 +424,11 @@ export function inspectWireSock(configPath?: string, guiConfigPath?: string, sna
     const hasManaged = managedServices.length + managedProcessIds.length > 0;
     const hasOwn = ownServices.length + ownProcesses.length > 0;
     if (hasOwn && !hasManaged && externalCount === 0)
-        return { active, owned: true, reliable: true, services, processIds, reason: null, origin: "plugin", managedServices: [], managedProcessIds: [] };
+        return {
+            active, owned: true, reliable: true, services, processIds, reason: null, origin: "plugin",
+            managedServices: [], managedProcessIds: [],
+            configPath: ownServices.map(name => configArgument(commandOf(name))).find((argument): argument is string => argument !== null) ?? pluginConfigPath,
+        };
 
     let origin: WireSockOrigin;
     let reason: string;
@@ -446,7 +464,9 @@ export function wireSockSearchRoots(env: NodeJS.ProcessEnv = process.env): strin
         .filter((value): value is string => Boolean(value));
     const roots = new Set<string>();
     for (const directory of programFiles) roots.add(path.join(directory, "WireSock Secure Connect"));
-    if (env.LOCALAPPDATA) roots.add(path.join(env.LOCALAPPDATA, "Microsoft", "WinGet", "Packages"));
+    // WinGet por usuário fica em %LOCALAPPDATA%\Microsoft\WinGet\Packages, que o próprio
+    // usuário reescreve. O serviço WireSock roda como SYSTEM e não pode executar um binário
+    // dessa pasta; sem a raiz, o SDK oficial é instalado em Program Files sob elevação.
     return [...roots];
 }
 
@@ -455,10 +475,21 @@ function pairIfPresent(executable: string): { executable: string; booster: strin
     return fs.existsSync(executable) && fs.existsSync(booster) ? { executable, booster } : null;
 }
 
+function isUserWritablePath(file: string, env: NodeJS.ProcessEnv = process.env): boolean {
+    const target = normalizedPath(file);
+    return [env.LOCALAPPDATA, env.APPDATA, env.USERPROFILE, env.TEMP, env.TMP]
+        .filter((root): root is string => Boolean(root))
+        .some(root => {
+            const base = normalizedPath(root).replace(/\\+$/, "");
+            return target === base || target.startsWith(`${base}\\`);
+        });
+}
+
 function candidatePairs(env: NodeJS.ProcessEnv = process.env): Array<{ executable: string; booster: string }> {
     const pairs: Array<{ executable: string; booster: string }> = [];
     const seen = new Set<string>();
     const add = (executable: string) => {
+        if (isUserWritablePath(executable, env)) return;
         const pair = pairIfPresent(executable);
         const key = executable.toLowerCase();
         if (pair && !seen.has(key)) {
@@ -468,17 +499,6 @@ function candidatePairs(env: NodeJS.ProcessEnv = process.env): Array<{ executabl
     };
     for (const root of wireSockSearchRoots(env)) {
         for (const relative of [WIRESOCK_EXECUTABLE, path.join("sdk", WIRESOCK_EXECUTABLE)]) add(path.join(root, relative));
-        if (!/Packages$/i.test(root)) continue;
-        try {
-            for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-                if (!entry.isDirectory() || !/wiresock|ntkernel\.wiresock/i.test(entry.name)) continue;
-                const packageRoot = path.join(root, entry.name);
-                for (const layout of [packageRoot, path.join(packageRoot, "x64")]) {
-                    add(path.join(layout, WIRESOCK_EXECUTABLE));
-                    add(path.join(layout, "sdk", WIRESOCK_EXECUTABLE));
-                }
-            }
-        } catch {}
     }
     return pairs;
 }
@@ -1193,11 +1213,52 @@ export function validateWireGuardProfile(raw: string): WireGuardConfigValidation
     return validateWireGuardConfig(raw);
 }
 
-function serviceScript(executable: string, configPath: string): string {
+function serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string {
     const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
     return `$ErrorActionPreference='Stop'
 try {
   $name='wiresock-client-service'
+  $source=${quotePowerShell(sourcePath)}
+  $target=${quotePowerShell(configPath)}
+  $sha=${quotePowerShell(sha256)}
+  # O serviço roda como SYSTEM: o binário escolhido não pode estar numa pasta que o
+  # usuário consiga reescrever (WinGet por usuário, TEMP etc.).
+  $exeAcl=Get-Acl -LiteralPath (Split-Path -Parent ${quotePowerShell(executable)})
+  $current=[Security.Principal.WindowsIdentity]::GetCurrent().User
+  $writeMask=[System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Modify -bor [System.Security.AccessControl.FileSystemRights]::FullControl -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+  foreach($ace in $exeAcl.Access){
+    if($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){ continue }
+    if(($ace.FileSystemRights -band $writeMask) -eq 0){ continue }
+    try { $aceSid=$ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { continue }
+    if($aceSid -eq $current -or $aceSid.Value -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){ throw 'A pasta do WireSock é gravável pelo usuário; instale o SDK em Program Files' }
+  }
+  if(-not (Test-Path -LiteralPath $source -PathType Leaf)){ throw 'O perfil do serviço não está disponível' }
+  $dir=Split-Path -Parent $target
+  if(-not (Test-Path -LiteralPath $dir)){ New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+  $inherit=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+  $none=[System.Security.AccessControl.PropagationFlags]::None
+  $acl=New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetAccessRuleProtection($true,$false)
+  foreach($sid in @('S-1-5-18','S-1-5-32-544')){
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl',$inherit,$none,'Allow')))
+  }
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('S-1-5-32-545','Traverse',$none,$none,'Allow')))
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('S-1-5-32-545','ReadAttributes',$inherit,$none,'Allow')))
+  Set-Acl -LiteralPath $dir -AclObject $acl
+  Copy-Item -LiteralPath $source -Destination $target -Force
+  # O hash é conferido na cópia de admin: se o arquivo do usuário mudar durante a cópia,
+  # nada é publicado e o serviço não inicia com um perfil que o usuário controle.
+  if((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ine $sha){
+    Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+    throw 'O perfil do serviço mudou durante a preparação'
+  }
+  $fileAcl=New-Object System.Security.AccessControl.FileSecurity
+  $fileAcl.SetAccessRuleProtection($true,$false)
+  foreach($sid in @('S-1-5-18','S-1-5-32-544')){
+    $fileAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','None','None','Allow')))
+  }
+  $fileAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('S-1-5-32-545','ReadAttributes','None','None','Allow')))
+  Set-Acl -LiteralPath $target -AclObject $fileAcl
   $expected=${quotePowerShell(expected)}
   $service=Get-Service -Name $name -ErrorAction SilentlyContinue
   if($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force; $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20)) }
@@ -1252,6 +1313,42 @@ try {
     }
 }
 
+export async function revokeStreamTunnelControl(log: WireSockLogger, configPath = streamTunnelServiceConfigPath()): Promise<boolean> {
+    if (!isWindows()) return true;
+    try {
+        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000);
+        const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
+        if (!sid) throw new Error("Não consegui identificar o usuário Windows para revogar o controle do túnel.");
+        const script = `$ErrorActionPreference='Stop'
+try {
+  $name='wiresock-client-service'
+  $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+  if(-not $service){ exit 0 }
+  $match=[regex]::Match([string]$service.PathName,'(?i)(?:^|\\s)-config\\s+(?:"([^"]+)"|(\\S+))')
+  $actual=if($match.Groups[1].Success){$match.Groups[1].Value}else{$match.Groups[2].Value}
+  if(-not $match.Success -or [IO.Path]::GetFullPath($actual) -ine ${quotePowerShell(path.win32.resolve(configPath))}){ exit 0 }
+  $sddl=(& sc.exe sdshow $name | Where-Object { $_.Trim().StartsWith('D:') }) -join ''
+  if($LASTEXITCODE -ne 0 -or -not $sddl){ throw 'Não consegui consultar a permissão do serviço WireSock' }
+  $security=[Security.AccessControl.CommonSecurityDescriptor]::new($false,$false,$sddl)
+  $sid=[Security.Principal.SecurityIdentifier]::new(${quotePowerShell(sid)})
+  $mask=0x35
+  $granted=0
+  foreach($ace in $security.DiscretionaryAcl){
+    if($ace.SecurityIdentifier -eq $sid -and $ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed){ $granted=$granted -bor $ace.AccessMask }
+  }
+  if(($granted -band $mask) -eq 0){ exit 0 }
+  $security.DiscretionaryAcl.RemoveAccessSpecific([Security.AccessControl.AccessControlType]::Allow,$sid,$mask)
+  $updatedSddl=$security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
+  & sc.exe sdset $name $updatedSddl
+  if($LASTEXITCODE -ne 0){ throw 'Não consegui revogar o controle automático do túnel' }
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log);
+    } catch (error) {
+        log("warn", "não consegui revogar o controle automático do túnel", { erro: logError(error) });
+        return false;
+    }
+}
+
 function resumeServiceScript(executable: string, configPath: string): string {
     const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
     return `$ErrorActionPreference='Stop'
@@ -1266,14 +1363,16 @@ try {
 
 function pauseServiceScript(configPath: string, services: string[]): string {
     // Mantém sc.exe stop, compatível com as permissões mínimas já concedidas pelo AST.
+    const allowed = [path.win32.resolve(configPath), path.win32.resolve(streamTunnelServiceConfigPath())];
     return `$ErrorActionPreference='Stop'
 try {
+  $allowed=@(${allowed.map(quotePowerShell).join(",")})
   foreach($name in @(${services.map(quotePowerShell).join(",")})){
     $service=Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction Stop
     if(-not $service){ continue }
     $match=[regex]::Match([string]$service.PathName,'(?i)(?:^|\\s)--?config\\s+(?:"([^"]+)"|(\\S+))')
     $actual=if($match.Groups[1].Success){$match.Groups[1].Value}else{$match.Groups[2].Value}
-    if(-not $match.Success -or [IO.Path]::GetFullPath($actual) -ine ${quotePowerShell(path.resolve(configPath))}){ throw 'O serviço WireSock não usa o perfil do plugin' }
+    if(-not $match.Success -or $allowed -notcontains [IO.Path]::GetFullPath($actual)){ throw 'O serviço WireSock não usa o perfil do plugin' }
     $controller=Get-Service -Name $name
     if($controller.Status -ne 'Stopped'){
       if($controller.Status -ne 'StopPending'){
@@ -1315,18 +1414,20 @@ export async function startWireSockService(
     if (current.active && !current.owned) throw new Error(current.reason || "WireSock externo já está ativo.");
     const executable = await ensureWireSockInstalled(log);
     const target = path.resolve(configPath);
+    const serviceTarget = streamTunnelServiceConfigPath();
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const sanitized = sanitizeWireGuardConfig(rawConfig, allowedApps);
     const staging = `${target}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(staging, sanitized, "utf8");
     fs.renameSync(staging, target);
+    const digest = crypto.createHash("sha256").update(sanitized, "utf8").digest("hex");
 
     let resumed = false;
     let resumedInspection: WireSockInspection | null = null;
     try {
         if (options.resumeExisting || options.preferExisting) {
             try {
-                const script = `${resumeServiceScript(executable, target)}\n${wireSockSnapshotScript(VPN_SERVICE_NAMES)}`;
+                const script = `${resumeServiceScript(executable, serviceTarget)}\n${wireSockSnapshotScript(VPN_SERVICE_NAMES)}`;
                 const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
                 resumed = true;
                 const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
@@ -1338,7 +1439,7 @@ export async function startWireSockService(
         if (!resumed) {
             // A retomada valida o comando exato do serviço; reconfigurá-lo exige uma inspeção nova.
             await assertPluginServiceSlot(configPath);
-            await runWindowsCommand("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, target)), 120_000);
+            await runWindowsCommand("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, serviceTarget, target, digest)), 120_000);
         }
     } catch (error) {
         try { fs.rmSync(staging, { force: true }); } catch {}
@@ -1483,7 +1584,7 @@ export async function stopOwnedWireSock(
     for (const name of serviceOnly ? [] : initial.services) {
         // Serviços listados são os que a leitura confirmou em execução; na ação
         // manual a parada segue mesmo sem o argumento de configuração legível.
-        if (manual || containsConfig(serviceCommand(name), configPath)) {
+        if (manual || containsConfig(serviceCommand(name), configPath) || containsConfig(serviceCommand(name), streamTunnelServiceConfigPath())) {
             if (!runAsAdministrator("sc.exe", ["stop", name], log))
                 log("warn", "não consegui solicitar parada do serviço WireSock", { servico: name, modo: manual ? "manual" : "proprio" });
         }
