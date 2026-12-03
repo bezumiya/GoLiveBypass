@@ -1431,10 +1431,15 @@ try {
 } catch { [Console]::Error.WriteLine($_.Exception.Message) }`;
 }
 
+// A falha sai com 1 quando a parada foi pedida, ou já estava em curso, e não se confirmou: o serviço
+// ainda pode parar, e quem chama segue lendo o estado. Sai com 2 quando nenhuma parada foi pedida,
+// porque o serviço está em outro perfil, o sc.exe stop foi negado ou a leitura do serviço falhou
+// antes. O serviço segue como estava, e esperar por ele não muda nada.
 function pauseServiceScript(configPath: string, services: string[]): string {
     // Mantém sc.exe stop, compatível com as permissões mínimas já concedidas pelo AST.
     const allowed = [path.win32.resolve(configPath), path.win32.resolve(streamTunnelServiceConfigPath())];
     return `$ErrorActionPreference='Stop'
+$requested=$false
 try {
   $allowed=@(${allowed.map(quotePowerShell).join(",")})
   foreach($name in @(${services.map(quotePowerShell).join(",")})){
@@ -1449,11 +1454,12 @@ try {
         & sc.exe stop $name | Out-Null
         if($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062){ throw 'Falha ao solicitar parada do serviço WireSock' }
       }
+      $requested=$true
       $controller.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))
     }
   }
   ${wireSockSnapshotScript(VPN_SERVICE_NAMES)}
-} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+} catch { [Console]::Error.WriteLine($_.Exception.Message); if($requested){ exit 1 }; exit 2 }`;
 }
 
 // O script vai uma vez só, como literal, e o próprio wrapper o codifica para o processo elevado.
@@ -1869,6 +1875,10 @@ export async function stopOwnedWireSock(
         log("warn", "restauração manual segue sem ownership comprovado", { motivo: initial.reason || UNKNOWN_WIRESOCK_STATE, servicos: initial.services, pids: initial.processIds });
 
     let confirmedStopped: WireSockInspection | null = null;
+    // A pausa que sai com 2 nem pediu a parada (veja o pauseServiceScript), e só a leitura final
+    // decide. As 20 leituras seguravam a fila do controlador por 10 s ou mais sem mudar o resultado.
+    // Com 1, ou sem código de saída, como no timeout, uma parada lenta ainda pode terminar nelas.
+    let stopNotRequested = false;
     if (serviceOnly) {
         try {
             const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", pauseServiceScript(configPath, initial.services)], 30_000);
@@ -1876,6 +1886,7 @@ export async function stopOwnedWireSock(
             const current = inspectWireSock(configPath, undefined, snapshot);
             if (current.reliable && !current.active) confirmedStopped = current;
         } catch (error) {
+            stopNotRequested = (error as { code?: unknown } | null)?.code === 2;
             log("warn", "não consegui pausar o serviço WireSock sem elevação", { erro: logError(error) });
         }
     }
@@ -1888,7 +1899,7 @@ export async function stopOwnedWireSock(
         }
     }
     if (manual && initial.processIds.length) killProcesses(initial.processIds, "da restauração manual", log);
-    for (let attempt = 0; !confirmedStopped && attempt < (serviceOnly ? 20 : 2); attempt++) {
+    for (let attempt = 0; !confirmedStopped && attempt < (serviceOnly ? (stopNotRequested ? 0 : 20) : 2); attempt++) {
         await wait(500);
         const current = await (serviceOnly ? inspectWireSockUntilReliableAsync(configPath) : inspectWireSockUntilReliable(configPath));
         if (!current.reliable) {
@@ -1925,6 +1936,13 @@ export async function stopOwnedWireSock(
     const networkLockReset = false;
     const dnsCleared = false;
     const residual = confirmedStopped ?? await (serviceOnly ? inspectWireSockUntilReliableAsync(configPath) : inspectWireSockUntilReliable(configPath));
+    // Sem as leituras do laço, na pausa que nem pediu a parada, esta é a única depois do script. Um
+    // WireSock que não é nosso dá o erro de WireSock externo, como no laço, e não o de resíduo próprio.
+    if (residual.reliable && residual.active && !residual.owned) {
+        const error = residual.reason || "WireSock externo apareceu durante a limpeza";
+        log("error", "limpeza encontrou WireSock externo na leitura final", { motivo: error });
+        return { stopped: false, servicesResidual: residual.services, processResidual: residual.processIds, networkLockReset: false, dnsCleared: false, dnsFlushed: false, error };
+    }
     const stopped = residual.reliable && !residual.active;
     let dnsFlushed = false;
     if (!serviceOnly && stopped && initial.active && initial.owned) {

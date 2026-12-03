@@ -544,6 +544,68 @@ describe("permissão de controle do serviço da live", () => {
         expect(vi.mocked(execFileSync).mock.calls.some(([file, args]) => file === "taskkill.exe" || args?.includes("-EncodedCommand"))).toBe(false);
     });
 
+    /**
+     * Pausa do serviço próprio com o script saindo com `exit`. As leituras do estado depois dele
+     * mostram o serviço parado a partir da leitura `stoppedAt` ou, com `foreign`, com outro perfil.
+     * Devolve o resultado, as leituras e o tempo esperado até ele, com o relógio simulado.
+     */
+    async function pauseExiting(exit: number, fixture: { stoppedAt?: number; foreign?: boolean } = {}) {
+        const config = "C:\\fixture\\wiresock-discord.conf";
+        const command = `"C:\\fixture\\wiresock-client.exe" service -config "${fixture.foreign ? "C:\\fixture\\outro.conf" : config}"`;
+        let readings = 0;
+        vi.mocked(execFileSync).mockImplementation(((file: string, args: string[]) => {
+            const script = String(args?.[3] ?? "");
+            if (file === "powershell.exe" && script.includes("sc.exe stop")) throw Object.assign(new Error("fixture: pausa falhou"), { status: exit });
+            if (file === "powershell.exe" && script.includes("ConvertTo-Json")) {
+                const running = ++readings < (fixture.stoppedAt ?? Infinity);
+                return JSON.stringify({
+                    services: [
+                        { name: "wiresock-client-service", state: running ? "Running" : "Stopped", command, processId: running ? 4242 : 0 },
+                        { name: "wiresock-pro-client-service", state: "Missing", command: null, processId: 0 },
+                    ],
+                    processes: running ? [{ pid: 4242, commandLine: command }] : [],
+                });
+            }
+            throw new Error(`fixture: comando inesperado ${file}`);
+        }) as never);
+        const own: WireSockInspection = { active: true, owned: true, reliable: true, origin: "plugin", services: ["wiresock-client-service"], processIds: [4242], managedServices: [], managedProcessIds: [], reason: null };
+        const log = vi.fn();
+        vi.useFakeTimers();
+        try {
+            const started = Date.now();
+            const result = stopOwnedWireSock(config, log, own, { serviceOnly: true }).then(cleanup => ({ cleanup, waited: Date.now() - started }));
+            await vi.advanceTimersByTimeAsync(30_000);
+            return { ...await result, readings, log };
+        } finally {
+            vi.useRealTimers();
+        }
+    }
+
+    it.each([
+        ["o sc.exe stop negado", false, "O WireSock próprio ainda permanece ativo.", "limpeza deixou resíduo WireSock próprio"],
+        ["o serviço já em outro perfil", true, "WireSock externo já está ativo fora do GoLiveBypass.", "limpeza encontrou WireSock externo na leitura final"],
+    ])("pausa que nem pediu a parada, com %s, fica só com a leitura final", async (_name, foreign, error, message) => {
+        const { cleanup, waited, readings, log } = await pauseExiting(2, { foreign });
+        expect(cleanup.stopped).toBe(false);
+        expect(cleanup.error).toBe(error);
+        expect(readings).toBe(1);
+        expect(waited).toBe(0);
+        expect(log).toHaveBeenCalledWith("error", message, expect.anything());
+    });
+
+    it("pausa que pediu a parada segue lendo o estado até o serviço parar, e a que não pediu, não", async () => {
+        // 1: a parada foi pedida e não se confirmou no prazo do script. O serviço para na 3ª leitura.
+        const requested = await pauseExiting(1, { stoppedAt: 3 });
+        expect(requested.cleanup.stopped, requested.cleanup.error).toBe(true);
+        expect(requested.readings).toBe(3);
+        expect(requested.waited).toBe(1_500);
+        // 2: nada foi pedido. Um serviço que pararia depois, por outro motivo, não é esperado.
+        const refused = await pauseExiting(2, { stoppedAt: 3 });
+        expect(refused.cleanup.stopped).toBe(false);
+        expect(refused.readings).toBe(1);
+        expect(refused.waited).toBe(0);
+    });
+
     it.each([
         ["o motivo", "Falha ao solicitar parada do serviço WireSock\r\n", "[powershell.exe exit=1] Falha ao solicitar parada do serviço WireSock"],
         ["um segredo, oculto,", "PrivateKey = c2VncmVkby1kby10ZXN0ZQ==\r\n", "[powershell.exe exit=1] PrivateKey = <redacted>"],

@@ -11,9 +11,11 @@ const executable = "C:\\fixture\\wiresock-client.exe";
 const source = ts.createSourceFile("vpn-windows.ts", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts"), "utf8"), ts.ScriptTarget.Latest, true);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
     && ["quotePowerShell", "wireSockSnapshotScript", "pauseServiceScript", "resumeServiceScript"].includes(node.name?.text ?? ""));
-const sandbox = { path, VPN_SERVICE_NAMES: names } as {
+// O script da pausa também aceita o perfil que o serviço do AST usa, e sem ele nem é montado aqui.
+const sandbox = { path, VPN_SERVICE_NAMES: names, streamTunnelServiceConfigPath: () => "C:\\ProgramData\\GoLiveBypass\\wiresock-discord.conf" } as {
     path: typeof path;
     VPN_SERVICE_NAMES: string[];
+    streamTunnelServiceConfigPath: () => string;
     wireSockSnapshotScript: (names: string[]) => string;
     pauseServiceScript: (config: string, names: string[]) => string;
     resumeServiceScript: (exe: string, config: string) => string;
@@ -22,11 +24,12 @@ vm.runInNewContext(ts.transpileModule(functions.map(node => node.getText(source)
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText, sandbox);
 
-interface Fixture { foreign?: boolean; linger?: boolean; running?: boolean; wmiFails?: boolean }
+interface Fixture { foreign?: boolean; linger?: boolean; running?: boolean; wmiFails?: boolean; denied?: boolean; stuck?: boolean }
 
 /**
  * Serviço, processos e comandos do Windows trocados por funções: nada é consultado nem alterado. Com
- * `wmiFails`, só a consulta dos serviços com OR, a da leitura do estado, falha.
+ * `wmiFails`, só a consulta dos serviços com OR, a da leitura do estado, falha. Com `denied`, o
+ * sc.exe stop sai com 5, de acesso negado, e com `stuck`, a espera pelo serviço parado se esgota.
  */
 function fixture(options: Fixture): string {
     const command = `"${executable}" service -config "${config}${options.foreign ? ".bak" : ""}" -log-level info -network-lock disabled`;
@@ -49,11 +52,12 @@ function Get-CimInstance {
 function Get-Service {
   param($Name)
   $controller=[PSCustomObject]@{Status=$(if($script:running){'Running'}else{'Stopped'})}
-  $controller | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {param($state,$timeout);$this.Status=$state} -PassThru
+  $controller | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {param($state,$timeout);if($${options.stuck ? "true" : "false"}){throw 'fixture: espera esgotada'};$this.Status=$state} -PassThru
 }
 function sc.exe {
   param($action,$Name)
   if($${options.foreign ? "true" : "false"}){throw 'STOP_MUST_NOT_RUN'}
+  if($${options.denied ? "true" : "false"}){$global:LASTEXITCODE=5;return}
   $script:stops++
   $script:running=$false
   $global:LASTEXITCODE=0
@@ -104,8 +108,40 @@ describe("scripts de troca do AST no PowerShell com serviços simulados", () => 
         expect(snapshot.processes).toHaveLength(1);
     });
 
-    it.runIf(process.platform === "win32")("recusa outro perfil antes de solicitar a parada", () => {
-        expect(() => run(sandbox.pauseServiceScript(config, [names[0]]), { foreign: true })).toThrow(/perfil do plugin/);
+    it.runIf(process.platform === "win32")("recusa outro perfil antes de solicitar a parada e sai com 2", () => {
+        // O sc.exe do fixture lança STOP_MUST_NOT_RUN: o motivo no stderr mostra que ele não rodou.
+        const result = runAlone(sandbox.pauseServiceScript(config, [names[0]]), { foreign: true });
+        expect(result.error).toBeUndefined();
+        expect(result.status, result.stderr).toBe(2);
+        expect(result.stderr).toContain("perfil do plugin");
+        expect(result.stdout).toBe("");
+    });
+
+    it("pausa sai com 2 quando nenhuma parada foi pedida e com 1 quando a pedida não se confirmou", () => {
+        const script = sandbox.pauseServiceScript(config, [names[0]]);
+        // A marca começa desligada, antes do try, e só liga logo antes da espera, fora do bloco do
+        // StopPending: depois da checagem do perfil e do sc.exe stop aceito, ou com a parada já em curso.
+        expect(script.startsWith("$ErrorActionPreference='Stop'\n$requested=$false\ntry {")).toBe(true);
+        expect(script.split("$requested=$true")).toHaveLength(2);
+        const profileRefused = script.indexOf("throw 'O serviço WireSock não usa o perfil do plugin'");
+        const stopRefused = script.indexOf("throw 'Falha ao solicitar parada do serviço WireSock'");
+        const requested = script.indexOf("      }\n      $requested=$true\n      $controller.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))");
+        expect(profileRefused).toBeGreaterThan(-1);
+        expect(stopRefused).toBeGreaterThan(profileRefused);
+        expect(requested).toBeGreaterThan(stopRefused);
+        expect(script.endsWith("} catch { [Console]::Error.WriteLine($_.Exception.Message); if($requested){ exit 1 }; exit 2 }")).toBe(true);
+    });
+
+    it.runIf(process.platform === "win32")("pausa com o sc.exe stop negado sai com 2, e a parada pedida que não se confirma sai com 1", () => {
+        const denied = runAlone(sandbox.pauseServiceScript(config, [names[0]]), { denied: true });
+        expect(denied.error).toBeUndefined();
+        expect(denied.status, denied.stderr).toBe(2);
+        expect(denied.stderr).toContain("Falha ao solicitar parada");
+        const stuck = runAlone(sandbox.pauseServiceScript(config, [names[0]]), { stuck: true });
+        expect(stuck.error).toBeUndefined();
+        expect(stuck.status, stuck.stderr).toBe(1);
+        expect(stuck.stderr).toContain("fixture: espera esgotada");
+        expect(stuck.stdout).toBe("");
     });
 
     it.runIf(process.platform === "win32")("retoma o serviço com comando exato e perfil com espaços", () => {
