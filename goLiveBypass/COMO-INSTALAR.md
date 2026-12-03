@@ -76,8 +76,10 @@ revoga a permissão de iniciar/parar o serviço WireSock que havia sido concedid
 usuário, e a próxima preparação pede de novo as autorizações do Windows, como no
 primeiro uso. O perfil que o serviço lê fica em `%ProgramData%\GoLiveBypass`, com
 acesso restrito a administradores e SYSTEM, e é reconfigurado no primeiro uso desta
-versão. Esse modo se aplica ao plugin Windows. GUI, Linux e macOS mantêm o
-comportamento anterior.
+versão. Quando o perfil muda, com o Discord atualizado, outra rota, um perfil novo ou
+depois de uma ativação pelo painel, o próximo início do túnel pede a autorização do
+Windows de novo para atualizar essa cópia. Esse modo se aplica ao plugin Windows.
+GUI, Linux e macOS mantêm o comportamento anterior.
 
 ## Atualizações do plugin
 

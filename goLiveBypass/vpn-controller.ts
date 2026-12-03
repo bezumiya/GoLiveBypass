@@ -1974,7 +1974,11 @@ export class PluginVpnController {
             if (!validation.valid) throw new Error(validation.error);
 
             const apps = this.discordAllowedApps();
-            const probe = this.prepareRouteProbe();
+            // O probe de rota entra no AllowedApps com um nome novo a cada ativação. No AST ele
+            // mudaria o perfil do serviço a cada live, e a retomada sem UAC, que só vale para o
+            // perfil já publicado, nunca aconteceria. O diagnóstico de rota fica com a ativação
+            // pelo painel.
+            const probe = options.automatic ? undefined : this.prepareRouteProbe();
             if (probe) apps.push(probe);
             owner.probePath = probe;
             await this.writeOwner(owner);

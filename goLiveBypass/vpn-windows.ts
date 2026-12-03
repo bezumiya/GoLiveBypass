@@ -1448,6 +1448,49 @@ exit $child.ExitCode`;
     return ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(wrapper, "utf16le").toString("base64")];
 }
 
+/**
+ * Registro, no estado do próprio plugin, do SHA-256 do perfil que o script elevado publicou por
+ * último na cópia protegida do serviço. A retomada sem elevação só confere o comando do serviço e
+ * o inicia, sem ver o conteúdo dessa cópia: sem o registro, depois de uma atualização do Discord
+ * (o AllowedApps leva o caminho da versão instalada), de uma troca de rota ou de um perfil novo, o
+ * AST subia o serviço com o perfil anterior e ainda indicava sucesso.
+ *
+ * O registro só escolhe entre retomar e publicar de novo. Apagado ou alterado, custa no máximo um
+ * UAC a mais ou retoma o perfil que já está na cópia protegida, publicado pelo script elevado; não
+ * muda nenhuma permissão nem o comando do serviço.
+ */
+export const PUBLISHED_SERVICE_PROFILE_FILE = "wiresock-service-published.sha256";
+
+function readPublishedServiceProfile(recordPath: string): string | null {
+    try {
+        const digest = fs.readFileSync(recordPath, "utf8").trim();
+        return /^[0-9a-f]{64}$/.test(digest) ? digest : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Grava o registro de forma atômica, ou o apaga quando `digest` é nulo. Uma falha só vai para o
+ * log e não interrompe a ativação; o efeito é o de um registro apagado ou alterado, descrito acima.
+ */
+function writePublishedServiceProfile(recordPath: string, digest: string | null, log: WireSockLogger): void {
+    const staging = `${recordPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+        if (digest === null) {
+            fs.rmSync(recordPath, { force: true });
+            return;
+        }
+        fs.writeFileSync(staging, digest, "utf8");
+        fs.renameSync(staging, recordPath);
+    } catch (error) {
+        try { fs.rmSync(staging, { force: true }); } catch {}
+        // Só o código do erro: a mensagem do fs traz o caminho do registro, na pasta do usuário.
+        const code = (error as { code?: unknown } | null)?.code;
+        log("warn", "não consegui atualizar o registro do perfil publicado no serviço WireSock", { codigo: typeof code === "string" ? code : "desconhecido" });
+    }
+}
+
 export async function startWireSockService(
     configPath: string,
     rawConfig: string,
@@ -1472,25 +1515,41 @@ export async function startWireSockService(
     fs.writeFileSync(staging, sanitized, "utf8");
     fs.renameSync(staging, target);
     const digest = crypto.createHash("sha256").update(sanitized, "utf8").digest("hex");
+    const publishedRecord = path.join(path.dirname(target), PUBLISHED_SERVICE_PROFILE_FILE);
 
     let resumed = false;
     let resumedInspection: WireSockInspection | null = null;
     try {
         if (options.resumeExisting || options.preferExisting) {
-            try {
-                const script = `${resumeServiceScript(executable, serviceTarget)}\n${wireSockSnapshotScript(VPN_SERVICE_NAMES)}`;
-                const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
-                resumed = true;
-                const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
-                if (snapshot) resumedInspection = inspectWireSock(target, undefined, snapshot);
-            } catch (error) {
-                if (options.resumeExisting) throw error;
+            // A retomada não vê a cópia protegida: só vale para o perfil que o script elevado
+            // publicou por último. Outro perfil é publicado de novo, com elevação; na retomada
+            // estrita, é erro.
+            const published = readPublishedServiceProfile(publishedRecord);
+            if (published === digest) {
+                try {
+                    const script = `${resumeServiceScript(executable, serviceTarget)}\n${wireSockSnapshotScript(VPN_SERVICE_NAMES)}`;
+                    const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
+                    resumed = true;
+                    const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
+                    if (snapshot) resumedInspection = inspectWireSock(target, undefined, snapshot);
+                } catch (error) {
+                    if (options.resumeExisting) throw error;
+                }
+            } else {
+                if (options.resumeExisting) throw new Error("O perfil do serviço WireSock mudou; ative a VPN novamente pelo painel");
+                log("info", "perfil do serviço WireSock não é o último publicado; publicando com elevação", {
+                    motivo: published === null ? "sem registro de publicação" : "perfil mudou",
+                });
             }
         }
         if (!resumed) {
             // A retomada valida o comando exato do serviço; reconfigurá-lo exige uma inspeção nova.
             await assertPluginServiceSlot(configPath);
+            // O script pode falhar depois de já ter trocado a cópia protegida: o registro antigo sai
+            // antes, e o novo só entra depois de o script terminar com sucesso.
+            writePublishedServiceProfile(publishedRecord, null, log);
             await runWindowsCommand("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, serviceTarget, target, digest)), 120_000);
+            writePublishedServiceProfile(publishedRecord, digest, log);
         }
     } catch (error) {
         try { fs.rmSync(staging, { force: true }); } catch {}

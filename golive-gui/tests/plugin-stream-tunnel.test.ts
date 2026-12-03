@@ -596,6 +596,30 @@ describe("ciclo automático do túnel Windows", () => {
         expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
     });
 
+    // O probe de rota tem nome novo a cada ativação: no AllowedApps do AST, o perfil do serviço
+    // mudaria a cada live e a retomada sem UAC, que só vale para o perfil já publicado, nunca viria.
+    it("o início automático não põe o probe de rota no AllowedApps; a ativação pelo painel continua com ele", async () => {
+        vi.mocked(proton.findProtonConfgenExe).mockReturnValue(path.join(root, "proton-confgen.exe"));
+        vi.spyOn(windows, "copyRouteProbe").mockImplementation(() => {});
+        const probes = (apps: string[]) => apps.filter(app => windows.isManagedRouteProbePath(root, app));
+        for (let cycle = 0; cycle < 2; cycle++) {
+            expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+            expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        }
+        const automatic = vi.mocked(windows.startWireSockService).mock.calls.map(([, , apps]) => apps);
+        expect(automatic).toHaveLength(2);
+        expect(automatic.map(probes)).toEqual([[], []]);
+        expect(automatic[1]).toEqual(automatic[0]);
+        expect(windows.copyRouteProbe).not.toHaveBeenCalled();
+
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+        await instance.enable();
+        expect(windows.startWireSockService).toHaveBeenCalledTimes(3);
+        const [, , manual] = vi.mocked(windows.startWireSockService).mock.calls[2];
+        expect(probes(manual)).toHaveLength(1);
+        expect(windows.copyRouteProbe).toHaveBeenCalledOnce();
+    });
+
     it("reconfigura o serviço de instalações antigas antes de conceder o controle", async () => {
         await instance.shutdown(false);
         vi.mocked(windows.startWireSockService).mockClear();
