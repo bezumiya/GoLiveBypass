@@ -21,7 +21,7 @@ import {
     type WireGuardConfigValidation,
 } from "./vpn-types";
 import { parseWireSockSnapshot, type WireSockSnapshot } from "./vpn-snapshot";
-import { runWireSockCommandOutsideMainThread, runWireSockSnapshotOutsideMainThread } from "./vpn-snapshot-worker";
+import { runWireSockCommandOutsideMainThread, runWireSockSnapshotOutsideMainThread, type WireSockCommandFailure } from "./vpn-snapshot-worker";
 
 // 3.8.2.1 corrige o checksum TCP de fragmentos IPv4 recebidos (wiresock/WireSockUI#168);
 // também é o mínimo aceito, então uma instalação anterior é trocada pelo instalador fixado.
@@ -1574,10 +1574,60 @@ export async function startWireSockService(
     return { executable, configPath: target, allowedApps, serviceReused: resumed };
 }
 
+/**
+ * Com o stderr em pipe, o powershell.exe chamado com -EncodedCommand manda o stream de erro como
+ * CLIXML. O progresso ("Preparing modules for first use.") e os avisos do Start-Service, um a cada
+ * 2 s enquanto o serviço não sobe, vêm antes do motivo e o empurrariam para fora do log. Ficam só
+ * os registros de erro e o texto escrito direto com [Console]::Error, que é como os scripts do
+ * plugin dão o motivo. Objetos, como progresso e informação, e os outros registros, como aviso,
+ * verbose e debug, saem inteiros. Sem CLIXML, o texto fica como veio.
+ */
+function unwrapPowerShellErrorStream(stderr: string): string {
+    if (!/#< CLIXML|<\/?Objs\b/.test(stderr)) return stderr.replace(/\s+/g, " ").trim();
+    const entities: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: "\"", apos: "'" };
+    const kept: string[] = [];
+    // `objects` conta os <Obj> abertos e `stream` é o fluxo do <S S="..."> aberto fora deles.
+    let objects = 0;
+    let stream: string | null = null;
+    const keep = (text: string) => {
+        if (objects > 0 || (stream !== null && stream !== "error")) return;
+        kept.push(stream === null ? text : text
+            .replace(/&(lt|gt|amp|quot|apos);/g, (_entity, name: string) => entities[name])
+            .replace(/_x([0-9A-Fa-f]{4})_/g, (_escape, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))));
+    };
+    let last = 0;
+    for (const tag of stderr.matchAll(/<(\/?)(Objs?|S)\b([^<>]*?)(\/?)>/g)) {
+        keep(stderr.slice(last, tag.index));
+        last = tag.index + tag[0].length;
+        const [, closing, name, attributes, empty] = tag;
+        if (name === "Objs" || empty) continue;
+        if (name === "Obj") objects = Math.max(0, objects + (closing ? -1 : 1));
+        else if (objects === 0) stream = closing ? null : (/\bS="([^"]*)"/.exec(attributes)?.[1] ?? "").toLowerCase();
+    }
+    keep(stderr.slice(last));
+    return kept.join(" ").replace(/#< CLIXML/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Erro de um comando do WireSock que falhou: a mensagem sem o eco do comando e o código, como
+ * antes, e em `stderr`, que o logError lê primeiro, o motivo que o comando escreveu.
+ */
+function windowsCommandError(file: string, args: readonly string[], failure: WireSockCommandFailure): Error {
+    const error = Object.assign(new Error(withoutCommandEcho(failure.message, file, args)), { code: failure.code });
+    const reason = unwrapPowerShellErrorStream(failure.stderr ?? "");
+    if (!reason) return error;
+    const label = `[${path.win32.basename(file)} ${typeof failure.code === "number" ? `exit=${failure.code}` : failure.code ?? "sem-exit"}]`;
+    // Cabe nos 500 caracteres que o logError guarda. Os scripts do plugin escrevem o motivo no fim e
+    // um erro do próprio PowerShell traz a mensagem no começo: um texto maior fica com as duas pontas.
+    const room = 500 - label.length - 1;
+    const detail = reason.length <= room ? reason : `${reason.slice(0, 120)} ... ${reason.slice(-(room - 125))}`;
+    return Object.assign(error, { stderr: `${label} ${detail}` });
+}
+
 async function runWindowsCommand(file: string, args: string[], timeoutMs: number): Promise<string> {
     const result = await runWireSockCommandOutsideMainThread(file, args, timeoutMs);
     if (!result.ran) throw new Error("Não foi possível executar o controle WireSock fora do processo principal.");
-    if (result.error) throw Object.assign(new Error(withoutCommandEcho(result.error.message, file, args)), { code: result.error.code });
+    if (result.error) throw windowsCommandError(file, args, result.error);
     return result.stdout ?? "";
 }
 

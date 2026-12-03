@@ -5,6 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 
+import { disposeWireSockSnapshotWorker, runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
 import { safeDiagnosticDetail } from "../../goLiveBypass/vpn-types";
 import { describeWireSockInstallerExit, WIRESOCK_FOLDER_WRITE_RIGHTS, wireSockInstallerArguments, wireSockNetworkRestoreScript } from "../../goLiveBypass/vpn-windows";
 
@@ -34,13 +35,14 @@ interface PluginFunctions {
 // As funções não são exportadas: o teste as compila a partir da fonte, como os outros testes do AST.
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["quotePowerShell", "serviceScript", "elevatedPowerShellArgs", "withoutCommandEcho", "logError", "runWindowsCommand", "runElevatedInstaller"];
+const names = ["quotePowerShell", "serviceScript", "elevatedPowerShellArgs", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
 const javascript = ts.transpileModule(source.statements
     .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
     .map(node => node.getText(source))
     .join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const sandbox = {
     Buffer,
+    path,
     safeDiagnosticDetail,
     wireSockInstallerArguments,
     WIRESOCK_FOLDER_WRITE_RIGHTS,
@@ -237,5 +239,79 @@ describe("erros dos comandos do WireSock sem o eco da linha de comando", () => {
         expect(error?.code).toBe(code);
         // A instalação pode estar pela metade: nada de recuperação de rede nem de usar o SDK anterior.
         expect(restoreWireSockNetwork).not.toHaveBeenCalled();
+    });
+});
+
+describe("motivo do stderr nos erros dos comandos do WireSock", () => {
+    const clixml = (body: string) => `#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">${body}</Objs>`;
+    // Progresso que o PowerShell manda ao carregar módulos, da captura real da GUI (VM win11).
+    const progress = `<Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj>`;
+    // Aviso que o Start-Service escreve a cada 2 s enquanto o serviço não sobe.
+    const waiting = `<S S="warning">Waiting for service 'WireSock (wiresock-client-service)' to start..._x000D__x000A_</S>`;
+    // Registro de informação no formato do CLIXML: objetos dentro dele, o usuário e o computador.
+    const information = `<Obj S="information" RefId="1"><TN RefId="1"><T>System.Management.Automation.InformationRecord</T><T>System.Object</T></TN><ToString>texto do host</ToString><Props><Obj N="MessageData" RefId="2"><TN RefId="2"><T>System.Management.Automation.HostInformationMessage</T><T>System.Object</T></TN><ToString>texto do host</ToString><Props><S N="Message">texto do host</S><B N="NoNewLine">false</B></Props></Obj><S N="Source">Write-Host</S><Obj N="Tags" RefId="3"><TN RefId="3"><T>System.Collections.Generic.List\`1[[System.String]]</T><T>System.Object</T></TN><LST><S>PSHOST</S></LST></Obj><S N="User">DESKTOP-FIXTURE\\ana</S><S N="Computer">DESKTOP-FIXTURE</S><U32 N="ProcessId">4242</U32></Props></Obj>`;
+    // Captura real da GUI (VM win11, wrapper elevado com script inexistente): registros de erro do PowerShell.
+    const errorRecords = `#< CLIXML
+<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj><S S="Error">DIRECT_WORKER_EXITED: worker encerrou sem resultado_x000D__x000A_</S><S S="Error">At line:14 char:28_x000D__x000A_</S><S S="Error">+ ... asExited) { throw 'DIRECT_WORKER_EXITED: worker encerrou sem resultad ..._x000D__x000A_</S><S S="Error">    + FullyQualifiedErrorId : DIRECT_WORKER_EXITED: worker encerrou sem resultado_x000D__x000A_</S></Objs>`;
+    const encoded = () => ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(scripts["serviço do AST"](), "utf16le").toString("base64")];
+    const pause = () => ["-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'\ntry {\n  $allowed=@('${userProfile}')\n} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`];
+
+    /** Falha do comando como a worker devolve: a mensagem do Node, só com o comando, e o stderr à parte. */
+    function fail(args: string[], failure: { message?: string; code?: string | number; stderr?: string }) {
+        sandbox.runWireSockCommandOutsideMainThread.mockResolvedValueOnce({ ran: true, stdout: null, error: { message: failed("powershell.exe", args), code: 1, ...failure } });
+        return plugin.runWindowsCommand("powershell.exe", args, 1_000)
+            .then(() => null, (error: unknown) => error as Error & { code?: unknown; stderr?: unknown });
+    }
+
+    it.each([
+        ["retomada em CLIXML, com progresso e seis avisos antes do motivo", encoded, clixml(`${progress}${waiting.repeat(6)}O serviço WireSock mudou; ative a VPN novamente pelo painel\r\n`), "O serviço WireSock mudou; ative a VPN novamente pelo painel"],
+        ["pausa com o motivo em texto simples", pause, "Falha ao solicitar parada do serviço WireSock\r\n", "Falha ao solicitar parada do serviço WireSock"],
+        ["registros de erro do próprio PowerShell", encoded, errorRecords, "DIRECT_WORKER_EXITED: worker encerrou sem resultado At line:14 char:28 + ... asExited) { throw 'DIRECT_WORKER_EXITED: worker encerrou sem resultad ... + FullyQualifiedErrorId : DIRECT_WORKER_EXITED: worker encerrou sem resultado"],
+        ["informação, verbose e debug antes do motivo", encoded, clixml(`${information}<S S="verbose">detalhe_x000D__x000A_</S><S S="debug">depuração_x000D__x000A_</S>${waiting}Falha ao instalar o serviço WireSock\r\n`), "Falha ao instalar o serviço WireSock"],
+    ])("%s: o log leva o motivo e o código de saída, sem o comando", async (_name, args, stderr, reason) => {
+        const error = await fail(args(), { stderr });
+        expect(error?.message).toBe("Command failed: powershell.exe");
+        expect(error?.code).toBe(1);
+        const logged = plugin.logError(error);
+        expect(logged).toBe(`[powershell.exe exit=1] ${reason}`);
+        expect(logged).not.toContain(userName);
+        expect(base64Payloads(logged).filter(text => text.includes("Users"))).toEqual([]);
+    });
+
+    it("um stderr maior que o corte do log fica com o começo e o fim", async () => {
+        const head = "Start-Process : This command cannot be run due to the error: The operation was canceled by the user.";
+        const tail = "+ FullyQualifiedErrorId : InvalidOperationException,Microsoft.PowerShell.Commands.StartProcessCommand";
+        const error = await fail(encoded(), { stderr: `${head}\r\n${"+ ~~~~~~~~~~~~~~~~\r\n".repeat(60)}${tail}\r\n` });
+        const logged = plugin.logError(error);
+        expect(logged.length).toBeLessThanOrEqual(500);
+        expect(logged.startsWith(`[powershell.exe exit=1] ${head}`)).toBe(true);
+        expect(logged.endsWith(tail)).toBe(true);
+    });
+
+    it("sem motivo no stderr o erro fica como era, e com ele até um timeout leva o motivo", async () => {
+        const timeout = { message: "spawnSync powershell.exe ETIMEDOUT", code: "ETIMEDOUT" };
+        const quiet = await fail(encoded(), { ...timeout, stderr: clixml(`${progress}${waiting.repeat(3)}`) });
+        expect(quiet?.stderr).toBeUndefined();
+        expect(plugin.logError(quiet)).toBe("spawnSync powershell.exe ETIMEDOUT");
+        const stuck = await fail(encoded(), { ...timeout, stderr: "Falha ao solicitar parada do serviço WireSock" });
+        expect(stuck?.code).toBe("ETIMEDOUT");
+        expect(plugin.logError(stuck)).toBe("[powershell.exe ETIMEDOUT] Falha ao solicitar parada do serviço WireSock");
+    });
+
+    it("com a worker de verdade, o motivo chega ao log e o comando não", async () => {
+        // Script de várias linhas com um caminho da pasta do usuário, como os do WireSock.
+        const script = `const perfil = ${JSON.stringify(userProfile)};\nprocess.stderr.write("Falha ao solicitar parada do serviço WireSock\\n");\nprocess.exitCode = 1;`;
+        sandbox.runWireSockCommandOutsideMainThread.mockImplementationOnce(runWireSockCommandOutsideMainThread);
+        try {
+            const error = await plugin.runWindowsCommand(process.execPath, ["-e", script], 10_000)
+                .then(() => null, (failure: unknown) => failure as Error & { code?: unknown; stderr?: unknown });
+            expect(error?.message).toBe(`Command failed: ${process.execPath}`);
+            expect(error?.code).toBe(1);
+            const logged = plugin.logError(error);
+            expect(logged).toBe(`[${path.win32.basename(process.execPath)} exit=1] Falha ao solicitar parada do serviço WireSock`);
+            expect(`${error?.message} ${String(error?.stderr)} ${logged}`).not.toContain(userName);
+        } finally {
+            disposeWireSockSnapshotWorker();
+        }
     });
 });

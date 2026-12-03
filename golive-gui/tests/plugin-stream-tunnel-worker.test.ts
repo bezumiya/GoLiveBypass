@@ -34,6 +34,26 @@ describe("comandos do AST fora do processo principal", () => {
             .toMatchObject({ ran: true, stdout: "next" });
     });
 
+    it("devolve o stderr da falha à parte e a mensagem só com o comando", async () => {
+        // Script de várias linhas, como os do WireSock: a mensagem é o eco exato do comando, que o
+        // vpn-windows tira inteiro do erro, e o stderr não vai junto dela.
+        const script = "process.stderr.write('aviso\\n');\nprocess.stderr.write('motivo da falha\\n');\nprocess.exitCode = 3;";
+        expect(await runWireSockCommandOutsideMainThread(process.execPath, ["-e", script], 5_000)).toEqual({
+            ran: true,
+            stdout: null,
+            error: { message: `Command failed: ${process.execPath} -e ${script}`, code: 3, stderr: "aviso\nmotivo da falha" },
+        });
+    });
+
+    it("de um stderr longo, guarda só o fim, onde os scripts escrevem o motivo", async () => {
+        const script = "process.stderr.write('x'.repeat(100000) + 'motivo no fim'); process.exitCode = 1;";
+        const result = await runWireSockCommandOutsideMainThread(process.execPath, ["-e", script], 5_000);
+        if (!result.ran) throw new Error("a worker não respondeu");
+        expect(result.error?.stderr).toHaveLength(16_000);
+        expect(result.error?.stderr?.endsWith("motivo no fim")).toBe(true);
+        expect(result.error?.message).toBe(`Command failed: ${process.execPath} -e ${script}`);
+    });
+
     it("aguarda comandos serializados com seus limites próprios, sem aplicar o limite de uma consulta", async () => {
         vi.useFakeTimers();
         let completed = false;

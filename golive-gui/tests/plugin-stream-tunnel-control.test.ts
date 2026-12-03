@@ -22,6 +22,7 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
     };
 });
 
+import { runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
 import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
@@ -361,5 +362,23 @@ describe("permissão de controle do serviço da live", () => {
         if (!failStop) expect(commands).toHaveLength(1);
         expect(cleanup.dnsFlushed).toBe(false);
         expect(vi.mocked(execFileSync).mock.calls.some(([file, args]) => file === "taskkill.exe" || args?.includes("-EncodedCommand"))).toBe(false);
+    });
+
+    it.each([
+        ["o motivo", "Falha ao solicitar parada do serviço WireSock\r\n", "[powershell.exe exit=1] Falha ao solicitar parada do serviço WireSock"],
+        ["um segredo, oculto,", "PrivateKey = c2VncmVkby1kby10ZXN0ZQ==\r\n", "[powershell.exe exit=1] PrivateKey = <redacted>"],
+    ])("pausa que falha leva ao log %s do stderr, sem o comando", async (_name, stderr, erro) => {
+        vi.useFakeTimers();
+        // O script da pausa leva o perfil, na pasta do usuário: a falha vem com o eco dele, como a do Node.
+        const config = "C:\\Users\\fixture-user\\AppData\\Local\\GoLiveBypass\\plugin-vpn\\wiresock-discord.conf";
+        vi.mocked(runWireSockCommandOutsideMainThread).mockImplementationOnce(async (file, args) => ({
+            ran: true, stdout: null, error: { message: `Command failed: ${[file, ...args].join(" ")}`, code: 1, stderr },
+        }));
+        const own: WireSockInspection = { active: true, owned: true, reliable: true, origin: "plugin", services: ["wiresock-client-service"], processIds: [4242], managedServices: [], managedProcessIds: [], reason: null };
+        const log = vi.fn();
+        const result = stopOwnedWireSock(config, log, own, { serviceOnly: true });
+        await vi.runAllTimersAsync();
+        await result;
+        expect(log).toHaveBeenCalledWith("warn", "não consegui pausar o serviço WireSock sem elevação", { erro });
     });
 });

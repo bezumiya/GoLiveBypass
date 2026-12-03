@@ -34,19 +34,33 @@ parentPort.on("message", request => {
     let failure = null;
     try {
         const output = execFileSync(request.file || "powershell.exe", request.args || ["-NoProfile", "-NonInteractive", "-Command", request.script], {
-            encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: request.timeoutMs,
+            encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: request.timeoutMs,
         });
         stdout = String(output ?? "").trim() || null;
     } catch (error) {
         stdout = null;
-        failure = { message: String(error.message), code: error.status ?? error.code };
+        // O Node repete o stderr no fim da mensagem, numa linha depois do comando. Ele vai à parte,
+        // só o fim, onde os scripts escrevem o motivo antes de sair. A mensagem fica como era, só com
+        // o comando, que o vpn-windows tira inteiro do erro: cortada, ela deixaria linhas do script.
+        const stderr = typeof error.stderr === "string" ? error.stderr : "";
+        let message = String(error.message);
+        if (stderr && message.endsWith("\\n" + stderr)) message = message.slice(0, -(stderr.length + 1));
+        const tail = stderr.trim().slice(-16_000);
+        failure = { message, code: error.status ?? error.code, ...(tail ? { stderr: tail } : {}) };
     }
     parentPort.postMessage({ token: request.token, stdout, error: failure });
 });
 `;
 
+/** Falha de um comando na worker: a mensagem do Node sem o stderr, o código e o fim do stderr. */
+export interface WireSockCommandFailure {
+    message: string;
+    code?: string | number;
+    stderr?: string;
+}
+
 export type WireSockSnapshotRun =
-    | { ran: true; stdout: string | null; error?: { message: string; code?: string | number } }
+    | { ran: true; stdout: string | null; error?: WireSockCommandFailure }
     // A worker não atendeu: sem `worker_threads` neste ambiente, worker morta no meio da
     // consulta ou consulta que passou do limite de espera. Quem chama decide o que fazer —
     // hoje, voltar para a leitura dentro do processo, que é o comportamento anterior.
@@ -130,7 +144,7 @@ function ensureWorker(): Worker | null {
         // A worker não segura o processo do Discord aberto; `unref` cobre o encerramento
         // normal e `disposeWireSockSnapshotWorker` encerra explicitamente na saída.
         created.unref();
-        created.on("message", (message: { token?: unknown; stdout?: unknown; error?: { message: string; code?: string | number } | null } | null) => {
+        created.on("message", (message: { token?: unknown; stdout?: unknown; error?: WireSockCommandFailure | null } | null) => {
             const token = Number(message?.token);
             const run = pending.get(token);
             if (!run) return;
