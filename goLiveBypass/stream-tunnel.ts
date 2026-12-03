@@ -22,16 +22,25 @@ export interface StreamGatewayEvents {
 export class StreamTunnelGateway {
     private pending: Promise<void> | null = null;
     private cancelPending: (() => void) | null = null;
+    // Força a reconexão na espera em curso. Só existe enquanto ela não terminou.
+    private reconnectPending: ((socket: StreamGatewaySocket) => void) | null = null;
 
     public isPreparing(): boolean {
         return this.pending !== null;
     }
 
     public prepare(socket: StreamGatewaySocket, events: StreamGatewayEvents, tunnelStarted: boolean): Promise<void> {
-        if (this.pending) return this.pending;
+        // A espera em curso serve aos pedidos seguintes, mas o túnel iniciado depois dela ainda força a
+        // reconexão: a retomada em curso pode ser a da conexão aberta antes do túnel. A espera que já
+        // terminou e só falta limpar não é reaproveitada.
+        if (this.pending && this.reconnectPending) {
+            if (tunnelStarted) this.reconnectPending(socket);
+            return this.pending;
+        }
         if (!tunnelStarted && socket.connectionState === "SESSION_ESTABLISHED") return Promise.resolve();
         const pending = new Promise<void>((resolve, reject) => {
             let finished = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
             const finish = (error?: Error) => {
                 if (finished) return;
                 finished = true;
@@ -39,17 +48,33 @@ export class StreamTunnelGateway {
                 events.unsubscribe("CONNECTION_OPEN", ready);
                 events.unsubscribe("CONNECTION_RESUMED", ready);
                 this.cancelPending = null;
+                this.reconnectPending = null;
                 if (error) reject(error);
                 else resolve();
             };
             const ready = () => finish();
-            const timer = setTimeout(() => finish(new Error("O gateway do Discord não confirmou a reconexão para iniciar a live.")), 30_000);
+            const arm = () => {
+                clearTimeout(timer);
+                timer = setTimeout(() => finish(new Error("O gateway do Discord não confirmou a reconexão para iniciar a live.")), 30_000);
+            };
+            // Cada reconexão forçada tem o prazo inteiro para ser confirmada.
+            const reconnect = (target: StreamGatewaySocket) => {
+                arm();
+                try {
+                    target.close(true);
+                    target.connect();
+                } catch (error) {
+                    finish(error instanceof Error ? error : new Error(String(error)));
+                }
+            };
+            arm();
             this.cancelPending = () => finish(new Error("Preparação da live cancelada."));
+            this.reconnectPending = reconnect;
             try {
                 events.subscribe("CONNECTION_OPEN", ready);
                 events.subscribe("CONNECTION_RESUMED", ready);
-                if (tunnelStarted) socket.close(true);
-                if (tunnelStarted || socket.connectionState === "CLOSED") socket.connect();
+                if (tunnelStarted) reconnect(socket);
+                else if (socket.connectionState === "CLOSED") socket.connect();
             } catch (error) {
                 finish(error instanceof Error ? error : new Error(String(error)));
             }

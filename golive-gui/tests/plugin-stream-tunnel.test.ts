@@ -324,6 +324,91 @@ describe("confirmação do gateway antes do pedido da live", () => {
         expect(watchSend).toHaveBeenCalledOnce();
     });
 
+    it("uma espera sem túnel novo ainda força a reconexão quando o túnel inicia, e os dois pedidos saem na confirmação dela", async () => {
+        socket.connectionState = "RESUMING";
+        const passive = gateway.prepare(socket, events, false);
+        expect(socket.close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(20_000);
+        const forced = gateway.prepare(socket, events, true);
+        expect(socket.close).toHaveBeenCalledOnce();
+        expect(socket.close).toHaveBeenCalledWith(true);
+        expect(socket.connect).toHaveBeenCalledOnce();
+        // Continua uma espera só, sem outra inscrição nem outro prazo.
+        expect(listeners.get("CONNECTION_RESUMED")?.size).toBe(1);
+        expect(vi.getTimerCount()).toBe(1);
+        let settled = false;
+        void Promise.allSettled([passive, forced]).then(() => { settled = true; });
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(settled).toBe(false);
+        emit("CONNECTION_RESUMED");
+        await Promise.all([passive, forced]);
+        expect(gateway.isPreparing()).toBe(false);
+        expect([...listeners.values()].every(set => set.size === 0)).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("o prazo da espera recomeça na reconexão forçada pelo túnel novo", async () => {
+        socket.connectionState = "RESUMING";
+        const passive = gateway.prepare(socket, events, false);
+        await vi.advanceTimersByTimeAsync(20_000);
+        const forced = gateway.prepare(socket, events, true);
+        const rejected = Promise.allSettled([passive, forced]);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(gateway.isPreparing()).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
+        for (const result of await rejected) {
+            expect(result).toMatchObject({ status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("não confirmou a reconexão") }) });
+        }
+        expect(gateway.isPreparing()).toBe(false);
+        expect([...listeners.values()].every(set => set.size === 0)).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("encerrar a live com o gateway reconectando e logo transmitir só envia o pedido depois da reconexão forçada", async () => {
+        socket.connectionState = "RESUMING";
+        const remove = vi.fn();
+        const stopping = stops.request("own", () => gateway.prepare(socket, events, false), remove);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(gateway.isPreparing()).toBe(true);
+        // O novo clique em Transmitir descarta o encerramento pendente, como requestStreamWithTunnel.
+        stops.confirm("own");
+        await stopping;
+        const sessions = new StreamTunnelSessions();
+        const create = vi.fn();
+        const starting = sessions.start("own", async () => {
+            await gateway.prepare(socket, events, true);
+            return { success: true };
+        }, create);
+        expect(socket.close).toHaveBeenCalledWith(true);
+        expect(socket.connect).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(create).not.toHaveBeenCalled();
+        emit("CONNECTION_RESUMED");
+        expect(await starting).toMatchObject({ success: true });
+        expect(create).toHaveBeenCalledOnce();
+        expect(remove).not.toHaveBeenCalled();
+    });
+
+    it("o túnel novo logo depois da confirmação de outra espera ainda força a própria reconexão", async () => {
+        socket.connectionState = "RESUMING";
+        const passive = gateway.prepare(socket, events, false);
+        // A espera anterior termina aqui, e a limpeza dela só roda depois.
+        emit("CONNECTION_RESUMED");
+        const forced = gateway.prepare(socket, events, true);
+        expect(socket.close).toHaveBeenCalledWith(true);
+        expect(socket.connect).toHaveBeenCalledOnce();
+        await passive;
+        let ready = false;
+        void forced.then(() => { ready = true; });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(ready).toBe(false);
+        emit("CONNECTION_RESUMED");
+        await forced;
+        expect(ready).toBe(true);
+        expect(gateway.isPreparing()).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
     it("RESUMING ainda aguarda confirmação e CONNECTION_OPEN também libera uma sessão nova", async () => {
         socket.connectionState = "RESUMING";
         let ready = false;
