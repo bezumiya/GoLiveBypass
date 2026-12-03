@@ -1412,6 +1412,10 @@ try {
     }
 }
 
+// A leitura do estado vem no mesmo script, depois do catch da retomada, num try só dela e sem exit:
+// um erro do WMI logo depois do Start-Service só deixa o script sem a leitura, e quem chama confirma
+// o estado com outra inspeção. Fora de um try, esse erro fazia o script sair com erro, e a retomada
+// que tinha funcionado caía na publicação com UAC, que para e reinicia o serviço.
 function resumeServiceScript(executable: string, configPath: string): string {
     const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
     return `$ErrorActionPreference='Stop'
@@ -1421,7 +1425,10 @@ try {
   if(-not $service -or $service.PathName -cne ${quotePowerShell(expected)}){ throw 'O serviço WireSock mudou; ative a VPN novamente pelo painel' }
   Start-Service -Name $name
   (Get-Service -Name $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(20))
-} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+try {
+  ${wireSockSnapshotScript(VPN_SERVICE_NAMES)}
+} catch { [Console]::Error.WriteLine($_.Exception.Message) }`;
 }
 
 function pauseServiceScript(configPath: string, services: string[]): string {
@@ -1544,7 +1551,7 @@ export async function startWireSockService(
             const published = readPublishedServiceProfile(publishedRecord);
             if (published === digest) {
                 try {
-                    const script = `${resumeServiceScript(executable, serviceTarget)}\n${wireSockSnapshotScript(VPN_SERVICE_NAMES)}`;
+                    const script = resumeServiceScript(executable, serviceTarget);
                     const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
                     resumed = true;
                     const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
@@ -1576,14 +1583,23 @@ export async function startWireSockService(
         throw new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
     }
 
-    const inspection = resumedInspection ?? await inspectWireSockAsync(target);
+    // Depois da retomada, o serviço já foi iniciado sem UAC. Sem a leitura do próprio script, ou com
+    // ela incompleta, o estado é confirmado pela inspeção que repete leituras incompletas. Se ainda
+    // assim não se confirmar, o erro leva `serviceStarted`, porque o serviço pode ter ficado ligado.
+    const inspection = resumedInspection?.reliable
+        ? resumedInspection
+        : await (resumed ? inspectWireSockUntilReliableAsync(target) : inspectWireSockAsync(target));
+    const unconfirmed = () => Object.assign(
+        new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação."),
+        resumed ? { serviceStarted: true } : {},
+    );
     if (!inspection.reliable) {
         log("error", "WireSock não confirmou o perfil próprio após a ativação", { motivo: inspection.reason || UNKNOWN_WIRESOCK_STATE });
-        throw new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação.");
+        throw unconfirmed();
     }
     if (!inspection.active || !inspection.owned) {
         log("error", "WireSock não confirmou o perfil próprio após a ativação", { motivo: inspection.reason || "serviço ausente" });
-        throw new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação.");
+        throw unconfirmed();
     }
     // Sanitized profiles omit DNS; activation cannot reset another adapter's saved DNS.
     log("info", "serviço WireSock ativo com filtro por aplicativo", { config: target, allowedApps, reused: resumed });

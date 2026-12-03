@@ -106,11 +106,21 @@ describe("início automático com serviço existente ou ainda não preparado", (
             after: Registro;
         }
 
+        // O serviço próprio confirmado e uma leitura que o Windows não completou.
+        const own = { reliable: true, active: true, owned: true } as WireSockInspection;
+        const unknown = { reliable: false, active: false, owned: false, reason: "fixture: estado desconhecido" } as WireSockInspection;
+
         /**
          * Compila startWireSockService e o registro da publicação com o disco e o PowerShell
          * simulados. O comando "elevated" é a publicação pelo script elevado; o resto, a retomada.
+         * A retomada devolve a leitura do estado feita no mesmo script: `resumeRead` "vazia" é a
+         * leitura que falhou depois do Start-Service, e "incompleta", a que veio sem estado definido.
+         * As inspeções seguintes dão `inspections` na ordem, e a última se repete.
          */
-        function harness(fixture: { record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean }) {
+        function harness(fixture: {
+            record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean;
+            resumeRead?: "vazia" | "incompleta"; inspections?: WireSockInspection[];
+        }) {
             const files = new Map<string, string>();
             if (fixture.record !== "nenhum") files.set(record, records[fixture.record]);
             const recordDuringPublish: Array<string | undefined> = [];
@@ -119,8 +129,11 @@ describe("início automático com serviço existente ou ainda não preparado", (
                 if (elevated) recordDuringPublish.push(files.get(record));
                 if (!elevated && fixture.resumeInterrupted) throw Object.assign(new Error("fixture: a worker parou"), { code: WINDOWS_COMMAND_INTERRUPTED });
                 if (elevated ? fixture.publishFails : fixture.resumeFails) throw new Error("fixture: comando falhou");
-                return "";
+                return elevated || fixture.resumeRead === "vazia" ? "" : "leitura";
             });
+            const inspections = fixture.inspections ?? [own];
+            let inspected = 0;
+            const inspectAsync = vi.fn(async () => inspections[Math.min(inspected++, inspections.length - 1)]);
             const missing = (file: string) => Object.assign(new Error(`fixture: ${path.basename(file)} não existe`), { code: "ENOENT" });
             const disk = {
                 mkdirSync: vi.fn(),
@@ -142,7 +155,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             };
             const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
             const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-            const names = ["startWireSockService", "readPublishedServiceProfile", "writePublishedServiceProfile"];
+            const names = ["startWireSockService", "readPublishedServiceProfile", "writePublishedServiceProfile", "inspectWireSockUntilReliableAsync"];
             const javascript = ts.transpileModule(source.statements
                 .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
                 .map(node => node.getText(source))
@@ -157,17 +170,20 @@ describe("início automático com serviço existente ou ainda não preparado", (
                 isWindows: () => true,
                 formatAllowedApps: () => "Discord.exe",
                 validateWireGuardProfile: () => ({ valid: true }),
-                inspectWireSockAsync: vi.fn(async () => ({ reliable: true, active: true, owned: true })),
+                inspectWireSockAsync: inspectAsync,
+                wait: async () => {},
+                WIRESOCK_INSPECTION_RETRIES: 6,
                 assertPluginServiceSlot: vi.fn(),
                 ensureWireSockInstalled: async () => "fixture.exe",
                 streamTunnelServiceConfigPath: () => PROTECTED_CONFIG,
                 sanitizeWireGuardConfig: () => profile,
                 fs: disk,
                 resumeServiceScript: () => "resume",
+                // A leitura fica dentro do script da retomada: anexada a ele, o comando deixa de ser "resume".
                 wireSockSnapshotScript: () => "snapshot",
                 VPN_SERVICE_NAMES: ["wiresock-client-service"],
-                parseWireSockSnapshot: () => ({ fixture: true }),
-                inspectWireSock: () => ({ reliable: true, active: true, owned: true }),
+                parseWireSockSnapshot: (output: string) => output ? { fixture: true } : null,
+                inspectWireSock: () => fixture.resumeRead === "incompleta" ? unknown : own,
                 serviceScript: () => "configure",
                 elevatedPowerShellArgs: () => ["elevated"],
                 runWindowsCommand: shell,
@@ -177,12 +193,14 @@ describe("início automático com serviço existente ou ainda não preparado", (
             vm.runInNewContext(javascript, sandbox);
             const log = vi.fn();
             return {
-                files, log, recordDuringPublish,
-                inspectAsync: sandbox.inspectWireSockAsync,
+                files, log, recordDuringPublish, inspectAsync,
                 start: (options: Caso["options"]) => sandbox.exports.startWireSockService(config, "fixture", ["Discord.exe"], log, {
                     ...options, confirmedInspection: { reliable: true, active: false, owned: false } as WireSockInspection,
                 }),
                 resumes: () => shell.mock.calls.filter(([, args]) => args[0] !== "elevated").length,
+                resumeScripts: () => shell.mock.calls
+                    .filter(([, args]) => args[0] !== "elevated")
+                    .map(([, args]) => Buffer.from(args[3], "base64").toString("utf16le")),
                 publishes: () => shell.mock.calls.filter(([, args]) => args[0] === "elevated").length,
                 staging: () => [...files.keys()].filter(name => name.endsWith(".tmp")),
             };
@@ -212,6 +230,9 @@ describe("início automático com serviço existente ou ainda não preparado", (
             if (rejects) await expect(operation).rejects.toThrow("Não foi possível configurar/iniciar");
             else await expect(operation).resolves.toMatchObject({ executable: "fixture.exe", serviceReused: !publish });
             expect(run.resumes()).toBe(resume ? 1 : 0);
+            // A leitura do estado vem do próprio script da retomada, e não anexada depois dele, onde
+            // uma falha dela fazia a retomada que funcionou parecer falha.
+            expect(run.resumeScripts()).toEqual(resume ? ["resume"] : []);
             expect(run.publishes()).toBe(publish ? 1 : 0);
             // O registro só entra depois de o script elevado terminar com sucesso.
             expect(run.recordDuringPublish).toEqual(publish ? [undefined] : []);
@@ -232,6 +253,32 @@ describe("início automático com serviço existente ou ainda não preparado", (
             await expect(run.start({ preferExisting: true })).resolves.toMatchObject({ serviceReused: false });
             expect(run.resumes()).toBe(0);
             expect(run.publishes()).toBe(2);
+        });
+
+        // A retomada já iniciou o serviço: uma leitura que falha depois dela não leva à publicação com
+        // UAC, que pararia e reiniciaria o serviço, e é refeita antes de virar erro.
+        it.each([
+            ["sem a leitura do script da retomada", "vazia"],
+            ["com a leitura incompleta do script da retomada", "incompleta"],
+        ] as const)("confirma a retomada com nova inspeção %s", async (_name, resumeRead) => {
+            const run = harness({ record: "mesmo", resumeRead, inspections: [unknown, own] });
+            await expect(run.start({ preferExisting: true })).resolves.toMatchObject({ executable: "fixture.exe", serviceReused: true });
+            expect(run.resumes()).toBe(1);
+            expect(run.publishes()).toBe(0);
+            expect(run.inspectAsync).toHaveBeenCalledTimes(2);
+            expect(run.log).not.toHaveBeenCalledWith("error", expect.anything(), expect.anything());
+        });
+
+        it("retomada que não se confirma falha sem publicar de novo e diz que o serviço foi iniciado", async () => {
+            const run = harness({ record: "mesmo", resumeRead: "vazia", inspections: [unknown] });
+            const error = await run.start({ preferExisting: true }).then(() => null, (failure: { message?: unknown; serviceStarted?: unknown }) => failure);
+            expect(error?.message).toBe("O serviço WireSock não confirmou o perfil do plugin após a ativação.");
+            expect(error?.serviceStarted).toBe(true);
+            expect(run.resumes()).toBe(1);
+            expect(run.publishes()).toBe(0);
+            // A inspeção que repete leituras incompletas, até o limite dela.
+            expect(run.inspectAsync).toHaveBeenCalledTimes(6);
+            expect(run.log).toHaveBeenCalledWith("error", "WireSock não confirmou o perfil próprio após a ativação", { motivo: "fixture: estado desconhecido" });
         });
     });
 });
