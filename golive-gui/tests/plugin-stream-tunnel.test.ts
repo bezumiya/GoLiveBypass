@@ -847,4 +847,73 @@ describe("ciclo automático do túnel Windows", () => {
         expect(instance.getStatus(inspection).streamTunnelPaused).toBe(false);
         expect(windows.startWireSockService).not.toHaveBeenCalled();
     });
+
+    /** Pausa que a limpeza não confirma; `afterStop` muda o que a releitura do controlador vê. */
+    const failPause = (afterStop: () => void = () => {}) => vi.mocked(windows.stopOwnedWireSock).mockImplementationOnce(async () => {
+        afterStop();
+        return { stopped: false, servicesResidual: ["wiresock-client-service"], processResidual: [4242], networkLockReset: false, dnsCleared: false, dnsFlushed: false, error: "O WireSock próprio ainda permanece ativo." };
+    });
+    const stoppedLate = () => { inspection = { ...inspection, active: false, owned: false, services: [], processIds: [] }; };
+
+    it("pausa que falha com o túnel próprio no ar mantém a VPN ativa, com lock e watchdog, e a próxima live confere a permissão", async () => {
+        failPause();
+        expect(await instance.pauseStreamTunnel(KEY)).toEqual({ success: false, state: "active", error: "Não consegui desligar o túnel automático. A call continua na VPN. Use Restaurar rede para voltar à conexão direta." });
+        expect(instance.getStatus(inspection)).toMatchObject({ state: "active", active: true, owned: true, streamTunnelPaused: false, lastDiagnostic: expect.objectContaining({ kind: "wireguard", ok: false }) });
+        expect(JSON.parse(fs.readFileSync(instance.paths.ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
+        // O watchdog volta a conferir o túnel que ficou ativo.
+        const watched = vi.spyOn(windows, "inspectWireSockAsync").mockImplementation(async () => inspection);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(watched).toHaveBeenCalled();
+        expect(instance.getStatus(inspection).state).toBe("active");
+        // A próxima live confere a permissão do AST de novo, e o túnel não reinicia.
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: false });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("parada que termina depois da pausa que falhou é vista pelo watchdog sem reiniciar o túnel, e a próxima live o retoma", async () => {
+        failPause();
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: false, state: "active" });
+        stoppedLate();
+        vi.spyOn(windows, "inspectWireSockAsync").mockImplementation(async () => inspection);
+        // 15 s até a leitura do watchdog e 5 s das confirmações da ausência.
+        await vi.advanceTimersByTimeAsync(21_000);
+        expect(instance.getStatus(inspection)).toMatchObject({ state: "inactive", active: false, streamTunnelPaused: false });
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(fs.existsSync(instance.paths.ownerPath)).toBe(true);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        expect(windows.startWireSockService).toHaveBeenCalledOnce();
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    it("pausa que a limpeza não confirmou, com o serviço já parado na releitura, conta como pausa", async () => {
+        failPause(stoppedLate);
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+        expect(instance.getStatus(inspection)).toMatchObject({ state: "inactive", streamTunnelPaused: true });
+        expect(fs.existsSync(instance.paths.ownerPath)).toBe(false);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    // A releitura só mantém a VPN ativa com o túnel próprio confirmado e o lock deste processo.
+    it.each([
+        ["leitura desconhecida", () => { inspection = { ...inspection, reliable: false, active: false, owned: false, origin: "unknown", reason: "fixture: leitura desconhecida" }; }],
+        ["outro WireSock ao lado do próprio", () => { inspection = { ...inspection, owned: false, origin: "mixed", reason: "fixture: WireSock próprio e externo" }; }],
+        ["o lock com outra instância viva", () => {
+            fs.writeFileSync(instance.paths.ownerPath, JSON.stringify({ kind: VPN_OWNER_KIND, pid: process.ppid, generation: 7, profilePath: instance.paths.profilePath, configPath: instance.paths.serviceConfigPath, restarting: false, createdAt: Date.now() + 1 }));
+        }],
+    ])("pausa que falha com %s na releitura fica na recuperação manual, sem watchdog", async (_name, afterStop) => {
+        failPause(afterStop);
+        const reads = vi.mocked(windows.inspectWireSockUntilReliableAsync);
+        reads.mockClear();
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: false, state: "recovery_required", error: "O WireSock próprio ainda permanece ativo." });
+        // A decisão veio de uma leitura feita depois da parada.
+        const [stop] = vi.mocked(windows.stopOwnedWireSock).mock.invocationCallOrder;
+        expect(Math.max(...reads.mock.invocationCallOrder)).toBeGreaterThan(stop);
+        const watched = vi.spyOn(windows, "inspectWireSockAsync").mockImplementation(async () => inspection);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(watched).not.toHaveBeenCalled();
+    });
 });

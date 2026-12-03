@@ -2331,7 +2331,26 @@ export class PluginVpnController {
         }
         this.state = "stopping";
         const cleanup = await windows.stopOwnedWireSock(this.serviceConfigPath, this.options.log, inspection, { manual, ...(options.serviceOnly ? { serviceOnly: true } : {}) });
-        if (!cleanup.stopped) {
+        let stopped = cleanup.stopped;
+        // A pausa do AST que falha relê o estado antes de decidir. Com o túnel próprio ainda ativo e o
+        // lock deste processo, nada parou: a VPN segue ativa, com o lock, o probe e o watchdog, sem
+        // pedir recuperação manual. Se a parada terminar depois, o watchdog vê. Com o serviço parado na
+        // releitura, a pausa aconteceu e segue o caminho normal, mesmo sem a confirmação da limpeza.
+        // Qualquer outra leitura fica na recuperação manual, como antes.
+        if (!stopped && options.serviceOnly) {
+            const current = await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
+            if (current.reliable && current.active && current.owned && sameOwnership(this.ownershipToken, this.readOwner())) {
+                const detail = errorMessage(cleanup.error || "pausa não confirmada");
+                this.state = "active";
+                this.startWatchdog();
+                this.setDiagnostic("wireguard", false, detail);
+                this.options.log("warn", "pausa do túnel automático falhou; a VPN própria segue ativa", { erro: detail });
+                return { success: false, state: this.state, error: "Não consegui desligar o túnel automático. A call continua na VPN. Use Restaurar rede para voltar à conexão direta." };
+            }
+            stopped = current.reliable && !current.active;
+            if (stopped) this.options.log("info", "pausa do túnel automático confirmada só na releitura do WireSock");
+        }
+        if (!stopped) {
             await this.removeProbe({ sweep: false });
             this.state = "recovery_required";
             const error = errorMessage(cleanup.error || "limpeza incompleta");
