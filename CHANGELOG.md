@@ -24,6 +24,10 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
   **Verificado:** suíte `golive-gui` no Linux, com testes novos para retomar só o perfil já publicado, publicar de novo quando ele muda ou não há registro, não deixar registro de uma publicação que falha, não levar caminhos ao log quando o registro não grava e iniciar o AST sem o probe no AllowedApps. Checagem de tipos estrita de `vpn-windows.ts` e `vpn-controller.ts`. **Não verificado:** no Windows real, a retomada e a nova publicação com UAC depois de uma atualização do Discord ou de uma troca de rota.
 
+- **Plugin no Windows: migração do serviço do AST e reconexão do gateway.** Quem atualizou com o serviço WireSock ativo, ainda configurado pela versão anterior, tem o serviço reconfigurado na primeira live, com um UAC. Se a migração falhasse, por exemplo com o UAC recusado ou expirado, o plugin parava o serviço e derrubava a VPN que estava funcionando. Agora o túnel anterior continua ativo, com o watchdog, a live mostra o erro e a próxima tenta a migração de novo. A preparação também só pedia a reconexão do gateway quando o túnel estava desligado no começo da chamada. Depois de uma migração, que reinicia um serviço já ativo, ou de uma tentativa que iniciou o túnel e falhou depois, na permissão do AST por exemplo, o pedido da live saía pela conexão do gateway aberta antes do túnel, o cenário do erro 2001. Agora todo início ou reinício do túnel deixa a reconexão pendente até a próxima preparação bem-sucedida, que a faz antes do pedido da live.
+
+  **Verificado:** suíte `golive-gui` no Linux, com testes novos para a migração que dá certo, a migração recusada e a que falha depois de outra instância assumir o lock, e para a preparação que falha na permissão e dá certo na tentativa seguinte. Checagem de tipos estrita de `vpn-controller.ts`. **Não verificado:** no Windows real, a migração com UAC recusado ou expirado e a reconexão do gateway depois dela.
+
 ## [2.0.22-beta-2] - 2026-12-02
 
 ### Corrigido

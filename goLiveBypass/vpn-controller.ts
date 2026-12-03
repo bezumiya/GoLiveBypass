@@ -393,6 +393,11 @@ export class PluginVpnController {
     private streamTunnelRevision = 0;
     private streamTunnelStartId = 0;
     private streamTunnelControlReady = false;
+    /**
+     * O túnel pode ter sido (re)iniciado depois da última preparação bem-sucedida do AST: o gateway
+     * do Discord ainda está na conexão aberta antes dele e precisa ser retomado antes do pedido da live.
+     */
+    private streamTunnelGatewayPending = false;
     private optimization: { id: string; controller: AbortController } | null = null;
     private protonLogin: { id: string; controller: AbortController } | null = null;
     private routeMeasurement: ProtonRouteMeasurement | null = null;
@@ -851,9 +856,15 @@ export class PluginVpnController {
                 this.streamTunnelPaused = false;
             }
             if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
-            return this.streamTunnelControlReady
-                ? { success: true, state: this.state, tunnelStarted: !inspection.active }
-                : { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
+            if (!this.streamTunnelControlReady)
+                return { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
+            // A retomada do gateway vale para todo (re)início do túnel desde a última preparação
+            // bem-sucedida, não só para o desta chamada: a migração reinicia um serviço que já
+            // estava ativo, e uma tentativa anterior pode ter iniciado o túnel e falhado depois (na
+            // permissão, por exemplo). Falhas e resultados suprimidos mantêm a pendência.
+            const tunnelStarted = this.streamTunnelGatewayPending;
+            this.streamTunnelGatewayPending = false;
+            return { success: true, state: this.state, tunnelStarted };
         });
     }
 
@@ -1983,6 +1994,9 @@ export class PluginVpnController {
             owner.probePath = probe;
             await this.writeOwner(owner);
             this.state = "starting";
+            // Daqui em diante o serviço pode ser (re)iniciado e o gateway aberto antes dele não serve
+            // ao pedido da live; a próxima preparação bem-sucedida do AST pede a retomada.
+            this.streamTunnelGatewayPending = true;
             let startedResult: windows.WireSockStartResult | null = null;
             for (let attempt = 0; attempt < 2 && startedResult === null; attempt++) {
                 if (managedConflict || attempt > 0) {
@@ -2030,12 +2044,26 @@ export class PluginVpnController {
         } catch (error) {
             this.stopWatchdog();
             const currentInspection = this.inspectWindows();
+            const ownsCurrentTunnel = sameOwnership(this.ownershipToken, this.readOwner());
+            // A migração do AST reconfigura um serviço próprio que já estava ativo. Se ela falha e o
+            // túnel próprio continua ativo (UAC recusado ou expirado, por exemplo), pará-lo aqui
+            // derrubava uma VPN que funcionava por causa de uma live. Ele segue ativo, com o lock e
+            // o watchdog, e a próxima live tenta a migração de novo.
+            if (options.forceReconfigure && !started
+                && currentInspection.reliable && currentInspection.active && currentInspection.owned && ownsCurrentTunnel) {
+                const message = errorMessage(error);
+                this.state = "active";
+                this.discordPid = process.pid;
+                this.startWatchdog();
+                this.setDiagnostic("wireguard", false, message);
+                this.options.log("warn", "migração do serviço do AST falhou; o túnel anterior continua ativo", { erro: message });
+                return { success: false, state: this.state, error: message };
+            }
             // Só derruba o túnel que ESTA tentativa criou. Quando o erro é o conflito com
             // outra instância viva (claimActiveOwnership recusa o lock alheio), o WireSock
             // ativo é dela: derrubá-lo aqui destruía uma VPN que estava funcionando e ainda
             // alimentava o ciclo de reinício -- o boot seguinte via a rede caída, reativava
             // com relaunch e o Discord reiniciava de novo.
-            const ownsCurrentTunnel = sameOwnership(this.ownershipToken, this.readOwner());
             if (started || (currentInspection.reliable && currentInspection.active && currentInspection.owned && ownsCurrentTunnel)) {
                 const cleanup = await windows.stopOwnedWireSock(this.serviceConfigPath, this.options.log);
                 if (!cleanup.stopped) {

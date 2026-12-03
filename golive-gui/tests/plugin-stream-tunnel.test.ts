@@ -630,6 +630,69 @@ describe("ciclo automático do túnel Windows", () => {
         expect(windows.ensureStreamTunnelControl).toHaveBeenCalledWith(windows.streamTunnelServiceConfigPath(), expect.any(Function));
     });
 
+    // O pedido da live não pode sair pela conexão do gateway aberta antes de o túnel (re)iniciar:
+    // é o cenário do erro 2001. Todo (re)início deixa a retomada pendente até uma preparação dar certo.
+    const migrateToProtectedProfile = async (configPath: string, _raw: string, apps: string[]) => {
+        inspection = { ...inspection, active: true, owned: true, configPath: windows.streamTunnelServiceConfigPath() };
+        return { configPath, executable: "fixture.exe", allowedApps: apps.join(", "), serviceReused: false };
+    };
+
+    it("pede a retomada do gateway depois de migrar o serviço de instalações antigas", async () => {
+        inspection = { ...inspection, configPath: instance.paths.serviceConfigPath };
+        vi.mocked(windows.startWireSockService).mockImplementationOnce(migrateToProtectedProfile);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: false });
+        expect(windows.startWireSockService).toHaveBeenCalledOnce();
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+    });
+
+    it("migração recusada mantém o túnel anterior ativo, com lock e watchdog, e a próxima live tenta de novo", async () => {
+        const legacy = { ...inspection, configPath: instance.paths.serviceConfigPath };
+        inspection = legacy;
+        vi.mocked(windows.startWireSockService).mockRejectedValueOnce(new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs."));
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, state: "active", error: expect.stringContaining("Não foi possível configurar/iniciar") });
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+        expect(inspection).toBe(legacy);
+        expect(instance.getStatus(inspection)).toMatchObject({ state: "active", active: true, owned: true, lastDiagnostic: expect.objectContaining({ kind: "wireguard", ok: false }) });
+        expect(JSON.parse(fs.readFileSync(instance.paths.ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
+        // O watchdog continua conferindo o túnel que ficou ativo.
+        const watched = vi.spyOn(windows, "inspectWireSockAsync").mockImplementation(async () => inspection);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(watched).toHaveBeenCalled();
+        expect(instance.getStatus(inspection).state).toBe("active");
+
+        vi.mocked(windows.startWireSockService).mockImplementationOnce(migrateToProtectedProfile);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        expect(windows.startWireSockService).toHaveBeenCalledTimes(2);
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+    });
+
+    it("migração que falha depois de outra instância assumir o lock não marca o túnel como ativo", async () => {
+        inspection = { ...inspection, configPath: instance.paths.serviceConfigPath };
+        // Outra instância viva assume o lock durante a migração: o túnel ativo deixa de ser deste processo.
+        const foreign = { kind: VPN_OWNER_KIND, pid: process.ppid, generation: 7, profilePath: instance.paths.profilePath, configPath: instance.paths.serviceConfigPath, restarting: false, createdAt: Date.now() + 1 };
+        vi.mocked(windows.startWireSockService).mockImplementationOnce(async () => {
+            fs.writeFileSync(instance.paths.ownerPath, JSON.stringify(foreign));
+            throw new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
+        });
+        const result = await instance.prepareStreamTunnel();
+        expect(result).toMatchObject({ success: false });
+        expect(result.state).not.toBe("active");
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+        const log = (instance as unknown as { options: { log: ReturnType<typeof vi.fn> } }).options.log;
+        expect(log).not.toHaveBeenCalledWith("warn", expect.stringContaining("o túnel anterior continua ativo"), expect.anything());
+    });
+
+    it("pede a retomada do gateway na nova tentativa depois de iniciar o túnel e falhar na permissão", async () => {
+        await instance.shutdown(false);
+        vi.mocked(windows.startWireSockService).mockClear();
+        vi.mocked(windows.ensureStreamTunnelControl).mockResolvedValueOnce(false);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, state: "active", error: expect.stringContaining("Autorize o controle") });
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: false });
+        expect(windows.startWireSockService).toHaveBeenCalledOnce();
+    });
+
     it("remove a permissão do serviço ao desativar o plugin", async () => {
         vi.mocked(windows.revokeStreamTunnelControl).mockClear();
         await instance.shutdown(false);
