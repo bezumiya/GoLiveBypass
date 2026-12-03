@@ -850,13 +850,23 @@ export class PluginVpnController {
             const needsMigration = inspection.active && inspection.owned && activeKey !== undefined && activeKey !== runtimeKey;
             if (!inspection.active || this.state !== "active" || needsMigration) {
                 const result = await this.startInternal(false, { automatic: true, inspection, forceReconfigure: needsMigration });
-                if (!result.success) return result;
+                // O cancelamento vale antes do resultado: a ativação que falha depois de Restaurar rede,
+                // de outra ação do painel ou do plugin desligado não leva o erro dela ao aviso da live.
                 if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
                     return { success: false, state: this.state, suppressed: true };
+                if (!result.success) return result;
                 this.streamTunnelPaused = false;
             }
-            // Só "ok" prepara o controle: o UAC recusado e a falha ficam com o aviso abaixo.
-            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log) === "ok";
+            if (!this.streamTunnelControlReady) {
+                const control = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
+                // O UAC da permissão pode ficar aberto por muito tempo. Se a preparação foi cancelada
+                // nesse meio, a resposta dele não envia a live nem marca o controle como pronto, e a
+                // próxima live confere a permissão de novo.
+                if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
+                    return { success: false, state: this.state, suppressed: true };
+                // Só "ok" prepara o controle: o UAC recusado e a falha ficam com o aviso abaixo.
+                this.streamTunnelControlReady = control === "ok";
+            }
             if (!this.streamTunnelControlReady)
                 return { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
             // A retomada do gateway vale para todo (re)início do túnel desde a última preparação

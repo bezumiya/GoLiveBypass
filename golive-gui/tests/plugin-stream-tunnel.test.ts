@@ -505,12 +505,14 @@ describe("ciclo automático do túnel Windows", () => {
     let instance: PluginVpnController;
     let inspection: windows.WireSockInspection;
     let automaticStreamTunnel: boolean;
+    let pluginEnabled: boolean;
     const relaunch = vi.fn();
 
     beforeEach(async () => {
         restoreHost = forcePluginHost("win32");
         vi.useFakeTimers();
         automaticStreamTunnel = true;
+        pluginEnabled = true;
         root = fs.mkdtempSync(path.join(os.tmpdir(), "golive-stream-tunnel-"));
         const profile = path.join(root, "source.conf");
         fs.writeFileSync(profile, CONFIG);
@@ -533,7 +535,7 @@ describe("ciclo automático do túnel Windows", () => {
             dataDir: root,
             guiDataDir: path.join(root, "gui"),
             readSettings: () => ({ mode: "custom", customConfigPath: profile, automaticStreamTunnel }),
-            isEnabled: () => true,
+            isEnabled: () => pluginEnabled,
             log: vi.fn(),
             requestRelaunch: relaunch,
         });
@@ -775,6 +777,49 @@ describe("ciclo automático do túnel Windows", () => {
         expect(windows.startWireSockService).not.toHaveBeenCalled();
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
         expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    // Cancelamentos que chegam no meio de uma etapa demorada da preparação: a live é descartada em
+    // silêncio, sem o resultado da etapa.
+    const cancels: Array<[string, (controller: PluginVpnController) => Promise<unknown>]> = [
+        ["Restaurar rede", controller => controller.restoreNetwork()],
+        ["desativar o plugin", controller => controller.shutdown(false)],
+        ["o plugin desligado", async () => { pluginEnabled = false; }],
+    ];
+
+    // A resposta do UAC chega depois do cancelamento. Aceito, ele não envia a live. Recusado, não mostra
+    // o aviso da permissão.
+    const uacAnswers = cancels.flatMap(([name, cancel]) => (["ok", "declined"] as const).map(answer => [name, answer, cancel] as const));
+
+    it.each(uacAnswers)("%s com o UAC da permissão do AST aberto e a resposta %s descarta a live em silêncio e não marca o controle como pronto", async (_name, answer, cancel) => {
+        await instance.shutdown(false);
+        let answerUac!: (result: windows.WireSockElevationResult) => void;
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockImplementationOnce(() => new Promise(resolve => { answerUac = resolve; }));
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(answerUac).toBeTypeOf("function"));
+        const cancelled = cancel(instance);
+        answerUac(answer);
+        expect(await prepare).toEqual({ success: false, state: "active", suppressed: true });
+        await cancelled;
+        pluginEnabled = true;
+        // A live seguinte confere a permissão de novo.
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(cancels)("%s durante a ativação que falha descarta a live sem o erro da ativação", async (_name, cancel) => {
+        await instance.shutdown(false);
+        let failStart!: (error: Error) => void;
+        vi.mocked(windows.startWireSockService).mockImplementationOnce(() => new Promise((_resolve, reject) => { failStart = reject; }));
+        vi.mocked(windows.inspectWireSockUntilReliableAsync).mockClear();
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(failStart).toBeTypeOf("function"));
+        const cancelled = cancel(instance);
+        failStart(new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs."));
+        expect(await prepare).toEqual({ success: false, state: "inactive", suppressed: true });
+        // O cancelamento é conferido logo depois da ativação, antes de qualquer outra leitura do WireSock.
+        expect(windows.inspectWireSockUntilReliableAsync).toHaveBeenCalledOnce();
+        await cancelled;
     });
 
     it("mantém a ativação automática desligada quando a opção foi desmarcada", async () => {
