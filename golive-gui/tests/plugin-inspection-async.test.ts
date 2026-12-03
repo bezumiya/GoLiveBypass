@@ -34,11 +34,13 @@ const workerHost = vi.hoisted(() => {
         readonly posted: PostedRequest[] = [];
         terminated = false;
         unrefCalled = false;
+        readonly options: { workerData?: { started?: SharedArrayBuffer | null } } | undefined;
         private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
 
-        constructor(_source: string, _options: unknown) {
+        constructor(_source: string, options?: { workerData?: { started?: SharedArrayBuffer | null } }) {
             state.constructions++;
             if (state.constructionError) throw state.constructionError;
+            this.options = options;
             state.instances.push(this);
         }
 
@@ -78,7 +80,7 @@ const workerHost = vi.hoisted(() => {
 
 vi.mock("node:worker_threads", () => ({ Worker: workerHost.FakeWorker }));
 
-import { disposeWireSockSnapshotWorker } from "../../goLiveBypass/vpn-snapshot-worker";
+import { disposeWireSockSnapshotWorker, runWireSockCommandOutsideMainThread, type WireSockSnapshotRun } from "../../goLiveBypass/vpn-snapshot-worker";
 import { PluginVpnController } from "../../goLiveBypass/vpn-controller";
 import { inspectWireSock, inspectWireSockAsync, inspectWireSockUntilReliableAsync } from "../../goLiveBypass/vpn-windows";
 
@@ -133,6 +135,20 @@ function respondInProcessAsync(payload: string): void {
 
 function respondWorker(stdout: string | null, delayMs = 0): void {
     workerHost.state.reply = delayMs > 0 ? { kind: "later", delayMs, stdout } : { kind: "stdout", stdout };
+}
+
+// O vigia da worker decide num setImmediate, depois da entrega das mensagens, como no event loop
+// real. Só os timeouts ficam falsos: com o setImmediate falso, a decisão viria 1ms depois do prazo.
+function useFakeTimeouts(): void {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+}
+
+// A worker real grava na memória compartilhada o token do pedido que começou, antes de criar o
+// PowerShell. Aqui o teste faz esse papel.
+function workerStarts(instance: InstanceType<typeof workerHost.FakeWorker>, token: number): void {
+    const shared = instance.options?.workerData?.started;
+    if (!shared) throw new Error("worker sem memória compartilhada");
+    Atomics.store(new Int32Array(shared), 0, token);
 }
 
 describe("inspeção do WireSock fora do processo principal", () => {
@@ -242,22 +258,127 @@ describe("inspeção do WireSock fora do processo principal", () => {
         expect(scriptsRunInProcess()).toHaveLength(1);
     });
 
-    it("consulta pendurada é interrompida no limite e encerra a worker travada", async () => {
-        vi.useFakeTimers();
+    it("consulta pendurada é interrompida no limite, que leituras novas não adiam, e encerra a worker travada", async () => {
+        useFakeTimeouts();
         const payload = snapshot([{ pid: 4242, commandLine: null }], 4242);
         workerHost.state.reply = { kind: "never" };
         respondInProcessAsync(payload);
 
         const pendente = inspectWireSockAsync(PLUGIN_CONFIG);
-        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(5_000);
+        // O painel pede status a cada 5s. A leitura nova espera na fila, e o prazo continua o da
+        // que está rodando: 8s do PowerShell mais a folga, contados de quando ela foi pedida.
+        const painel = inspectWireSockAsync(PLUGIN_CONFIG);
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(workerHost.state.instances[0].terminated).toBe(false);
 
-        expect(await pendente).toMatchObject({ active: true, owned: true });
+        await vi.advanceTimersByTimeAsync(1);
         expect(workerHost.state.instances[0].terminated).toBe(true);
+        expect(await pendente).toMatchObject({ active: true, owned: true });
+        expect(await painel).toMatchObject({ active: true, owned: true });
+        expect(workerHost.state.instances[0].posted).toHaveLength(2);
+        expect(scriptsRunInProcess()).toHaveLength(2);
 
         // A próxima leitura monta uma worker nova em vez de falar com a travada.
         respondWorker(payload);
         expect(await inspectWireSockAsync(PLUGIN_CONFIG)).toMatchObject({ active: true, owned: true });
         expect(workerHost.state.instances).toHaveLength(2);
+    });
+
+    it("só a resposta renova o prazo, e com o tempo do pedido seguinte", async () => {
+        useFakeTimeouts();
+        const payload = snapshot([{ pid: 4242, commandLine: null }], 4242);
+        workerHost.state.reply = { kind: "never" };
+        respondInProcessAsync(payload);
+
+        const primeira = inspectWireSockAsync(PLUGIN_CONFIG);
+        await vi.advanceTimersByTimeAsync(1_000);
+        const segunda = inspectWireSockAsync(PLUGIN_CONFIG);
+        await vi.advanceTimersByTimeAsync(8_000);
+        // A primeira responde em 9s, perto do limite: a worker está viva, e a segunda ganha o
+        // prazo inteiro a partir daqui, até 19s.
+        const worker = workerHost.state.instances[0];
+        worker.emit("message", { token: worker.posted[0].token, stdout: payload });
+        expect(await primeira).toMatchObject({ active: true, owned: true });
+        await vi.advanceTimersByTimeAsync(3_000);
+        // A leitura do painel em 12s não estende esse prazo.
+        const terceira = inspectWireSockAsync(PLUGIN_CONFIG);
+        await vi.advanceTimersByTimeAsync(6_999);
+        expect(worker.terminated).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(worker.terminated).toBe(true);
+        expect(await segunda).toMatchObject({ active: true, owned: true });
+        expect(await terceira).toMatchObject({ active: true, owned: true });
+        // Só a primeira veio da worker. As outras duas voltaram para a leitura no processo.
+        expect(scriptsRunInProcess()).toHaveLength(2);
+    });
+
+    it("a resposta da leitura passa o prazo ao comando seguinte, com o tempo dele", async () => {
+        useFakeTimeouts();
+        const payload = snapshot([{ pid: 4242, commandLine: null }], 4242);
+        workerHost.state.reply = { kind: "never" };
+        respondInProcessAsync(payload);
+
+        const leitura = inspectWireSockAsync(PLUGIN_CONFIG);
+        await vi.advanceTimersByTimeAsync(1_000);
+        // Um comando com UAC, de até 120s, entra na fila atrás da leitura.
+        let comando: WireSockSnapshotRun | undefined;
+        void runWireSockCommandOutsideMainThread("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "uac"], 120_000)
+            .then(run => { comando = run; });
+        await vi.advanceTimersByTimeAsync(1_000);
+        // O painel entra na fila antes da resposta da leitura, atrás do comando, e não se junta a ele.
+        const painel = inspectWireSockAsync(PLUGIN_CONFIG);
+        const worker = workerHost.state.instances[0];
+        expect(worker.posted).toHaveLength(3);
+        worker.emit("message", { token: worker.posted[0].token, stdout: payload });
+        expect(await leitura).toMatchObject({ active: true, owned: true });
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        // Com o UAC aberto, o prazo é só o do comando, 120s mais a folga contados da resposta da
+        // leitura (2s): nem o da leitura que veio antes dele, nem a soma com o painel, que já esperava.
+        await vi.advanceTimersByTimeAsync(57_000);
+        expect(worker.terminated).toBe(false);
+        expect(comando).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(63_999);
+        expect(worker.terminated).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(worker.terminated).toBe(true);
+        expect(comando).toEqual({ ran: false, reason: "interrupted" });
+        expect(await painel).toMatchObject({ active: true, owned: true });
+    });
+
+    it("leituras iguais no fim da fila entram no mesmo pedido, menos a que a worker já começou", async () => {
+        workerHost.state.reply = { kind: "never" };
+        const comPid = (pid: number) => snapshot([{ pid, commandLine: null }], pid);
+
+        // A worker está numa leitura lenta e chegam mais três. A primeira entra na fila, e as
+        // outras duas recebem o resultado dela, que só começa depois de todas.
+        const emCurso = inspectWireSockAsync(PLUGIN_CONFIG);
+        const naFila = [inspectWireSockAsync(PLUGIN_CONFIG), inspectWireSockAsync(PLUGIN_CONFIG), inspectWireSockAsync(PLUGIN_CONFIG)];
+        const worker = workerHost.state.instances[0];
+        expect(worker.posted).toHaveLength(2);
+
+        // Com um comando no fim da fila, a leitura nova vai para depois dele, sem passar na
+        // frente, e a seguinte entra nela.
+        const comando = runWireSockCommandOutsideMainThread("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "sc"], 30_000);
+        const aposComando = [inspectWireSockAsync(PLUGIN_CONFIG), inspectWireSockAsync(PLUGIN_CONFIG)];
+        expect(worker.posted).toHaveLength(4);
+
+        // A worker já passou para a última leitura antes de o processo principal ver as respostas
+        // anteriores. Ela começou antes da leitura seguinte, que então vai à worker.
+        workerStarts(worker, worker.posted[3].token);
+        const depois = inspectWireSockAsync(PLUGIN_CONFIG);
+        expect(worker.posted).toHaveLength(5);
+
+        worker.posted.forEach((request, index) => worker.emit("message", { token: request.token, stdout: comPid(index + 1) }));
+        expect(await emCurso).toMatchObject({ owned: true, processIds: [1] });
+        for (const leitura of await Promise.all(naFila)) expect(leitura).toMatchObject({ owned: true, processIds: [2] });
+        expect(await comando).toMatchObject({ ran: true });
+        for (const leitura of await Promise.all(aposComando)) expect(leitura).toMatchObject({ owned: true, processIds: [4] });
+        expect(await depois).toMatchObject({ owned: true, processIds: [5] });
+        expect(scriptsRunInProcess()).toEqual([]);
     });
 
     it("ambiente sem worker não perde a leitura nem tenta montar uma por consulta", async () => {

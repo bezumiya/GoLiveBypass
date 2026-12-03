@@ -1,6 +1,12 @@
+import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { disposeWireSockSnapshotWorker, runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
+import { disposeWireSockSnapshotWorker, runWireSockCommandOutsideMainThread, runWireSockSnapshotOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
+
+// Para a thread principal, como um comando síncrono longo no Discord. A worker segue rodando.
+function stallMainThread(ms: number): void {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 afterEach(() => {
     disposeWireSockSnapshotWorker();
@@ -55,4 +61,39 @@ describe("comandos do AST fora do processo principal", () => {
         disposeWireSockSnapshotWorker();
         expect(await command).toEqual({ ran: false, reason: "interrupted" });
     });
+
+    it("resposta postada durante uma pausa da thread principal não vira interrupção", async () => {
+        // A worker responde logo, mas a thread principal fica parada além do prazo do vigia, o
+        // timeout do comando mais 2s. Quando ela volta, o prazo vencido roda antes da resposta
+        // que já estava postada.
+        const command = runWireSockCommandOutsideMainThread(process.execPath, ["-e", "console.log('pronto')"], 300);
+        stallMainThread(3_000);
+        expect(await command).toMatchObject({ ran: true });
+    }, 10_000);
+
+    it("leitura igual que espera na fila é compartilhada, mas não a que a worker já começou", async () => {
+        // O Node recusa um argumento com NUL antes de criar o processo: a leitura falha na hora
+        // dentro da worker, sem PowerShell. O que conta aqui é quantos pedidos chegam à worker.
+        const script = "leitura\u0000";
+        const posted = vi.spyOn(Worker.prototype, "postMessage");
+        try {
+            const command = runWireSockCommandOutsideMainThread(process.execPath, ["-e", "setTimeout(() => {}, 200)"], 5_000);
+            const first = runWireSockSnapshotOutsideMainThread(script, 8_000);
+            const joined = runWireSockSnapshotOutsideMainThread(script, 8_000);
+            expect(posted).toHaveBeenCalledTimes(2);
+
+            // Com a thread principal parada, a worker termina o comando e começa a leitura da
+            // fila sem que o processo principal veja a resposta do comando.
+            stallMainThread(2_000);
+            const later = runWireSockSnapshotOutsideMainThread(script, 8_000);
+            expect(posted).toHaveBeenCalledTimes(3);
+
+            expect(await command).toMatchObject({ ran: true });
+            expect(await first).toMatchObject({ ran: true, error: { code: "ERR_INVALID_ARG_VALUE" } });
+            expect(await joined).toBe(await first);
+            expect(await later).toMatchObject({ ran: true, error: { code: "ERR_INVALID_ARG_VALUE" } });
+        } finally {
+            posted.mockRestore();
+        }
+    }, 10_000);
 });

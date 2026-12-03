@@ -21,10 +21,15 @@ import { Worker } from "worker_threads";
 // confirmação e status do painel são atendidos em série, na ordem em que chegam — sem fila
 // própria, sem worker nova por consulta e sem timer periódico.
 const WORKER_SOURCE = `
-const { parentPort } = require("worker_threads");
+const { parentPort, workerData } = require("worker_threads");
 const { execFileSync } = require("child_process");
 
+// Memória dividida com o processo principal: o token do pedido em execução, gravado antes de
+// criar o processo, diz a ele quais leituras da fila ainda não começaram.
+const started = workerData && workerData.started ? new Int32Array(workerData.started) : null;
+
 parentPort.on("message", request => {
+    if (started) Atomics.store(started, 0, request.token);
     let stdout = null;
     let failure = null;
     try {
@@ -47,17 +52,21 @@ export type WireSockSnapshotRun =
     // hoje, voltar para a leitura dentro do processo, que é o comportamento anterior.
     | { ran: false; reason: "unavailable" | "interrupted" };
 
-// A folga cobre os comandos em série; iniciar um serviço com UAC pode levar mais que uma
-// consulta de status. O timeout de cada processo continua sendo aplicado pela worker.
+// Prazo do vigia: o timeout do pedido em execução mais esta folga. O timeout de cada processo
+// continua sendo aplicado pela worker, e a folga só cobre a worker que parou de responder.
 const WORKER_GUARD_MARGIN_MS = 2_000;
 
 interface PendingRun {
     resolve: (run: WireSockSnapshotRun) => void;
     timeoutMs: number;
+    // Só nas leituras: uma leitura igual que chega depois pode entrar neste pedido.
+    script?: string;
 }
 
 const pending = new Map<number, PendingRun>();
 let worker: Worker | null = null;
+// Token do último pedido que a worker atual começou, gravado por ela na memória compartilhada.
+let started: Int32Array | null = null;
 let unavailable = false;
 let guard: NodeJS.Timeout | null = null;
 let nextToken = 1;
@@ -75,19 +84,35 @@ function failPending(): void {
     for (const run of runs) run.resolve({ ran: false, reason: "interrupted" });
 }
 
-// Um vigia para a worker inteira, armado só enquanto existe consulta em voo e desarmado
-// quando a última resposta chega. Não é timer por consulta nem timer periódico.
+// Um vigia para a worker inteira, armado só enquanto existe consulta em voo. A worker atende em
+// série, então o pedido mais antigo da fila é o que está rodando, e o prazo é o dele. Só uma
+// resposta, que prova a worker viva, renova o prazo para o pedido seguinte. Pedido novo não mexe
+// nele: o painel pede status a cada 5s, e somar a fila a cada pedido adiava sem fim o prazo de
+// uma worker travada. Não é timer por consulta nem timer periódico.
 function armGuard(): void {
     disarmGuard();
-    if (pending.size === 0) return;
-    const timeoutMs = [...pending.values()].reduce((sum, run) => sum + run.timeoutMs, WORKER_GUARD_MARGIN_MS);
-    guard = setTimeout(() => {
-        guard = null;
-        const wedged = worker;
-        worker = null;
-        failPending();
-        if (wedged) void wedged.terminate().catch(() => { });
-    }, timeoutMs);
+    const [head] = pending;
+    if (!head) return;
+    const [token, run] = head;
+    const armed = setTimeout(() => {
+        // Depois de uma pausa da thread principal, o prazo vencido roda antes de uma resposta
+        // que a worker já postou. A decisão fica para depois da entrega das mensagens: a
+        // resposta que chegou já rearmou ou desarmou o vigia, e o mesmo pedido ainda pendente
+        // é a worker travada.
+        setImmediate(() => {
+            if (guard !== armed) return;
+            guard = null;
+            if (!pending.has(token)) {
+                armGuard();
+                return;
+            }
+            const wedged = worker;
+            worker = null;
+            failPending();
+            if (wedged) void wedged.terminate().catch(() => { });
+        });
+    }, run.timeoutMs + WORKER_GUARD_MARGIN_MS);
+    guard = armed;
 }
 
 function dropWorker(instance: Worker): void {
@@ -100,7 +125,8 @@ function ensureWorker(): Worker | null {
     if (worker) return worker;
     if (unavailable) return null;
     try {
-        const created = new Worker(WORKER_SOURCE, { eval: true });
+        const shared = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+        const created = new Worker(WORKER_SOURCE, { eval: true, workerData: { started: shared?.buffer ?? null } });
         // A worker não segura o processo do Discord aberto; `unref` cobre o encerramento
         // normal e `disposeWireSockSnapshotWorker` encerra explicitamente na saída.
         created.unref();
@@ -116,6 +142,7 @@ function ensureWorker(): Worker | null {
         created.on("error", () => dropWorker(created));
         created.on("exit", () => dropWorker(created));
         worker = created;
+        started = shared;
         return created;
     } catch {
         // Sem `worker_threads` (ambiente inesperado): fica registrado para não tentar de novo
@@ -130,8 +157,9 @@ function runOutsideMainThread(request: { script?: string; file?: string; args?: 
     if (!instance) return Promise.resolve({ ran: false, reason: "unavailable" });
     const token = nextToken++;
     return new Promise<WireSockSnapshotRun>(resolve => {
-        pending.set(token, { resolve, timeoutMs: request.timeoutMs });
-        armGuard();
+        pending.set(token, { resolve, timeoutMs: request.timeoutMs, script: request.script });
+        // Com a worker ocupada, o vigia já está armado para o pedido em execução.
+        if (guard === null) armGuard();
         try {
             instance.postMessage({ token, ...request });
         } catch {
@@ -143,8 +171,28 @@ function runOutsideMainThread(request: { script?: string; file?: string; args?: 
     });
 }
 
+// A última leitura da fila, se for igual e a worker ainda não a começou, responde também por
+// quem chega agora: ela roda depois deste pedido, no lugar em que ele entraria. Com a worker
+// lenta, o status do painel a cada 5s enchia a fila na frente dos comandos do AST. O primeiro da
+// fila é o que a worker está rodando e nunca é compartilhado. Uma leitura que ela já começou
+// também não, mesmo que o processo principal ainda não tenha visto as respostas anteriores.
+function queuedSnapshot(script: string, timeoutMs: number): PendingRun | null {
+    if (!started || pending.size < 2) return null;
+    const [token, run] = [...pending].at(-1)!;
+    if (run.script !== script || run.timeoutMs !== timeoutMs) return null;
+    return Atomics.load(started, 0) < token ? run : null;
+}
+
 export function runWireSockSnapshotOutsideMainThread(script: string, timeoutMs: number): Promise<WireSockSnapshotRun> {
-    return runOutsideMainThread({ script, timeoutMs });
+    const queued = queuedSnapshot(script, timeoutMs);
+    if (!queued) return runOutsideMainThread({ script, timeoutMs });
+    return new Promise<WireSockSnapshotRun>(resolve => {
+        const previous = queued.resolve;
+        queued.resolve = run => {
+            previous(run);
+            resolve(run);
+        };
+    });
 }
 
 export function runWireSockCommandOutsideMainThread(file: string, args: string[], timeoutMs: number): Promise<WireSockSnapshotRun> {

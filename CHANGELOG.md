@@ -6,6 +6,12 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Plugin no Windows: prazo da worker do AST adiado pelo painel.** As leituras do WireSock e os comandos do AST rodam numa worker à parte, que é encerrada se passar do prazo. Desde a 2.0.22-beta-1, cada pedido novo somava os tempos da fila a esse prazo. Com o painel aberto, que pede o status a cada 5 segundos, ele nunca vencia. Se a worker travasse, num `powershell.exe` que não termina por exemplo, o status parava de atualizar, e ativar ou desativar a VPN e preparar a live ficavam esperando sem fim. Agora o prazo é o do pedido em execução mais 2 segundos, e só uma resposta o renova, para o pedido seguinte. A worker travada é encerrada nesse tempo. As leituras que esperavam por ela rodam no processo do Discord, como antes da worker, e as seguintes vão para uma worker nova. Uma resposta que chega enquanto o Discord está ocupado não é mais dada como interrompida. Leituras iguais que esperam no fim da fila passam a ser atendidas juntas, para o status do painel não se acumular na frente dos comandos do AST. A GUI e o Linux não usam essa worker.
+
+  **Verificado:** suíte `golive-gui` no Linux, com testes novos para o prazo que leituras novas não adiam, a resposta que renova o prazo só para o pedido seguinte, inclusive um comando de 120 segundos atrás de uma leitura, e as leituras iguais na fila. Com a worker real, também uma resposta que chega durante uma pausa da thread principal e uma leitura já começada pela worker, que não é compartilhada. Checagem de tipos estrita de `vpn-snapshot-worker.ts`. **Não verificado:** uma worker travada de verdade no Windows e se a thread principal do Discord continua livre quando a worker é encerrada nesse estado.
+
 ## [2.0.22-beta-3] - 2026-12-03
 
 Beta de correção da 2.0.22-beta-2. Quem rodou a 2.0.22-beta-1 deve ativar a VPN
