@@ -1361,6 +1361,10 @@ export async function revokeStreamTunnelControl(log: WireSockLogger, configPath 
         const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000);
         const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
         if (!sid) throw new Error("Não consegui identificar o usuário Windows para revogar o controle do túnel.");
+        // RemoveAccess tira só os bits de consulta, início e parada da ACE do usuário, também
+        // quando ela reúne outros direitos. No powershell.exe não há RemoveAccessSpecific de três
+        // argumentos (o script saía com erro e nada era revogado), e a versão de cinco só remove
+        // uma ACE com exatamente essa máscara.
         const script = `$ErrorActionPreference='Stop'
 try {
   $name='wiresock-client-service'
@@ -1379,7 +1383,7 @@ try {
     if($ace.SecurityIdentifier -eq $sid -and $ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed){ $granted=$granted -bor $ace.AccessMask }
   }
   if(($granted -band $mask) -eq 0){ exit 0 }
-  $security.DiscretionaryAcl.RemoveAccessSpecific([Security.AccessControl.AccessControlType]::Allow,$sid,$mask)
+  $null=$security.DiscretionaryAcl.RemoveAccess([Security.AccessControl.AccessControlType]::Allow,$sid,$mask,[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None)
   $updatedSddl=$security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
   & sc.exe sdset $name $updatedSddl
   if($LASTEXITCODE -ne 0){ throw 'Não consegui revogar o controle automático do túnel' }

@@ -945,8 +945,16 @@ export class PluginVpnController {
         this.cancelProtonRouteDiscovery();
         this.cancelProtonRouteSelection();
         return this.serial(async () => {
-            if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
-            return this.stopInternal(relaunch);
+            // A parada vem antes da revogação: o sc stop ainda usa o início/parada que o AST
+            // concedeu ao usuário, sem UAC. Revogando antes, a parada perdia essa permissão e
+            // pedia outra elevação. O finally revoga mesmo se a parada lançar. No Windows o
+            // shutdown não relança o Discord (native.ts só pede relaunch no Linux), então o
+            // processo não sai antes da revogação.
+            try {
+                return await this.stopInternal(relaunch);
+            } finally {
+                if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+            }
         });
     }
 
@@ -961,8 +969,12 @@ export class PluginVpnController {
         // mesmo sem ownership comprovado. Boot, watchdog e desativação em segundo
         // plano continuam sem destruir recursos sem prova de ownership.
         return this.serial(async () => {
-            if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
-            return this.stopInternal(isLinux(), { manual: true });
+            // Mesma ordem do shutdown: parar ainda com a permissão do AST e só então revogá-la.
+            try {
+                return await this.stopInternal(isLinux(), { manual: true });
+            } finally {
+                if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+            }
         });
     }
 

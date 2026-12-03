@@ -621,6 +621,44 @@ describe("ciclo automático do túnel Windows", () => {
         expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
     });
 
+    // A revogação pede UAC e tira o início/parada que o sc stop usa sem elevação: feita antes da
+    // parada, a parada pedia outro UAC.
+    const endings: Array<[string, (controller: PluginVpnController) => Promise<unknown>]> = [
+        ["desativar o plugin", controller => controller.shutdown(false)],
+        ["Restaurar rede", controller => controller.restoreNetwork()],
+    ];
+
+    it.each(endings)("%s para o serviço ainda com a permissão do AST e só depois a revoga", async (_name, end) => {
+        let finishStop!: () => void;
+        vi.mocked(windows.stopOwnedWireSock).mockImplementationOnce(() => new Promise(resolve => {
+            finishStop = () => {
+                inspection = { ...inspection, active: false, owned: false, services: [], processIds: [] };
+                resolve({ stopped: true, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false });
+            };
+        }));
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear().mockResolvedValueOnce(false);
+        const operation = end(instance);
+        await vi.waitFor(() => expect(finishStop).toBeTypeOf("function"));
+        const revokedDuringStop = vi.mocked(windows.revokeStreamTunnelControl).mock.calls.length;
+        finishStop();
+        expect(revokedDuringStop).toBe(0);
+        // O resultado é o da parada, mesmo com a revogação falhando.
+        expect(await operation).toMatchObject({ success: true, state: "inactive" });
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function));
+    });
+
+    it.each(endings)("%s revoga mesmo se a parada lançar, sem esconder o erro", async (_name, end) => {
+        vi.mocked(windows.stopOwnedWireSock).mockClear().mockRejectedValueOnce(new Error("fixture: parada lançou"));
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear();
+        await expect(end(instance)).rejects.toThrow("fixture: parada lançou");
+        expect(windows.stopOwnedWireSock).toHaveBeenCalledOnce();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        const [stopped] = vi.mocked(windows.stopOwnedWireSock).mock.invocationCallOrder;
+        const [revoked] = vi.mocked(windows.revokeStreamTunnelControl).mock.invocationCallOrder;
+        expect(stopped).toBeLessThan(revoked);
+    });
+
     it("inicia automaticamente após reabrir o Discord com a VPN desligada", async () => {
         await instance.shutdown(false);
         instance = new PluginVpnController({
