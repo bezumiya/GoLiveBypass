@@ -1235,6 +1235,24 @@ export function validateWireGuardProfile(raw: string): WireGuardConfigValidation
     return validateWireGuardConfig(raw);
 }
 
+/**
+ * Direitos que deixam alterar a pasta do SDK do WireSock: criar arquivos e subpastas, apagar ou
+ * renomear o que há nela, mudar atributos, a ACL ou o dono, além de GENERIC_WRITE e GENERIC_ALL.
+ * Leitura, execução, ReadPermissions e Synchronize ficam de fora, então o RX que Users herda em
+ * Program Files (0x1200A9) não conta. FullControl e Modify não servem de máscara: incluem leitura
+ * e Synchronize, e qualquer ACE de Users passaria por escrita.
+ */
+export const WIRESOCK_FOLDER_WRITE_RIGHTS = 0x2 // WriteData: criar arquivos
+    | 0x4 // AppendData: criar subpastas
+    | 0x10 // WriteExtendedAttributes
+    | 0x40 // DeleteSubdirectoriesAndFiles
+    | 0x100 // WriteAttributes
+    | 0x1_0000 // Delete
+    | 0x4_0000 // ChangePermissions
+    | 0x8_0000 // TakeOwnership
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
 function serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string {
     const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
     return `$ErrorActionPreference='Stop'
@@ -1247,10 +1265,12 @@ try {
   # usuário consiga reescrever (WinGet por usuário, TEMP etc.).
   $exeAcl=Get-Acl -LiteralPath (Split-Path -Parent ${quotePowerShell(executable)})
   $current=[Security.Principal.WindowsIdentity]::GetCurrent().User
-  $writeMask=[System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Modify -bor [System.Security.AccessControl.FileSystemRights]::FullControl -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+  $writeMask=${WIRESOCK_FOLDER_WRITE_RIGHTS}
   foreach($ace in $exeAcl.Access){
     if($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){ continue }
-    if(($ace.FileSystemRights -band $writeMask) -eq 0){ continue }
+    # ACE só de herança para subpastas não vale para a pasta nem para os arquivos dela.
+    if((($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) -and (($ace.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -eq 0)){ continue }
+    if((([int]$ace.FileSystemRights) -band $writeMask) -eq 0){ continue }
     try { $aceSid=$ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { continue }
     if($aceSid -eq $current -or $aceSid.Value -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){ throw 'A pasta do WireSock é gravável pelo usuário; instale o SDK em Program Files' }
   }

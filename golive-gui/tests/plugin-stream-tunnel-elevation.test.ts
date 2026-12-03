@@ -6,7 +6,7 @@ import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 
 import { safeDiagnosticDetail } from "../../goLiveBypass/vpn-types";
-import { describeWireSockInstallerExit, wireSockInstallerArguments, wireSockNetworkRestoreScript } from "../../goLiveBypass/vpn-windows";
+import { describeWireSockInstallerExit, WIRESOCK_FOLDER_WRITE_RIGHTS, wireSockInstallerArguments, wireSockNetworkRestoreScript } from "../../goLiveBypass/vpn-windows";
 
 // CreateProcess aceita até 32.767 caracteres na linha de comando, contando o NUL final. Na
 // 2.0.22-beta-2 o comando elevado do serviço do AST passava de 70 mil e o Windows recusava o
@@ -43,6 +43,7 @@ const sandbox = {
     Buffer,
     safeDiagnosticDetail,
     wireSockInstallerArguments,
+    WIRESOCK_FOLDER_WRITE_RIGHTS,
     WIRESOCK_INSTALLER_TIMEOUT_MS: 5 * 60_000,
     runWireSockCommandOutsideMainThread: vi.fn(),
     execFile: vi.fn(),
