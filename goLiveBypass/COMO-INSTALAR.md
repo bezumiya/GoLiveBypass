@@ -67,7 +67,9 @@ para retornar à rede direta. Falhas aparecem como avisos de erro.
 
 Ao encerrar uma live, o plugin aguarda o gateway e a confirmação do Discord. Se a
 conexão cair durante o pedido, reenvia o encerramento após retomar a sessão, sem
-reativar a VPN. Os logs `stream.stop` registram o envio e a confirmação.
+reativar a VPN. Quando o pedido da live nem chegou a sair, encerrada ou cancelada
+durante a preparação ou com a preparação que falhou, o encerramento segue como sem
+o AST, sem essa espera. Os logs `stream.stop` registram o envio e a confirmação.
 
 Você pode desligar a opção para manter o túnel ativo durante a live. Quem já a
 desligou continua com essa preferência preservada. Ao desmarcar a opção, desativar

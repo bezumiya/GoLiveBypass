@@ -2,14 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { StreamTunnelSessions, StreamTunnelStops } from "../../goLiveBypass/stream-tunnel";
 
 const source = ts.createSourceFile("index.tsx", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
     && ["showStreamTunnelFeedback", "pluginEnabled", "streamTunnelActive", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch",
-        "streamTunnelSessionKey", "stopStreamTunnelSession", "stopStreamWithTunnel"].includes(node.name?.text ?? ""));
+        "streamTunnelSessionKey", "stopStreamTunnelSession", "sendStreamDelete", "stopStreamWithTunnel"].includes(node.name?.text ?? ""));
 // O estado da revogação vem da fonte, com o valor inicial dela, e não do fixture.
 const state = source.statements.filter(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(declaration => declaration.name.getText(source) === "streamTunnelControlReleased"));
@@ -66,6 +66,7 @@ function fixture() {
     return sandbox as typeof sandbox & {
         requestStreamWithTunnel: (key: string, send: () => void) => void;
         stopStreamWithTunnel: (key: string, send: () => void) => void;
+        stopStreamTunnelSession: (event: { streamKey?: string }) => unknown;
         pollStreamTunnel: () => void;
         startStreamClaimWatch: () => void;
     };
@@ -336,5 +337,71 @@ describe("plugin desativado sem reiniciar o Discord", () => {
         await flush();
         expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledTimes(4);
         expect(app.recordRendererError).not.toHaveBeenCalled();
+    });
+});
+
+// A confirmação do encerramento vem do servidor, que nunca recebeu uma live com o pedido removido
+// antes do envio. A guarda do GatewayConnectionStore e o STREAM_STOP do plugin encerram a mesma live,
+// e a ordem entre os dois no Flux não é conhecida.
+describe("encerramento de uma live que o AST preparava", () => {
+    const KEY = "guild:1:2:3";
+    const failures = (app: ReturnType<typeof fixture>) => app.showToast.mock.calls.filter(([, kind]) => kind === "failure");
+    const stop = (app: ReturnType<typeof fixture>, order: string, remove: () => void) => {
+        if (order === "guarda primeiro") {
+            app.stopStreamWithTunnel(KEY, remove);
+            app.stopStreamTunnelSession({ streamKey: KEY });
+        } else {
+            app.stopStreamTunnelSession({ streamKey: KEY });
+            app.stopStreamWithTunnel(KEY, remove);
+        }
+    };
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it.each(["guarda primeiro", "STREAM_STOP primeiro"])("cancelada antes do envio, encerra sem esperar a confirmação, e a live seguinte ainda espera; %s", async order => {
+        vi.useFakeTimers();
+        const app = fixture();
+        // A preparação não termina, e o pedido da live não sai.
+        app.Native.prepareStreamTunnel.mockImplementationOnce(() => new Promise(() => {}) as never);
+        const create = vi.fn();
+        const remove = vi.fn();
+        app.requestStreamWithTunnel("own", create);
+        stop(app, order, remove);
+        // Sai na hora pela guarda original, sem prazo de confirmação.
+        expect(remove).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(31_000);
+        expect(failures(app)).toEqual([]);
+        expect(create).not.toHaveBeenCalled();
+        // A live seguinte sai, e o encerramento dela ainda espera a confirmação do Discord.
+        app.requestStreamWithTunnel("own", create);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(create).toHaveBeenCalledOnce();
+        stop(app, order, remove);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(remove).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(29_998);
+        expect(failures(app)).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(failures(app)).toEqual([[expect.stringContaining("não confirmou o encerramento"), "failure"]]);
+    });
+
+    it("depois de uma preparação que falhou, encerra sem esperar a confirmação nem outro aviso", async () => {
+        vi.useFakeTimers();
+        const app = fixture();
+        app.Native.prepareStreamTunnel.mockResolvedValueOnce({ success: false, state: "inactive", error: "fixture" } as never);
+        const create = vi.fn();
+        const remove = vi.fn();
+        app.requestStreamWithTunnel("own", create);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(failures(app)).toEqual([["fixture", "failure"]]);
+        app.stopStreamWithTunnel(KEY, remove);
+        expect(remove).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(31_000);
+        expect(failures(app)).toEqual([["fixture", "failure"]]);
+        expect(create).not.toHaveBeenCalled();
     });
 });

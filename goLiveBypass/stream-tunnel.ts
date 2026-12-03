@@ -190,8 +190,14 @@ export class StreamTunnelObserver {
 
 type StreamTunnelResult = Pick<VpnOperationResult, "success" | "suppressed" | "error">;
 
+// O que o stop encontrou: o pedido da live enviado, removido antes do envio ou nenhum pedido.
+export type StreamTunnelStopStatus = "sent" | "unsent" | "none";
+
 export class StreamTunnelSessions {
     private readonly requests = new Map<string, { sent: boolean }>();
+    // Lives com o pedido removido antes do envio, até um novo pedido da mesma live. A marca responde
+    // também à segunda chamada do stop, da guarda do encerramento ou do STREAM_STOP, em qualquer ordem.
+    private readonly unsent = new Set<string>();
     private observer = new StreamTunnelObserver();
     private cancelledWatchKey: string | null = null;
 
@@ -202,6 +208,7 @@ export class StreamTunnelSessions {
         }
         const request = { sent: false };
         this.requests.set(key, request);
+        this.unsent.delete(key);
         this.cancelledWatchKey = null;
         this.resetObservation();
         try {
@@ -240,9 +247,16 @@ export class StreamTunnelSessions {
         return this.observer.observe({ key, connected: connected || cancelled !== null }, now);
     }
 
-    public stop(key: string): void {
+    public stop(key: string): StreamTunnelStopStatus {
+        const request = this.requests.get(key);
         if (this.requests.delete(key) && key !== "own") this.cancelledWatchKey = key;
         this.resetObservation();
+        if (request?.sent) {
+            this.unsent.delete(key);
+            return "sent";
+        }
+        if (request) this.unsent.add(key);
+        return this.unsent.has(key) ? "unsent" : "none";
     }
 
     public resetObservation(): void {
@@ -251,6 +265,7 @@ export class StreamTunnelSessions {
 
     public clear(): void {
         this.requests.clear();
+        this.unsent.clear();
         this.cancelledWatchKey = null;
         this.resetObservation();
     }

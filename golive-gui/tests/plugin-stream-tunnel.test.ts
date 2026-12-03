@@ -256,6 +256,40 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         expect(firstSend).not.toHaveBeenCalled();
         expect(secondSend).toHaveBeenCalledOnce();
     });
+
+    // A guarda do encerramento e o STREAM_STOP chamam o stop da mesma live, em qualquer ordem, e só a
+    // live com o pedido enviado espera a confirmação do Discord.
+    it("o stop informa se o pedido da live saiu, também na segunda chamada", async () => {
+        const sessions = new StreamTunnelSessions();
+        let finish!: (result: { success: boolean }) => void;
+        const send = vi.fn();
+        const starting = sessions.start("own", () => new Promise(resolve => { finish = resolve; }), send);
+        expect(sessions.stop("own")).toBe("unsent");
+        expect(sessions.stop("own")).toBe("unsent");
+        finish({ success: true });
+        expect(await starting).toMatchObject({ success: false, suppressed: true });
+        expect(send).not.toHaveBeenCalled();
+        // A live seguinte, com o pedido enviado, conta como enviada, e a marca não fica.
+        await sessions.start("own", async () => ({ success: true }), send);
+        expect(send).toHaveBeenCalledOnce();
+        expect(sessions.stop("own")).toBe("sent");
+        expect(sessions.stop("own")).toBe("none");
+        expect(sessions.stop(FRIEND)).toBe("none");
+    });
+
+    it("a live que falhou na preparação conta como não enviada no encerramento", async () => {
+        const sessions = new StreamTunnelSessions();
+        await sessions.start(FRIEND, async () => ({ success: false, error: "fixture" }), vi.fn());
+        expect(sessions.stop(FRIEND)).toBe("unsent");
+        await expect(sessions.start("own", async () => { throw new Error("fixture"); }, vi.fn())).rejects.toThrow("fixture");
+        expect(sessions.stop("own")).toBe("unsent");
+        // A live própria que a observação encontra conectada conta como enviada, mesmo com a marca.
+        sessions.observe(STREAM, "3", { [KEY]: ready }, 0);
+        expect(sessions.stop("own")).toBe("sent");
+        expect(sessions.stop("own")).toBe("none");
+        sessions.clear();
+        expect(sessions.stop(FRIEND)).toBe("none");
+    });
 });
 
 describe("confirmação do gateway antes do pedido da live", () => {

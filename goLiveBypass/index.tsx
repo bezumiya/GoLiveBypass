@@ -48,7 +48,7 @@ import {
     type StreamObservation,
     type StreamObservationStatus,
 } from "./stability";
-import { StreamTunnelGateway, StreamTunnelSessions, StreamTunnelStops, type StreamGatewaySocket } from "./stream-tunnel";
+import { StreamTunnelGateway, StreamTunnelSessions, StreamTunnelStops, type StreamGatewaySocket, type StreamTunnelStopStatus } from "./stream-tunnel";
 import { formatVpnRouteSummary, protonUsernamesMatch, safeDiagnosticDetail, vpnRouteStateLabel, type VpnPlatform, type VpnRouteInfo, type VpnState } from "./vpn-types";
 
 type PluginUpdateChannel = "stable" | "beta";
@@ -3038,20 +3038,31 @@ function streamTunnelSessionKey(key: string): string {
     return key.split(":").at(-1) === UserStore.getCurrentUser()?.id ? "own" : key;
 }
 
-function stopStreamTunnelSession(event: { streamKey?: string }) {
-    if (event.streamKey) streamTunnelSessions.stop(streamTunnelSessionKey(event.streamKey));
+function stopStreamTunnelSession(event: { streamKey?: string }): StreamTunnelStopStatus {
+    return event.streamKey ? streamTunnelSessions.stop(streamTunnelSessionKey(event.streamKey)) : "none";
+}
+
+// A guarda original do Discord: o encerramento só sai com a sessão do gateway estabelecida ou
+// retomando, sem espera nem aviso.
+function sendStreamDelete(send: () => void) {
+    const { connectionState } = GatewayConnectionStore.getSocket();
+    if (connectionState === "SESSION_ESTABLISHED" || connectionState === "RESUMING") send();
 }
 
 function stopStreamWithTunnel(key: string, send: () => void) {
-    if (!streamTunnelActive()) {
-        const { connectionState } = GatewayConnectionStore.getSocket();
-        if (connectionState === "SESSION_ESTABLISHED" || connectionState === "RESUMING") send();
-        return;
+    if (!streamTunnelActive()) return sendStreamDelete(send);
+    const sessionKey = streamTunnelSessionKey(key);
+    // A confirmação do encerramento vem do servidor, que nunca recebeu a live com o pedido removido
+    // antes do envio. Nesse caso, também quando o STREAM_STOP chegou antes desta guarda, o
+    // encerramento sai pela guarda original, sem esperar a confirmação.
+    if (stopStreamTunnelSession({ streamKey: key }) === "unsent") {
+        streamTunnelStops.confirm(sessionKey);
+        record("stream.stop | pedido da live cancelado antes do envio, encerrando sem esperar confirmação");
+        return sendStreamDelete(send);
     }
-    stopStreamTunnelSession({ streamKey: key });
     const generation = pluginLifecycleGeneration;
     record("stream.stop | aguardando gateway para encerrar a live");
-    void streamTunnelStops.request(streamTunnelSessionKey(key),
+    void streamTunnelStops.request(sessionKey,
         () => streamTunnelGateway.prepare(GatewayConnectionStore.getSocket(), FluxDispatcher, false),
         () => { record("stream.stop | enviando encerramento da live"); send(); }
     ).catch(error => {
@@ -3388,7 +3399,10 @@ export default definePlugin({
     ],
 
     flux: {
-        STREAM_STOP: stopStreamTunnelSession,
+        // Sem devolver o status do stop: o Vencord tipa os handlers do Flux sem valor de retorno.
+        STREAM_STOP(event: { streamKey?: string }) {
+            stopStreamTunnelSession(event);
+        },
         STREAM_DELETE(event: { streamKey?: string; unavailable?: boolean }) {
             stopStreamTunnelSession(event);
             if (!event.streamKey || event.unavailable) return;
