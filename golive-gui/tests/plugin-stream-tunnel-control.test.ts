@@ -25,7 +25,7 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
 });
 
 import { runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
-import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
 const PROTECTED_CONFIG = String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`;
@@ -117,10 +117,13 @@ describe("início automático com serviço existente ou ainda não preparado", (
          * leitura que falhou depois do Start-Service, e "incompleta", a que veio sem estado definido.
          * As inspeções seguintes dão `inspections` na ordem, e a última se repete. A checagem do slot
          * antes da publicação só roda de verdade com `slotCheck`, e então usa a primeira inspeção.
+         * `resumeExit` e `publishExit` são o código de saída do script que falha, e `resumeInspection`,
+         * a leitura completa que a retomada devolve.
          */
         function harness(fixture: {
-            record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean;
+            record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean;
             resumeRead?: "vazia" | "incompleta"; inspections?: WireSockInspection[]; slotCheck?: boolean;
+            resumeExit?: number; publishExit?: number; resumeInspection?: WireSockInspection;
         }) {
             const files = new Map<string, string>();
             if (fixture.record !== "nenhum") files.set(record, records[fixture.record]);
@@ -128,8 +131,10 @@ describe("início automático com serviço existente ou ainda não preparado", (
             const shell = vi.fn(async (_file: string, args: string[]) => {
                 const elevated = args[0] === "elevated";
                 if (elevated) recordDuringPublish.push(files.get(record));
-                if (!elevated && fixture.resumeInterrupted) throw Object.assign(new Error("fixture: a worker parou"), { code: WINDOWS_COMMAND_INTERRUPTED });
+                if (elevated ? fixture.publishInterrupted : fixture.resumeInterrupted) throw Object.assign(new Error("fixture: a worker parou"), { code: WINDOWS_COMMAND_INTERRUPTED });
                 if (elevated ? fixture.publishFails : fixture.resumeFails) throw new Error("fixture: comando falhou");
+                const exit = elevated ? fixture.publishExit : fixture.resumeExit;
+                if (exit !== undefined) throw Object.assign(new Error("fixture: comando falhou"), { code: exit });
                 return elevated || fixture.resumeRead === "vazia" ? "" : "leitura";
             });
             const inspections = fixture.inspections ?? [own];
@@ -156,7 +161,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             };
             const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
             const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-            const names = ["startWireSockService", "readPublishedServiceProfile", "writePublishedServiceProfile", "inspectWireSockUntilReliableAsync"];
+            const names = ["startWireSockService", "readPublishedServiceProfile", "writePublishedServiceProfile", "inspectWireSockUntilReliableAsync", "otherWireSockResidualError", "otherWireSockStartError", "ownWireSockBesideOther"];
             if (fixture.slotCheck) names.push("assertPluginServiceSlot");
             const javascript = ts.transpileModule(source.statements
                 .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
@@ -185,11 +190,12 @@ describe("início automático com serviço existente ou ainda não preparado", (
                 wireSockSnapshotScript: () => "snapshot",
                 VPN_SERVICE_NAMES: ["wiresock-client-service"],
                 parseWireSockSnapshot: (output: string) => output ? { fixture: true } : null,
-                inspectWireSock: () => fixture.resumeRead === "incompleta" ? unknown : own,
+                inspectWireSock: () => fixture.resumeInspection ?? (fixture.resumeRead === "incompleta" ? unknown : own),
                 serviceScript: () => "configure",
                 elevatedPowerShellArgs: () => ["elevated"],
                 runWindowsCommand: shell,
                 WINDOWS_COMMAND_INTERRUPTED,
+                WIRESOCK_SLOT_EXIT,
                 logError: (error: Error) => error.message,
             };
             vm.runInNewContext(javascript, sandbox);
@@ -312,6 +318,99 @@ describe("início automático com serviço existente ou ainda não preparado", (
                 ["info", "retomada do serviço WireSock falhou; publicando com elevação", { erro: "fixture: comando falhou" }],
                 ["error", "falha ao iniciar o serviço WireSock", { erro: "fixture: comando falhou" }],
             ]);
+        });
+
+        type StartError = Error & { serviceStarted?: unknown; residual?: unknown };
+        const failureOf = (operation: Promise<unknown>) => operation.then(() => null, (failure: StartError) => failure);
+        const otherActive = "Outro WireSock está ativo. Desative-o antes de usar a VPN do plugin.";
+        const leftBeside = "Outro WireSock está ativo, e o serviço do plugin ficou ligado ao lado dele. Desative o outro WireSock e use Restaurar rede.";
+
+        // A retomada e o script elevado conferem outro WireSock logo antes e logo depois do início e
+        // saem com um código próprio (3, 4 e 5, os de WIRESOCK_SLOT_EXIT). Ele não vira o aviso genérico
+        // de permissão de administrador, e a retomada não passa à publicação com UAC, que encontraria o
+        // mesmo WireSock ligado.
+        const slotExits: Array<[string, number, string, boolean]> = [
+            ["recusa antes do início", 3, otherActive, false],
+            ["para o serviço de novo depois do início", 4, otherActive, false],
+            ["não consegue parar o serviço depois do início", 5, leftBeside, true],
+        ];
+
+        it.each(slotExits)("retomada que %s dá o aviso de outro WireSock, sem publicar", async (_name, exit, message, residual) => {
+            const run = harness({ record: "mesmo", resumeExit: exit });
+            const error = await failureOf(run.start({ preferExisting: true }));
+            expect(error?.message).toBe(message);
+            // Só a saída que deixou o serviço ligado leva as marcas para quem chama manter o lock.
+            expect(error?.residual === true).toBe(residual);
+            expect(error?.serviceStarted === true).toBe(residual);
+            expect(run.resumes()).toBe(1);
+            expect(run.publishes()).toBe(0);
+            expect(run.staging()).toEqual([]);
+            expect(run.log.mock.calls).toEqual([["warn", "outro WireSock ativo ao iniciar o serviço do plugin", { codigo: exit, erro: "fixture: comando falhou" }]]);
+        });
+
+        it.each(slotExits)("publicação que %s dá o aviso de outro WireSock", async (_name, exit, message, residual) => {
+            const run = harness({ record: "outro", publishExit: exit });
+            const error = await failureOf(run.start({ preferExisting: true }));
+            expect(error?.message).toBe(message);
+            expect(error?.residual === true).toBe(residual);
+            expect(error?.serviceStarted === true).toBe(residual);
+            expect(run.resumes()).toBe(0);
+            expect(run.publishes()).toBe(1);
+            expect(run.files.has(record)).toBe(false);
+            expect(run.log).toHaveBeenCalledWith("warn", "outro WireSock ativo ao iniciar o serviço do plugin", { codigo: exit, erro: "fixture: comando falhou" });
+            expect(run.log).not.toHaveBeenCalledWith("error", "falha ao iniciar o serviço WireSock", expect.anything());
+        });
+
+        it("retomada sem resposta da worker diz que o serviço pode ter sido iniciado", async () => {
+            const run = harness({ record: "mesmo", resumeInterrupted: true });
+            const error = await failureOf(run.start({ preferExisting: true }));
+            expect(error?.message).toBe("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
+            expect(error?.serviceStarted).toBe(true);
+            expect(error?.residual).toBeUndefined();
+            expect(run.publishes()).toBe(0);
+        });
+
+        // A worker parou sem responder à publicação, mas o script elevado segue rodando e pode iniciar
+        // o serviço depois disso.
+        it("publicação sem resposta da worker diz que o serviço pode ter sido iniciado", async () => {
+            const run = harness({ record: "outro", publishInterrupted: true });
+            const error = await failureOf(run.start({ preferExisting: true }));
+            expect(error?.message).toBe("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
+            expect(error?.serviceStarted).toBe(true);
+            expect(error?.residual).toBeUndefined();
+            expect(run.resumes()).toBe(0);
+            expect(run.publishes()).toBe(1);
+            expect(run.files.has(record)).toBe(false);
+        });
+
+        it("publicação que não se confirma diz que o serviço pode ter sido iniciado", async () => {
+            const run = harness({ record: "outro", inspections: [unknown] });
+            const error = await failureOf(run.start({ preferExisting: true }));
+            expect(error?.message).toBe("O serviço WireSock não confirmou o perfil do plugin após a ativação.");
+            expect(error?.serviceStarted).toBe(true);
+            expect(error?.residual).toBeUndefined();
+            expect(run.publishes()).toBe(1);
+        });
+
+        // A leitura depois do início mostra o serviço do plugin ao lado de outro WireSock: ele ficou
+        // ligado, e o erro leva `residual` para quem chama manter o lock.
+        const beside = {
+            reliable: true, active: true, owned: false, origin: "mixed", reason: "fixture: WireSock próprio e externo",
+            services: ["wiresock-client-service"], processIds: [4242, 5151], managedServices: [], managedProcessIds: [],
+            ownServices: ["wiresock-client-service"], ownProcessIds: [4242],
+        } as WireSockInspection;
+        it.each([
+            ["na leitura da retomada", "mesmo", true],
+            ["na inspeção depois da publicação", "outro", false],
+        ] as const)("serviço próprio ao lado de outro WireSock %s falha com residual", async (_name, before, resume) => {
+            const run = harness(resume ? { record: before, resumeInspection: beside } : { record: before, inspections: [beside] });
+            const error = await failureOf(run.start({ preferExisting: true }));
+            expect(error?.message).toBe(leftBeside);
+            expect(error?.residual).toBe(true);
+            expect(error?.serviceStarted).toBe(true);
+            expect(run.resumes()).toBe(resume ? 1 : 0);
+            expect(run.publishes()).toBe(resume ? 0 : 1);
+            expect(run.log).toHaveBeenCalledWith("error", "serviço WireSock próprio ficou ativo ao lado de outro WireSock", { motivo: "fixture: WireSock próprio e externo" });
         });
     });
 });

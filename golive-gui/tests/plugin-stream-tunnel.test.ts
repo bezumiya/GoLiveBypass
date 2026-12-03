@@ -961,4 +961,63 @@ describe("ciclo automático do túnel Windows", () => {
         await vi.advanceTimersByTimeAsync(15_000);
         expect(watched).not.toHaveBeenCalled();
     });
+
+    /** O próximo início falha com `error`, e a releitura do controlador vê `read`. */
+    const startFails = (read: () => windows.WireSockInspection, error: Error) => vi.mocked(windows.startWireSockService).mockImplementationOnce(async () => {
+        inspection = read();
+        throw error;
+    });
+    const unknownRead = () => ({ ...inspection, reliable: false, active: false, owned: false, origin: "unknown" as const, reason: "fixture: leitura desconhecida" });
+    /** Pausa que deu certo: o lock sai, e o que sobrar depois do início é da ativação seguinte. */
+    const pauseCleanly = async () => {
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+        expect(fs.existsSync(instance.paths.ownerPath)).toBe(false);
+        vi.mocked(windows.stopOwnedWireSock).mockClear();
+    };
+
+    // O serviço do plugin ligado ao lado de outro WireSock: a parada própria recusa essa leitura, e
+    // soltar o lock deixaria o serviço sem dono.
+    it.each([
+        ["erro comum e a releitura com o serviço próprio ao lado de outro WireSock", () => ({
+            ...inspection, active: true, owned: false, origin: "mixed" as const, reason: "fixture: WireSock próprio e externo",
+            services: ["wiresock-client-service"], processIds: [4242, 5151], ownServices: ["wiresock-client-service"], ownProcessIds: [4242],
+        }), () => new Error("fixture: a ativação falhou")],
+        ["o erro residual do início e a releitura desconhecida", unknownRead,
+            () => Object.assign(new Error("fixture: serviço ao lado de outro WireSock"), { serviceStarted: true, residual: true })],
+    ])("ativação automática que falha com %s fica na recuperação manual, com o lock e sem watchdog", async (_name, read, error) => {
+        await pauseCleanly();
+        const failure = error();
+        startFails(read, failure);
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, state: "recovery_required", error: failure.message });
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+        expect(JSON.parse(fs.readFileSync(instance.paths.ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
+        const log = (instance as unknown as { options: { log: ReturnType<typeof vi.fn> } }).options.log;
+        expect(log).toHaveBeenCalledWith("error", "ativação deixou o serviço WireSock próprio ao lado de outro WireSock; lock mantido para recuperação manual", expect.objectContaining({ erro: failure.message }));
+        const watched = vi.spyOn(windows, "inspectWireSockAsync").mockImplementation(async () => inspection);
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(watched).not.toHaveBeenCalled();
+    });
+
+    it("ativação automática que não se confirmou, com a releitura desconhecida, tenta a parada própria e fica com o lock", async () => {
+        await pauseCleanly();
+        vi.mocked(windows.stopOwnedWireSock).mockResolvedValueOnce({ stopped: false, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false, error: "fixture: estado desconhecido" });
+        startFails(unknownRead, Object.assign(new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação."), { serviceStarted: true }));
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, state: "recovery_required", error: "A ativação falhou e a rede não foi restaurada: fixture: estado desconhecido." });
+        expect(windows.stopOwnedWireSock).toHaveBeenCalledOnce();
+        expect(JSON.parse(fs.readFileSync(instance.paths.ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
+    });
+
+    // Só a ativação pelo painel retoma a GUI. O início automático que encontra o túnel dela falha sem pará-lo.
+    it("início automático que encontra a GUI ativa durante a ativação falha sem parar o túnel dela", async () => {
+        await pauseCleanly();
+        const takeover = vi.spyOn(windows, "stopManagedWireSock").mockResolvedValue({ stopped: true, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false });
+        startFails(() => ({
+            ...inspection, active: true, owned: false, origin: "gui" as const, reason: "fixture: GUI ativa",
+            services: [], processIds: [5151], managedServices: [], managedProcessIds: [5151],
+        }), new Error("Outro WireSock está ativo. Desative-o antes de usar a VPN do plugin."));
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, state: "inactive", error: "Outro WireSock está ativo. Desative-o antes de usar a VPN do plugin." });
+        expect(takeover).not.toHaveBeenCalled();
+        expect(windows.startWireSockService).toHaveBeenCalledOnce();
+        expect(relaunch).not.toHaveBeenCalled();
+    });
 });

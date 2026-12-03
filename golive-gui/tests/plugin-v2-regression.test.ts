@@ -10,7 +10,7 @@ import * as windows from "../../goLiveBypass/vpn-windows";
 import { PluginVpnController } from "../../goLiveBypass/vpn-controller";
 import { VPN_OWNER_KIND } from "../../goLiveBypass/vpn-types";
 import { forcePluginHost } from "./helpers/plugin-host";
-import { inspectWireSock, stopManagedWireSock, stopOwnedWireSock } from "../../goLiveBypass/vpn-windows";
+import { inspectWireSock, ownWireSockBesideOther, stopManagedWireSock, stopOwnedWireSock } from "../../goLiveBypass/vpn-windows";
 
 const windowsSource = fs.readFileSync(
     path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts"),
@@ -229,6 +229,29 @@ describe("atribuição do WireSock pelo PID do serviço próprio", () => {
             origin: "gui",
             managedProcessIds: [4242],
         });
+    });
+
+    // A parada própria recusa a leitura com WireSock alheio. Quem ativou precisa saber se o serviço
+    // do plugin está entre os recursos ativos, para não soltar o lock dele.
+    it("expõe o serviço e o PID do plugin ativos ao lado de outro WireSock", () => {
+        const externalCommand = `"C:\\WireSock\\wiresock-client.exe" -config "D:\\VPN\\pessoal.conf"`;
+        windows(snapshot([{ pid: 4242, commandLine: SERVICE_COMMAND }, { pid: 9999, commandLine: externalCommand }], 4242));
+        const mixed = inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG);
+        expect(mixed).toMatchObject({ reliable: true, active: true, owned: false, origin: "mixed", ownServices: ["wiresock-client-service"], ownProcessIds: [4242] });
+        expect(ownWireSockBesideOther(mixed)).toBe(true);
+
+        windows(snapshot([{ pid: 4242, commandLine: SERVICE_COMMAND }, { pid: 5151, commandLine: GUI_SERVICE_COMMAND }], 4242));
+        const managed = inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG);
+        expect(managed).toMatchObject({ origin: "managed", ownServices: ["wiresock-client-service"], ownProcessIds: [4242], managedProcessIds: [5151] });
+        expect(ownWireSockBesideOther(managed)).toBe(true);
+
+        // Só a GUI ou só o plugin: nada do plugin ao lado de outro.
+        windows(customSnapshot(GUI_SERVICE_COMMAND, [{ pid: 4242, commandLine: GUI_SERVICE_COMMAND }], 4242));
+        const gui = inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG);
+        expect(gui).toMatchObject({ origin: "gui", ownServices: [], ownProcessIds: [] });
+        expect(ownWireSockBesideOther(gui)).toBe(false);
+        windows(snapshot([{ pid: 4242, commandLine: SERVICE_COMMAND }], 4242));
+        expect(ownWireSockBesideOther(inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG))).toBe(false);
     });
 
     it("preserva WireSock externo sem tentar sc.exe ou taskkill.exe", async () => {

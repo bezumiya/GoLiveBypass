@@ -6,8 +6,8 @@ import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 
 import { disposeWireSockSnapshotWorker, runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
-import { safeDiagnosticDetail } from "../../goLiveBypass/vpn-types";
-import { describeWireSockInstallerExit, WIRESOCK_FOLDER_WRITE_RIGHTS, wireSockInstallerArguments, wireSockNetworkRestoreScript } from "../../goLiveBypass/vpn-windows";
+import { safeDiagnosticDetail, VPN_SERVICE_NAMES } from "../../goLiveBypass/vpn-types";
+import { describeWireSockInstallerExit, WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT, wireSockInstallerArguments, wireSockNetworkRestoreScript } from "../../goLiveBypass/vpn-windows";
 
 // CreateProcess aceita até 32.767 caracteres na linha de comando, contando o NUL final. Na
 // 2.0.22-beta-2 o comando elevado do serviço do AST passava de 70 mil e o Windows recusava o
@@ -36,7 +36,7 @@ interface PluginFunctions {
 // As funções não são exportadas: o teste as compila a partir da fonte, como os outros testes do AST.
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["quotePowerShell", "serviceScript", "elevatedPowerShellArgs", "elevatedStartCommand", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
+const names = ["quotePowerShell", "otherWireSockGuard", "serviceScript", "elevatedPowerShellArgs", "elevatedStartCommand", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
 const javascript = ts.transpileModule(source.statements
     .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
     .map(node => node.getText(source))
@@ -47,6 +47,8 @@ const sandbox = {
     safeDiagnosticDetail,
     wireSockInstallerArguments,
     WIRESOCK_FOLDER_WRITE_RIGHTS,
+    WIRESOCK_SLOT_EXIT,
+    VPN_SERVICE_NAMES,
     WIRESOCK_INSTALLER_TIMEOUT_MS: 5 * 60_000,
     runWireSockCommandOutsideMainThread: vi.fn(),
     execFile: vi.fn(),

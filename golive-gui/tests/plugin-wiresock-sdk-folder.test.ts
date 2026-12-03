@@ -5,7 +5,8 @@ import vm from "node:vm";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
-import { WIRESOCK_FOLDER_WRITE_RIGHTS } from "../../goLiveBypass/vpn-windows";
+import { VPN_SERVICE_NAMES } from "../../goLiveBypass/vpn-types";
+import { WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT } from "../../goLiveBypass/vpn-windows";
 
 // Na 2.0.22-beta-2 a máscara de escrita da checagem da pasta do SDK somava FullControl, que tem
 // todos os direitos: o RX que Users herda em Program Files contava como escrita e o script do
@@ -19,11 +20,14 @@ const digest = "0123456789abcdef".repeat(4);
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
 const javascript = ts.transpileModule(source.statements
-    .filter(node => ts.isFunctionDeclaration(node) && ["quotePowerShell", "serviceScript"].includes(node.name?.text ?? ""))
+    .filter(node => ts.isFunctionDeclaration(node) && ["quotePowerShell", "otherWireSockGuard", "serviceScript"].includes(node.name?.text ?? ""))
     .map(node => node.getText(source))
     .join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const sandbox = {
+    path,
+    VPN_SERVICE_NAMES,
     WIRESOCK_FOLDER_WRITE_RIGHTS,
+    WIRESOCK_SLOT_EXIT,
     build: null as unknown as (executable: string, configPath: string, sourcePath: string, sha256: string) => string,
 };
 vm.runInNewContext(`${javascript}

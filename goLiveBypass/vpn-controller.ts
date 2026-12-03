@@ -1965,6 +1965,8 @@ export class PluginVpnController {
         this.diagnosticGeneration++;
         let owner: VpnOwnerRecord | null = null;
         let started = false;
+        // A ativação chegou ao início do serviço, que pode ter rodado mesmo quando falha.
+        let serviceAttempted = false;
         try {
             await this.migrateGuiState();
             owner = await this.acquireOwnership(existing);
@@ -2014,6 +2016,7 @@ export class PluginVpnController {
                     const takeover = await windows.stopManagedWireSock(this.serviceConfigPath, this.guiConfigPath, this.options.log);
                     if (!takeover.stopped) throw new Error(takeover.error || "A retomada da instância GoLiveBypass falhou.");
                 }
+                serviceAttempted = true;
                 try {
                     startedResult = options.automatic
                         ? await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log, { preferExisting: true, confirmedInspection: attempt === 0 ? existing : undefined })
@@ -2021,13 +2024,17 @@ export class PluginVpnController {
                 } catch (startError) {
                     // Uma instância gerenciada pode reaparecer entre o preflight e a
                     // instalação do serviço (a GUI reativa sozinha). Um único retry com
-                    // nova retomada; nada de loop.
-                    const reinspect = this.inspectWindows();
-                    const managedAgain = reinspect.reliable && reinspect.active && !reinspect.owned
-                        && (reinspect.origin === "gui" || reinspect.origin === "managed");
-                    if (attempt === 0 && managedAgain) {
-                        this.options.log("warn", "instância gerenciada reapareceu durante a ativação; retomando de novo", { mode: "diagnostic-only" });
-                        continue;
+                    // nova retomada; nada de loop. Como no preflight, só a ativação
+                    // explícita (`relaunch`) retoma a GUI: o início automático do AST e as
+                    // restaurações internas falham sem parar o túnel dela.
+                    if (attempt === 0 && relaunch) {
+                        const reinspect = this.inspectWindows();
+                        const managedAgain = reinspect.reliable && reinspect.active && !reinspect.owned
+                            && (reinspect.origin === "gui" || reinspect.origin === "managed");
+                        if (managedAgain) {
+                            this.options.log("warn", "instância gerenciada reapareceu durante a ativação; retomando de novo", { mode: "diagnostic-only" });
+                            continue;
+                        }
                     }
                     throw startError;
                 }
@@ -2070,12 +2077,31 @@ export class PluginVpnController {
                 this.options.log("warn", "migração do serviço do AST falhou; o túnel anterior continua ativo", { erro: message });
                 return { success: false, state: this.state, error: message };
             }
+            // O serviço do plugin ficou ligado ao lado de outro WireSock: o script que o iniciou não
+            // conseguiu pará-lo (`residual`), ou, depois do início, a leitura de agora mostra os
+            // dois. A parada daqui recusa uma leitura com WireSock alheio, e soltar o lock deixaria
+            // o serviço ligado sem dono. Fica a recuperação manual, com o lock.
+            const failure = error as { residual?: unknown; serviceStarted?: unknown } | null;
+            if (failure?.residual === true || (serviceAttempted && ownsCurrentTunnel && windows.ownWireSockBesideOther(currentInspection))) {
+                const message = errorMessage(error);
+                await this.removeProbe({ sweep: false });
+                this.state = "recovery_required";
+                this.setDiagnostic("wireguard", false, message);
+                this.options.log("error", "ativação deixou o serviço WireSock próprio ao lado de outro WireSock; lock mantido para recuperação manual", {
+                    erro: message,
+                    origem: currentInspection.reliable ? currentInspection.origin : "unknown",
+                });
+                return { success: false, state: this.state, error: message };
+            }
             // Só derruba o túnel que ESTA tentativa criou. Quando o erro é o conflito com
             // outra instância viva (claimActiveOwnership recusa o lock alheio), o WireSock
             // ativo é dela: derrubá-lo aqui destruía uma VPN que estava funcionando e ainda
             // alimentava o ciclo de reinício -- o boot seguinte via a rede caída, reativava
-            // com relaunch e o Discord reiniciava de novo.
-            if (started || (currentInspection.reliable && currentInspection.active && currentInspection.owned && ownsCurrentTunnel)) {
+            // com relaunch e o Discord reiniciava de novo. O serviço que a retomada ou a
+            // publicação iniciaram sem se confirmar (`serviceStarted`) também é desta tentativa:
+            // com a leitura desconhecida, a parada recusa e o lock fica, em vez de soltar um
+            // serviço que pode estar ligado. Uma leitura confiável já diz se ele está ligado.
+            if (started || (failure?.serviceStarted === true && !currentInspection.reliable) || (currentInspection.reliable && currentInspection.active && currentInspection.owned && ownsCurrentTunnel)) {
                 const cleanup = await windows.stopOwnedWireSock(this.serviceConfigPath, this.options.log);
                 if (!cleanup.stopped) {
                     await this.removeProbe({ sweep: false });

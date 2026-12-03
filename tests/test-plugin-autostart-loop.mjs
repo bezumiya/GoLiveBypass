@@ -54,5 +54,7 @@ test("falha de ativação não derruba o túnel de outra instância", () => {
     const start = controller.slice(controller.indexOf("private async startInternal"));
     const recovery = start.slice(start.indexOf("} catch (error)"));
     assert.match(recovery, /const ownsCurrentTunnel = sameOwnership\(this\.ownershipToken, this\.readOwner\(\)\)/);
-    assert.match(recovery, /if \(started \|\| \(currentInspection\.reliable && currentInspection\.active && currentInspection\.owned && ownsCurrentTunnel\)\)/);
+    // O serviço que esta tentativa iniciou sem confirmar (`serviceStarted`) também é dela, só com a
+    // leitura desconhecida. O erro do lock alheio não traz essa marca.
+    assert.match(recovery, /if \(started \|\| \(failure\?\.serviceStarted === true && !currentInspection\.reliable\) \|\| \(currentInspection\.reliable && currentInspection\.active && currentInspection\.owned && ownsCurrentTunnel\)\)/);
 });
