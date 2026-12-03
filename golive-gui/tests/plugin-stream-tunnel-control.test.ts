@@ -13,7 +13,9 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
         try {
             return { ran: true, stdout: String(childProcess.execFileSync(file, args)) };
         } catch (error) {
-            return { ran: true, stdout: null, error: { message: String(error) } };
+            // Como a worker de verdade: o código de saída do processo, ou o do erro do Node.
+            const failure = error as { status?: number | null; code?: string | number };
+            return { ran: true, stdout: null, error: { message: String(error), code: failure.status ?? failure.code } };
         }
     };
     return {
@@ -251,7 +253,7 @@ describe("permissão de controle do serviço da live", () => {
     });
 
     it("confere o perfil do serviço e concede apenas consulta, início e parada ao usuário atual", async () => {
-        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(true);
+        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe("ok");
         const [, args] = vi.mocked(execFileSync).mock.calls.find(([file]) => file === "powershell.exe")!;
         const script = Buffer.from(args![3] as string, "base64").toString("utf16le");
         expect(script).toContain("C:\\fixture\\wiresock-discord.conf");
@@ -264,7 +266,7 @@ describe("permissão de controle do serviço da live", () => {
 
     it("recusa identidade desconhecida sem pedir elevação", async () => {
         vi.mocked(execFileSync).mockReturnValue('"fixture","S-1-5-18"' as never);
-        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
+        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe("failed");
         expect(vi.mocked(execFileSync).mock.calls).toHaveLength(1);
     });
 
@@ -273,7 +275,7 @@ describe("permissão de controle do serviço da live", () => {
             if (file === "whoami.exe") return '"fixture","S-1-5-21-1-2-3-4"';
             throw new Error("fixture: permissão negada");
         }) as never);
-        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe(false);
+        expect(await ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", vi.fn())).toBe("failed");
     });
 
     it("revoga só o start/stop do perfil protegido, sem tocar em serviço de outro perfil", async () => {
@@ -321,9 +323,9 @@ describe("permissão de controle do serviço da live", () => {
     }, 120_000);
 
     it.each([
-        ["preparar", (log: () => void) => ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", log), "não consegui preparar o controle automático do túnel"],
-        ["revogar", (log: () => void) => revokeStreamTunnelControl(log, PROTECTED_CONFIG), "não consegui revogar o controle automático do túnel"],
-    ] as const)("ao %s o controle, script sem resposta da worker não abre o UAC", async (_name, operation, message) => {
+        ["preparar", (log: () => void) => ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", log), "não consegui preparar o controle automático do túnel", "failed"],
+        ["revogar", (log: () => void) => revokeStreamTunnelControl(log, PROTECTED_CONFIG), "não consegui revogar o controle automático do túnel", false],
+    ] as const)("ao %s o controle, script sem resposta da worker não abre o UAC", async (_name, operation, message, failed) => {
         const worker = vi.mocked(runWireSockCommandOutsideMainThread);
         const original = worker.getMockImplementation()!;
         // A worker recebe o script sem elevação e para sem responder. O Start-Process -Verb RunAs, se
@@ -334,13 +336,82 @@ describe("permissão de controle do serviço da live", () => {
             : original(file, args, timeoutMs));
         try {
             const log = vi.fn();
-            expect(await operation(log)).toBe(false);
+            expect(await operation(log)).toBe(failed);
             expect(worker.mock.calls.map(([file, args]) => `${file} ${args[0]}`)).toEqual(["whoami.exe /user", "powershell.exe -NoProfile"]);
             expect(worker.mock.calls.some(([, args]) => args.some(arg => arg.includes("-Verb RunAs")))).toBe(false);
             expect(log).toHaveBeenCalledWith("warn", message, { erro: expect.stringContaining("EWORKERINTERRUPTED") });
         } finally {
             worker.mockImplementation(original);
         }
+    });
+
+    /**
+     * Sem elevação, o script do controle não consegue editar a DACL do serviço e sai com 1. A
+     * tentativa elevada sai com `exit`, o código do powershell.exe, ou dá certo quando é null.
+     */
+    function elevationExits(exit: number | null) {
+        vi.mocked(execFileSync).mockImplementation(((file: string, args: string[]) => {
+            if (file === "whoami.exe") return '"fixture","S-1-5-21-1-2-3-4"';
+            if (file === "powershell.exe" && args[2] === "-EncodedCommand") throw Object.assign(new Error("fixture: sdset negado"), { status: 1 });
+            if (file === "powershell.exe" && args[2] === "-Command" && args[3].includes("-Verb RunAs")) {
+                if (exit === null) return "";
+                throw Object.assign(new Error(`fixture: elevação saiu com ${exit}`), { status: exit });
+            }
+            throw new Error(`fixture: comando inesperado ${file}`);
+        }) as never);
+    }
+
+    const elevatedCommands = () => vi.mocked(execFileSync).mock.calls
+        .filter(([file, args]) => file === "powershell.exe" && args?.[2] === "-Command" && String(args[3]).includes("-Verb RunAs"))
+        .map(([, args]) => String(args![3]));
+
+    /**
+     * O UAC recusado é uma falha do Start-Process que só encerra a instrução: fora de um try,
+     * `exit $p.ExitCode` com `$p` nulo saía com 0 e a recusa contava como sucesso.
+     */
+    function expectDeclineHandled(command: string) {
+        expect(command.startsWith("try { $p=Start-Process -FilePath ")).toBe(true);
+        expect(command).toContain(" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if($null -eq $p){ exit 1223 }; exit [int]$p.ExitCode } catch { ");
+        expect(command).toContain("$declined=(New-Object ComponentModel.Win32Exception 1223).Message");
+        expect(command).toContain("if($_.Exception.GetBaseException().NativeErrorCode -eq 1223 -or ($declined -and $_.Exception.Message.Contains($declined))){ exit 1223 }");
+        expect(command.endsWith("[Console]::Error.WriteLine($_.Exception.Message); exit 1 }")).toBe(true);
+        expect(command).not.toMatch(/exit \$p\.ExitCode/);
+    }
+
+    const controlOperations = [
+        ["preparar", (log: () => void) => ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", log), { ok: "ok", declined: "declined", failed: "failed" }],
+        ["revogar", (log: () => void) => revokeStreamTunnelControl(log, PROTECTED_CONFIG), { ok: true, declined: false, failed: false }],
+    ] as const;
+
+    it.each(controlOperations)("ao %s o controle, o UAC recusado não conta como sucesso", async (_name, operation, results) => {
+        elevationExits(1223);
+        const log = vi.fn();
+        expect(await operation(log)).toBe(results.declined);
+        expect(log).toHaveBeenCalledWith("warn", "elevação do WireSock recusada no UAC", { codigo: 1223 });
+        expect(log).not.toHaveBeenCalledWith("warn", "operação elevada do WireSock falhou", expect.anything());
+        const commands = elevatedCommands();
+        expect(commands).toHaveLength(1);
+        expectDeclineHandled(commands[0]);
+    });
+
+    it.each(controlOperations)("ao %s o controle, a elevação que falha por outro motivo continua falha, com o código no log", async (_name, operation, results) => {
+        elevationExits(1);
+        const log = vi.fn();
+        expect(await operation(log)).toBe(results.failed);
+        expect(log).toHaveBeenCalledWith("warn", "operação elevada do WireSock falhou", { erro: expect.stringContaining("fixture: elevação saiu com 1"), codigo: 1 });
+        expect(log).not.toHaveBeenCalledWith("warn", "elevação do WireSock recusada no UAC", expect.anything());
+    });
+
+    it.each(controlOperations)("ao %s o controle, a elevação aceita dá certo com o mesmo script", async (_name, operation, results) => {
+        elevationExits(null);
+        const log = vi.fn();
+        expect(await operation(log)).toBe(results.ok);
+        const commands = elevatedCommands();
+        expect(commands).toHaveLength(1);
+        expectDeclineHandled(commands[0]);
+        const [, unelevated] = vi.mocked(execFileSync).mock.calls.find(([file, args]) => file === "powershell.exe" && args?.[2] === "-EncodedCommand")!;
+        expect(commands[0]).toContain(`-FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${String(unelevated![3])}') `);
+        expect(log).not.toHaveBeenCalled();
     });
 
     it("revogação sem identidade do usuário não edita a DACL", async () => {

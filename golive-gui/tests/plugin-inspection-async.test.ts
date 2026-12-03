@@ -400,7 +400,7 @@ describe("inspeção do WireSock fora do processo principal", () => {
         }) as never);
 
         // Antes, sem worker, o whoami nem rodava e o controle do AST era dado como não preparado.
-        expect(await ensureStreamTunnelControl(String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`, vi.fn())).toBe(true);
+        expect(await ensureStreamTunnelControl(String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`, vi.fn())).toBe("ok");
         const calls = vi.mocked(execFile).mock.calls;
         expect(calls.map(([file]) => file)).toEqual(["whoami.exe", "powershell.exe"]);
         // O script sem elevação deu certo: nada de Start-Process -Verb RunAs.

@@ -274,6 +274,29 @@ describe("atribuição do WireSock pelo PID do serviço próprio", () => {
         expect(cleanup).toMatchObject({ networkLockReset: false, dnsCleared: false });
         expect(vi.mocked(execFileSync).mock.calls.some(([, args]) => (args ?? []).some(arg => /reset-network-lock|Set-DnsClientServerAddress|Get-NetAdapter/.test(String(arg))))).toBe(false);
     });
+
+    it("UAC recusado ao parar a instância da GUI vai ao log como recusa e não segue para o taskkill", async () => {
+        vi.mocked(execFileSync).mockImplementation(((file: string, args?: readonly string[]) => {
+            const script = args?.[3] ?? "";
+            if (file === "powershell.exe" && script.includes("-Verb RunAs")) throw Object.assign(new Error("fixture: UAC recusado"), { status: 1223 });
+            if (file === "powershell.exe" && script.includes("ConvertTo-Json"))
+                return customSnapshot(GUI_SERVICE_COMMAND, [{ pid: 4242, commandLine: GUI_SERVICE_COMMAND }], 4242);
+            // Sem elevação, o usuário não para o serviço da GUI.
+            if (file === "sc.exe" && args?.[0] === "stop") throw Object.assign(new Error("fixture: acesso negado"), { status: 5 });
+            return "";
+        }) as never);
+        const log = vi.fn();
+
+        const cleanup = await stopManagedWireSock(PLUGIN_CONFIG, GUI_CONFIG, log);
+
+        expect(cleanup).toMatchObject({ stopped: false, error: "O Windows não autorizou encerrar a instância anterior do GoLiveBypass." });
+        expect(log).toHaveBeenCalledWith("warn", "elevação do WireSock recusada no UAC", { codigo: 1223 });
+        expect(log).not.toHaveBeenCalledWith("warn", "operação elevada do WireSock falhou", expect.anything());
+        const elevated = vi.mocked(execFileSync).mock.calls.filter(([file, args]) => file === "powershell.exe" && String(args?.[3]).includes("-Verb RunAs"));
+        expect(elevated).toHaveLength(1);
+        expect(String(elevated[0][1]?.[3])).toMatch(/^try \{ \$p=Start-Process -FilePath 'sc\.exe' -ArgumentList @\('stop','wiresock-client-service'\) -Verb RunAs .* -ErrorAction Stop; /);
+        expect(vi.mocked(execFileSync).mock.calls.some(([file]) => file === "taskkill.exe")).toBe(false);
+    });
 });
 
 describe("recuperação segura para inspeção WireSock desconhecida", () => {

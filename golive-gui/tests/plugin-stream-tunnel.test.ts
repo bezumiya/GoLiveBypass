@@ -519,7 +519,7 @@ describe("ciclo automático do túnel Windows", () => {
         vi.spyOn(windows, "inspectWireSockUntilReliableAsync").mockImplementation(async () => inspection);
         vi.spyOn(windows, "diagnoseWindowsNetwork").mockResolvedValue({ ok: true, detail: "fixture" } as never);
         vi.spyOn(proton, "findProtonConfgenExe").mockImplementation(() => { throw new Error("fixture sem probe"); });
-        vi.spyOn(windows, "ensureStreamTunnelControl").mockResolvedValue(true);
+        vi.spyOn(windows, "ensureStreamTunnelControl").mockResolvedValue("ok");
         vi.spyOn(windows, "revokeStreamTunnelControl").mockResolvedValue(true);
         vi.spyOn(windows, "stopOwnedWireSock").mockImplementation(async () => {
             inspection = { ...inspection, active: false, owned: false, services: [], processIds: [] };
@@ -683,14 +683,17 @@ describe("ciclo automático do túnel Windows", () => {
         expect(log).not.toHaveBeenCalledWith("warn", expect.stringContaining("o túnel anterior continua ativo"), expect.anything());
     });
 
-    it("pede a retomada do gateway na nova tentativa depois de iniciar o túnel e falhar na permissão", async () => {
+    // O UAC recusado ("declined") não conta como permissão concedida: como a falha, deixa o
+    // controle por preparar e a próxima live pede de novo.
+    it.each(["declined", "failed"] as const)("pede a retomada do gateway na nova tentativa depois de iniciar o túnel e a permissão voltar %s", async permission => {
         await instance.shutdown(false);
         vi.mocked(windows.startWireSockService).mockClear();
-        vi.mocked(windows.ensureStreamTunnelControl).mockResolvedValueOnce(false);
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockResolvedValueOnce(permission);
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, state: "active", error: expect.stringContaining("Autorize o controle") });
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: false });
         expect(windows.startWireSockService).toHaveBeenCalledOnce();
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
     });
 
     it("remove a permissão do serviço ao desativar o plugin", async () => {

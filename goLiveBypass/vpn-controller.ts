@@ -855,7 +855,8 @@ export class PluginVpnController {
                     return { success: false, state: this.state, suppressed: true };
                 this.streamTunnelPaused = false;
             }
-            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
+            // Só "ok" prepara o controle: o UAC recusado e a falha ficam com o aviso abaixo.
+            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log) === "ok";
             if (!this.streamTunnelControlReady)
                 return { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
             // A retomada do gateway vale para todo (re)início do túnel desde a última preparação

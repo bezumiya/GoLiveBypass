@@ -1329,8 +1329,14 @@ try {
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
 }
 
-export async function ensureStreamTunnelControl(configPath: string, log: WireSockLogger): Promise<boolean> {
-    if (!isWindows()) return false;
+/**
+ * Resultado de um comando do WireSock que pode pedir o UAC. "declined" é o UAC recusado pelo
+ * usuário (código 1223 do Windows), que quem chama trata à parte de uma falha.
+ */
+export type WireSockElevationResult = "ok" | "declined" | "failed";
+
+export async function ensureStreamTunnelControl(configPath: string, log: WireSockLogger): Promise<WireSockElevationResult> {
+    if (!isWindows()) return "failed";
     try {
         const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000, { readOnly: true });
         const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
@@ -1361,7 +1367,7 @@ try {
         return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log);
     } catch (error) {
         log("warn", "não consegui preparar o controle automático do túnel", { erro: logError(error) });
-        return false;
+        return "failed";
     }
 }
 
@@ -1398,7 +1404,8 @@ try {
   & sc.exe sdset $name $updatedSddl
   if($LASTEXITCODE -ne 0){ throw 'Não consegui revogar o controle automático do túnel' }
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
-        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log);
+        // O UAC recusado não conta como revogação feita: a permissão continua no serviço.
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log) === "ok";
     } catch (error) {
         log("warn", "não consegui revogar o controle automático do túnel", { erro: logError(error) });
         return false;
@@ -1699,43 +1706,72 @@ async function runWindowsCommand(file: string, args: string[], timeoutMs: number
     return result.stdout ?? "";
 }
 
-async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger): Promise<boolean> {
+/**
+ * Comando do PowerShell que abre `file` elevado, pelo UAC, e sai com o código dele. Sem o try, a
+ * falha do Start-Process, como o UAC recusado, só encerrava a instrução: `exit $p.ExitCode` com
+ * `$p` nulo saía com 0, e a recusa contava como sucesso. Agora a recusa sai com 1223, o código do
+ * Windows para ela, e outra falha sai com 1, com o motivo no stderr. Sem processo, nada rodou
+ * elevado, e o comando sai como na recusa, igual ao do instalador. Uma exceção que traz o
+ * Win32Exception é reconhecida pelo código, em qualquer idioma. O Start-Process do Windows
+ * PowerShell o troca por uma InvalidOperationException só com a mensagem, e aí vale a mensagem do
+ * Windows para o 1223, que o mesmo processo gera no mesmo idioma.
+ */
+function elevatedStartCommand(file: string, args: string[]): string {
+    const argumentList = args.map(arg => quotePowerShell(arg)).join(",");
+    return `try { $p=Start-Process -FilePath ${quotePowerShell(file)} -ArgumentList @(${argumentList}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if($null -eq $p){ exit 1223 }; exit [int]$p.ExitCode } catch { $declined=(New-Object ComponentModel.Win32Exception 1223).Message; if($_.Exception.GetBaseException().NativeErrorCode -eq 1223 -or ($declined -and $_.Exception.Message.Contains($declined))){ exit 1223 }; [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+}
+
+/**
+ * Registra a tentativa elevada que não deu certo e diz se foi o UAC recusado ou outra falha. O
+ * execFileSync dá o código de saída em `status`, e a worker e o execFile, em `code`.
+ */
+function elevationFailure(error: unknown, log: WireSockLogger): "declined" | "failed" {
+    const failure = error as { status?: unknown; code?: unknown } | null;
+    const code = failure?.status ?? failure?.code;
+    if (code === 1223) {
+        log("warn", "elevação do WireSock recusada no UAC", { codigo: 1223 });
+        return "declined";
+    }
+    log("warn", "operação elevada do WireSock falhou", { erro: logError(error), ...(typeof code === "number" || typeof code === "string" ? { codigo: code } : {}) });
+    return "failed";
+}
+
+async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger): Promise<WireSockElevationResult> {
     try {
         await runWindowsCommand(file, args, 30_000);
-        return true;
+        return "ok";
     } catch (unelevated) {
         // Sem resposta da worker, não se sabe se o comando rodou nem se falharia: o UAC só vem depois de
         // uma resposta dele. Quem chama registra o erro.
         if ((unelevated as { code?: unknown } | null)?.code === WINDOWS_COMMAND_INTERRUPTED) throw unelevated;
         try {
-            const argumentList = args.map(arg => quotePowerShell(arg)).join(",");
-            const script = `$p=Start-Process -FilePath ${quotePowerShell(file)} -ArgumentList @(${argumentList}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode`;
-            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 30_000);
-            return true;
+            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], 30_000);
+            return "ok";
         } catch (error) {
-            log("warn", "operação elevada do WireSock falhou", { erro: logError(error) });
-            return false;
+            return elevationFailure(error, log);
         }
     }
 }
 
-function runAsAdministrator(file: string, args: string[], log: WireSockLogger): boolean {
+function runAsAdministratorSync(file: string, args: string[], log: WireSockLogger): WireSockElevationResult {
     try {
         execFileSync(file, args, { stdio: "ignore", windowsHide: true, timeout: 30_000 });
-        return true;
+        return "ok";
     } catch {
         try {
-            const argumentList = args.map(arg => quotePowerShell(arg)).join(",");
-            const script = `$p=Start-Process -FilePath ${quotePowerShell(file)} -ArgumentList @(${argumentList}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode`;
-            execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+            execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], {
                 stdio: "ignore", windowsHide: false, timeout: 30_000,
             });
-            return true;
+            return "ok";
         } catch (error) {
-            log("warn", "operação elevada do WireSock falhou", { erro: logError(error) });
-            return false;
+            return elevationFailure(error, log);
         }
     }
+}
+
+/** Para as paradas síncronas, que só precisam saber se deu certo: a recusa e a falha já vão para o log. */
+function runAsAdministrator(file: string, args: string[], log: WireSockLogger): boolean {
+    return runAsAdministratorSync(file, args, log) === "ok";
 }
 
 function killProcesses(processIds: number[], label: string, log: WireSockLogger): void {

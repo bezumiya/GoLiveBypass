@@ -27,6 +27,7 @@ interface PluginFunctions {
     quotePowerShell(value: string): string;
     serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string;
     elevatedPowerShellArgs(script: string): string[];
+    elevatedStartCommand(file: string, args: string[]): string;
     logError(error: unknown): string;
     runWindowsCommand(file: string, args: string[], timeoutMs: number): Promise<string>;
     runElevatedInstaller(installer: string, mode: "install" | "uninstall" | "repair"): Promise<void>;
@@ -35,7 +36,7 @@ interface PluginFunctions {
 // As funções não são exportadas: o teste as compila a partir da fonte, como os outros testes do AST.
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["quotePowerShell", "serviceScript", "elevatedPowerShellArgs", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
+const names = ["quotePowerShell", "serviceScript", "elevatedPowerShellArgs", "elevatedStartCommand", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
 const javascript = ts.transpileModule(source.statements
     .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
     .map(node => node.getText(source))
@@ -53,7 +54,7 @@ const sandbox = {
     plugin: null as unknown as PluginFunctions,
 };
 vm.runInNewContext(`${javascript}
-plugin = { quotePowerShell, serviceScript, elevatedPowerShellArgs, logError, runWindowsCommand, runElevatedInstaller };`, sandbox);
+plugin = { quotePowerShell, serviceScript, elevatedPowerShellArgs, elevatedStartCommand, logError, runWindowsCommand, runElevatedInstaller };`, sandbox);
 const plugin = sandbox.plugin;
 
 const scripts: Record<string, () => string> = {
@@ -313,5 +314,57 @@ describe("motivo do stderr nos erros dos comandos do WireSock", () => {
         } finally {
             disposeWireSockSnapshotWorker();
         }
+    });
+});
+
+describe("UAC recusado no comando que abre um programa elevado", () => {
+    const command = () => plugin.elevatedStartCommand("sc.exe", ["stop", "wiresock-client-service"]);
+    // Forma da 2.0.22-beta-2, sem try, para conferir que a função do teste reproduz a recusa contada como sucesso.
+    const beta2 = "$p=Start-Process -FilePath 'sc.exe' -ArgumentList @('stop','wiresock-client-service') -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode";
+
+    /**
+     * Roda o comando com o Start-Process trocado por uma função avançada do teste, com os mesmos
+     * parâmetros: nada é aberto nem elevado. A função escreve no stdout o que recebeu e roda `body`,
+     * que devolve o processo ou falha como o cmdlet, com um erro que encerra só a instrução.
+     */
+    function runWithStartProcess(script: string, body: string) {
+        const fixture = `function Start-Process {
+  [CmdletBinding()]
+  param($FilePath,$ArgumentList,$Verb,$WindowStyle,[switch]$Wait,[switch]$PassThru)
+  [Console]::Out.WriteLine("$Verb $FilePath $($ArgumentList -join ' ') wait=$($Wait.IsPresent) passthru=$($PassThru.IsPresent)")
+  ${body}
+}
+${script}`;
+        return spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(fixture, "utf16le").toString("base64")], {
+            encoding: "utf8", windowsHide: true, timeout: 30_000,
+        });
+    }
+
+    /** Falha como a do Start-Process quando o Windows não abre o programa. */
+    const fail = (exception: string) => `$PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(${exception}, 'InvalidOperationException', [Management.Automation.ErrorCategory]::InvalidOperation, $null))`;
+    // Como no Start-Process do Windows PowerShell: a mensagem do Windows para o código, dentro de uma
+    // InvalidOperationException sem ele. O começo do texto vem do PowerShell, traduzido.
+    const shellError = (code: number) => fail(`[InvalidOperationException]::new('Este comando não pode ser executado devido ao erro: ' + (New-Object ComponentModel.Win32Exception ${code}).Message + '.')`);
+
+    it.runIf(process.platform === "win32").each([
+        ["UAC recusado, só com a mensagem do Windows", shellError(1223), 1223],
+        ["UAC recusado, com o código e uma mensagem em outro idioma", fail("[Exception]::new('mensagem em outro idioma', [ComponentModel.Win32Exception]::new(1223))"), 1223],
+        ["outra falha ao abrir o programa", shellError(2), 1],
+        ["programa elevado que sai com 7", "[PSCustomObject]@{ ExitCode = 7 }", 7],
+        ["programa elevado que sai com 0", "[PSCustomObject]@{ ExitCode = 0 }", 0],
+        ["Start-Process sem processo", "", 1223],
+    ] as const)("no PowerShell, %s dá o código de saída certo", (_name, body, status) => {
+        const result = runWithStartProcess(command(), body);
+        expect(result.error).toBeUndefined();
+        expect(result.status, result.stderr).toBe(status);
+        expect(result.stdout).toContain("RunAs sc.exe stop wiresock-client-service wait=True passthru=True");
+        // Só o trecho ASCII: o stderr sai na página de código do console.
+        if (status === 1) expect(result.stderr).toContain("executado devido ao erro");
+    });
+
+    it.runIf(process.platform === "win32")("no PowerShell, a função do teste reproduz a recusa que a 2.0.22-beta-2 contava como sucesso", () => {
+        const result = runWithStartProcess(beta2, shellError(1223));
+        expect(result.error).toBeUndefined();
+        expect(result.status).toBe(0);
     });
 });
