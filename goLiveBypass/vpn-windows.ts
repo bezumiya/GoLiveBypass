@@ -102,9 +102,25 @@ export interface WindowsNetworkDiagnostic {
     detail: string;
 }
 
+/**
+ * O Node abre a mensagem de um comando que falhou com "Command failed: <arquivo> <argumentos>".
+ * Os scripts do WireSock levam caminhos do perfil do usuário (C:\Users\<nome>), inclusive em
+ * base64 no -EncodedCommand, onde o log e o relato de bug não conseguem ocultá-los. Fica só o
+ * executável; o que vem depois da linha do comando (stderr) continua. Com o comando conhecido, o
+ * eco sai inteiro mesmo quando um argumento é um script de várias linhas.
+ */
+function withoutCommandEcho(message: string, file?: string, args?: readonly string[]): string {
+    if (file !== undefined && args !== undefined) {
+        const echo = `Command failed: ${[file, ...args].join(" ")}`;
+        if (message.startsWith(echo)) return `Command failed: ${file}${message.slice(echo.length)}`;
+    }
+    return message.replace(/(Command failed: \S+)[^\r\n]*/g, "$1");
+}
+
 function logError(error: unknown): string {
     const value = error as { stderr?: unknown; stdout?: unknown; message?: unknown; code?: unknown } | null;
-    return safeDiagnosticDetail(value?.stderr || value?.stdout || value?.message || error, 500);
+    const detail = value?.stderr || value?.stdout || value?.message || error;
+    return safeDiagnosticDetail(withoutCommandEcho(String(detail instanceof Error ? detail.message : detail ?? "")), 500);
 }
 
 function isWindows(): boolean {
@@ -773,7 +789,8 @@ function runElevatedInstaller(installer: string, mode: WireSockInstallerMode, ti
     const argumentsLiteral = wireSockInstallerArguments(mode).map(value => quotePowerShell(value)).join(",");
     const command = `try { $p=Start-Process -FilePath ${quotePowerShell(installer)} -ArgumentList @(${argumentsLiteral}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if($null -eq $p){ exit 1223 }; exit [int]$p.ExitCode } catch { if($_.Exception.NativeErrorCode -eq 1223){ exit 1223 }; Write-Error $_; exit 1 }`;
     return new Promise((resolve, reject) => {
-        const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+        const args = ["-NoProfile", "-NonInteractive", "-Command", command];
+        const child = execFile("powershell.exe", args, {
             windowsHide: true,
             timeout: timeoutMs,
         }, error => {
@@ -785,7 +802,10 @@ function runElevatedInstaller(installer: string, mode: WireSockInstallerMode, ti
                 reject(new Error(`O instalador WireSock (modo ${mode}) não terminou em ${Math.round(timeoutMs / 1000)} s e foi encerrado.`));
                 return;
             }
-            reject(error);
+            // O código de saída continua no erro e a mensagem vai sem o comando, que traz a pasta
+            // temporária do usuário. O reinício pendente (3010/1641) ganha mensagem própria em
+            // ensureWireSockInstalledOnce.
+            reject(Object.assign(new Error(withoutCommandEcho(error.message, "powershell.exe", args)), { code: (error as { code?: unknown }).code }));
         });
         child.once("error", reject);
     });
@@ -1164,8 +1184,10 @@ async function ensureWireSockInstalledOnce(log: WireSockLogger): Promise<string>
         const cancelled = exit.code === 1223;
         // Reinicialização pedida pelo setup (3010/1641): a instalação nova pode estar pela metade,
         // não dá para confiar na anterior até o Windows reiniciar (mesma defesa da GUI,
-        // wireSockInstallerExitKind).
-        if (exit.code === 3010 || exit.code === 1641) throw error;
+        // wireSockInstallerExitKind). A mensagem do erro original é só "Command failed:
+        // powershell.exe", sem o comando: o painel recebe o que fazer, e o código continua no erro.
+        if (exit.code === 3010 || exit.code === 1641)
+            throw Object.assign(new Error(`O instalador do WireSock pediu para reiniciar o Windows (código ${exit.code}). Reinicie o computador e ative a VPN de novo.`), { code: exit.code });
         // O setup ja tocou o driver: a maquina nao pode ficar sem saida por causa disso.
         const restore = cancelled ? null : await restoreWireSockNetwork(log, { force: true });
         const installerFolder = windowsInstallerFolderPresent();
@@ -1386,13 +1408,18 @@ try {
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
 }
 
+// O script vai uma vez só, como literal, e o próprio wrapper o codifica para o processo elevado.
+// Em base64 duas vezes dentro de um wrapper também em base64, o script do serviço do AST gerava
+// uma linha de comando de mais de 70 mil caracteres, acima do limite de 32.767 do Windows: o
+// processo nem era criado (erro 206), antes de qualquer UAC.
 function elevatedPowerShellArgs(script: string): string[] {
-    const encoded = Buffer.from(script, "utf16le").toString("base64");
     const wrapper = `$ErrorActionPreference='Stop'
+$inner=${quotePowerShell(script)}
+$encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=New-Object Security.Principal.WindowsPrincipal($identity)
-if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ & powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}; exit $LASTEXITCODE }
-$child=Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -EncodedCommand ${encoded}'
+if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ & powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded; exit $LASTEXITCODE }
+$child=Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList ('-NoProfile -NonInteractive -EncodedCommand ' + $encoded)
 exit $child.ExitCode`;
     return ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(wrapper, "utf16le").toString("base64")];
 }
@@ -1464,7 +1491,7 @@ export async function startWireSockService(
 async function runWindowsCommand(file: string, args: string[], timeoutMs: number): Promise<string> {
     const result = await runWireSockCommandOutsideMainThread(file, args, timeoutMs);
     if (!result.ran) throw new Error("Não foi possível executar o controle WireSock fora do processo principal.");
-    if (result.error) throw Object.assign(new Error(result.error.message), { code: result.error.code });
+    if (result.error) throw Object.assign(new Error(withoutCommandEcho(result.error.message, file, args)), { code: result.error.code });
     return result.stdout ?? "";
 }
 

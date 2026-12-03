@@ -6,6 +6,12 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Plugin no Windows: ativação da VPN travada na 2.0.22-beta-2.** O comando elevado que configura o serviço WireSock levava o script em base64 duas vezes, dentro de um wrapper também em base64. Com o script novo do serviço, a linha de comando passou de 70 mil caracteres, acima do limite de 32.767 do Windows, e o processo nem era criado. Toda ativação que precisava configurar o serviço falhava antes do UAC, com o aviso genérico de permissão de administrador, e com o AST ligado o mesmo acontecia ao transmitir e ao assistir. Agora o script vai uma vez, como texto, e o próprio wrapper o codifica: cerca de 15 mil caracteres no comando e 13 mil no processo elevado, com o mesmo UAC, a mesma janela oculta e os mesmos códigos de saída. A recuperação de rede depois de uma instalação que falha usa o mesmo wrapper. Os erros dos comandos do WireSock deixam de repetir a linha de comando no log e no painel, porque ela traria caminhos da pasta do usuário, inclusive em base64, que o log não consegue ocultar. Quando o instalador do WireSock pede para reiniciar o Windows, o painel passa a dizer isso.
+
+  **Verificado:** suíte `golive-gui` no Linux, com testes novos para o tamanho do comando com caminhos longos, o script entregue idêntico aos dois caminhos de elevação, as mensagens de erro sem o comando e o aviso de reinício do instalador. Checagem de tipos estrita de `vpn-windows.ts`. No Windows 11 com o PowerShell 5.1, uma linha de comando do tamanho da beta-2 falha com o erro 206, uma de 32 mil caracteres abre, e o teste que roda o wrapper, com `powershell.exe` e `Start-Process` trocados por funções do teste, passa. **Não verificado:** a ativação real com UAC no Windows, inclusive a recuperação de rede.
+
 ## [2.0.22-beta-2] - 2026-12-02
 
 ### Corrigido
