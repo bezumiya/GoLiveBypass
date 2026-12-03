@@ -73,22 +73,26 @@ function decodeWrapper(args: readonly string[]): string {
     return Buffer.from(args[3], "base64").toString("utf16le");
 }
 
+/** Aspas simples para o PowerShell: a ' e as tipográficas ‘ ’ ‚ ‛. */
+const isPowerShellSingleQuote = (char: string | undefined) => char !== undefined && /^['\u2018-\u201b]$/.test(char);
+
 /**
- * Lê o literal entre aspas simples que começa em `start`, como o PowerShell: '' vale uma aspa e
- * uma aspa sozinha fecha o texto. O PowerShell também trata ‘ ’ ‚ ‛ como aspa simples; os scripts
- * dos testes não têm nenhuma, e a comparação só vale assim.
+ * Lê o literal entre aspas simples que começa em `start`, como o tokenizador do PowerShell:
+ * qualquer aspa simples, inclusive as tipográficas, fecha o texto, e duas seguidas valem a segunda.
  */
 function readPowerShellLiteral(text: string, start: number): string {
-    expect(text.slice(start)).not.toMatch(/[\u2018-\u201b]/);
     expect(text[start]).toBe("'");
     let value = "";
     for (let index = start + 1; index < text.length; index++) {
-        if (text[index] !== "'") value += text[index];
-        else if (text[index + 1] === "'") value += text[++index];
+        if (!isPowerShellSingleQuote(text[index])) value += text[index];
+        else if (isPowerShellSingleQuote(text[index + 1])) value += text[++index];
         else return value;
     }
     throw new Error("literal sem aspa de fechamento");
 }
+
+// Nome com as aspas tipográficas que o PowerShell também trata como aspa simples.
+const typographicUser = "Ana D’Avila ‘Lu’ ‚x‛";
 
 /** Textos UTF-16 que qualquer trecho em base64 da mensagem revelaria. */
 function base64Payloads(text: string): string[] {
@@ -119,12 +123,24 @@ describe("comando elevado do serviço WireSock no limite do Windows", () => {
         expect(wrapper.trimEnd().endsWith("exit $child.ExitCode")).toBe(true);
     });
 
+    it.each([
+        ["serviço do AST", (name: string) => plugin.serviceScript(executable, serviceConfig, `C:\\Users\\${name}\\AppData\\Local\\GoLiveBypass\\plugin-vpn\\wiresock-discord.conf`, digest), "$source=", "\\plugin-vpn\\wiresock-discord.conf"],
+        ["recuperação de rede", (name: string) => wireSockNetworkRestoreScript([executable], `C:\\Users\\${name}\\AppData\\Local\\Temp\\golive-plugin-restore-AbC123\\restore.json`), "$resultPath = ", "\\restore.json"],
+    ] as const)("%s: caminho com aspas tipográficas chega inteiro ao script e ao processo elevado", (_name, build, marker, suffix) => {
+        const script = build(typographicUser);
+        const literal = readPowerShellLiteral(script, script.indexOf(marker) + marker.length);
+        expect(literal).toContain(`\\${typographicUser}\\`);
+        expect(literal.endsWith(suffix)).toBe(true);
+        const wrapper = decodeWrapper(plugin.elevatedPowerShellArgs(script));
+        expect(readPowerShellLiteral(wrapper, wrapper.indexOf("$inner=") + "$inner=".length)).toBe(script);
+    });
+
     it.runIf(process.platform === "win32")("no PowerShell, o wrapper recodifica o script como o Node e repassa o código de saída", () => {
-        // Script inofensivo, maior que o limite antigo, com aspas, $, crase, comentários e acentos.
-        // powershell.exe e Start-Process viram funções do fixture: nada é executado nem elevado, e o
-        // que iria para o processo elevado sai no stdout.
+        // Script inofensivo, maior que o limite antigo, com aspas (também as tipográficas), $, crase,
+        // comentários e acentos. powershell.exe e Start-Process viram funções do fixture: nada é
+        // executado nem elevado, e o que iria para o processo elevado sai no stdout.
         const script = Array.from({ length: 60 }, (_, line) =>
-            `# ${line}: 'aspas' ''dobradas'' "duplas" $variavel \`crase <# bloco #> @'here'@ ação ${userName}`).join("\n");
+            `# ${line}: 'aspas' ''dobradas'' ‘curvas’ ‚baixa‛ "duplas" $variavel \`crase <# bloco #> @'here'@ ação ${userName}`).join("\n");
         const fixture = `function powershell.exe { [Console]::Out.WriteLine(($args -join ' ')); $global:LASTEXITCODE=7 }
 function Start-Process { param($FilePath,$Verb,$WindowStyle,[switch]$Wait,[switch]$PassThru,$ArgumentList) [Console]::Out.WriteLine("$Verb $ArgumentList"); [PSCustomObject]@{ ExitCode=7 } }
 ${decodeWrapper(plugin.elevatedPowerShellArgs(script))}`;

@@ -127,8 +127,11 @@ function isWindows(): boolean {
     return process.platform === "win32";
 }
 
+// O PowerShell fecha o texto entre aspas simples também nas aspas tipográficas ‘ ’ ‚ ‛ (U+2018 a
+// U+201B) e lê qualquer uma delas dobrada como um caractere só. Dobrar só a ' deixava um caminho
+// com ’ no nome do usuário quebrar o script.
 function quotePowerShell(value: string): string {
-    return `'${value.replace(/'/g, "''")}'`;
+    return `'${value.replace(/['\u2018-\u201B]/g, "$&$&")}'`;
 }
 
 function normalizedPath(value: string): string {

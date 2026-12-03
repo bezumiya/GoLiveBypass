@@ -28,6 +28,10 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
   **Verificado:** suíte `golive-gui` no Linux, com testes novos para a migração que dá certo, a migração recusada e a que falha depois de outra instância assumir o lock, e para a preparação que falha na permissão e dá certo na tentativa seguinte. Checagem de tipos estrita de `vpn-controller.ts`. **Não verificado:** no Windows real, a migração com UAC recusado ou expirado e a reconexão do gateway depois dela.
 
+- **Plugin no Windows: caminho com aspa tipográfica.** O PowerShell fecha o texto entre aspas simples também nas aspas tipográficas `‘ ’ ‚ ‛`, mas o plugin só dobrava a aspa comum ao montar os scripts do WireSock. Um caminho com `’` no nome do usuário quebrava esses scripts, e a ativação falhava. Agora as cinco aspas são dobradas, como o próprio PowerShell faz ao gerar código.
+
+  **Verificado:** suíte `golive-gui` no Linux, com testes novos para um caminho com aspas tipográficas chegando inteiro ao script do serviço, ao da recuperação de rede e ao processo elevado. No Windows 11 com o PowerShell 5.1, o teste do wrapper passa com essas aspas no script e falha com o escape antigo. **Não verificado:** a ativação real com um usuário assim.
+
 ## [2.0.22-beta-2] - 2026-12-02
 
 ### Corrigido
