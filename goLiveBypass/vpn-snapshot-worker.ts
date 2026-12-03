@@ -61,9 +61,11 @@ export interface WireSockCommandFailure {
 
 export type WireSockSnapshotRun =
     | { ran: true; stdout: string | null; error?: WireSockCommandFailure }
-    // A worker não atendeu: sem `worker_threads` neste ambiente, worker morta no meio da
-    // consulta ou consulta que passou do limite de espera. Quem chama decide o que fazer —
-    // hoje, voltar para a leitura dentro do processo, que é o comportamento anterior.
+    // A worker não atendeu. "unavailable": o pedido nem chegou a ela (sem `worker_threads` neste
+    // ambiente, ou o envio falhou), e quem chama pode rodá-lo dentro do processo. "interrupted": ela
+    // recebeu o pedido e parou sem responder (worker morta, vigia, encerramento do plugin), e um
+    // comando pode já ter rodado. As leituras voltam para dentro do processo. Os comandos do AST que
+    // mudam o Windows não se repetem: o vpn-windows devolve o erro EWORKERINTERRUPTED.
     | { ran: false; reason: "unavailable" | "interrupted" };
 
 // Prazo do vigia: o timeout do pedido em execução mais esta folga. O timeout de cada processo

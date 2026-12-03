@@ -82,7 +82,7 @@ vi.mock("node:worker_threads", () => ({ Worker: workerHost.FakeWorker }));
 
 import { disposeWireSockSnapshotWorker, runWireSockCommandOutsideMainThread, type WireSockSnapshotRun } from "../../goLiveBypass/vpn-snapshot-worker";
 import { PluginVpnController } from "../../goLiveBypass/vpn-controller";
-import { inspectWireSock, inspectWireSockAsync, inspectWireSockUntilReliableAsync } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, inspectWireSock, inspectWireSockAsync, inspectWireSockUntilReliableAsync } from "../../goLiveBypass/vpn-windows";
 
 // A consulta do WireSock no Windows é um `powershell.exe`. Medido na VM (win11, 6 vCPU) com o
 // painel aberto: ~0,55s de janela parada a cada leitura do painel (5s), e tornar só a espera
@@ -390,6 +390,23 @@ describe("inspeção do WireSock fora do processo principal", () => {
         expect(await inspectWireSockAsync(PLUGIN_CONFIG)).toMatchObject({ active: true, owned: true });
         expect(workerHost.state.constructions).toBe(1);
         expect(scriptsRunInProcess()).toHaveLength(2);
+    });
+
+    it("ambiente sem worker também roda os comandos do AST no processo, com execFile assíncrono", async () => {
+        workerHost.state.constructionError = new Error("worker_threads indisponível");
+        vi.mocked(execFile).mockImplementation(((file: string, _args: readonly string[], _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+            queueMicrotask(() => callback(null, file === "whoami.exe" ? '"fixture","S-1-5-21-1-2-3-4"' : "", ""));
+            return { stdin: { end: vi.fn() } } as never;
+        }) as never);
+
+        // Antes, sem worker, o whoami nem rodava e o controle do AST era dado como não preparado.
+        expect(await ensureStreamTunnelControl(String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`, vi.fn())).toBe(true);
+        const calls = vi.mocked(execFile).mock.calls;
+        expect(calls.map(([file]) => file)).toEqual(["whoami.exe", "powershell.exe"]);
+        // O script sem elevação deu certo: nada de Start-Process -Verb RunAs.
+        expect(calls[1][1]).toContain("-EncodedCommand");
+        expect(vi.mocked(execFileSync)).not.toHaveBeenCalled();
+        expect(workerHost.state.constructions).toBe(1);
     });
 
     it("o status do painel usa a mesma delegação do watchdog", async () => {

@@ -23,7 +23,7 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
 });
 
 import { runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
-import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
 const PROTECTED_CONFIG = String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`;
@@ -95,6 +95,8 @@ describe("início automático com serviço existente ou ainda não preparado", (
             options: { resumeExisting?: boolean; preferExisting?: boolean };
             record: Registro;
             resumeFails?: boolean;
+            // A worker recebeu a retomada e parou sem responder: ela pode ter rodado.
+            resumeInterrupted?: boolean;
             publishFails?: boolean;
             resume: boolean;
             publish: boolean;
@@ -106,13 +108,14 @@ describe("início automático com serviço existente ou ainda não preparado", (
          * Compila startWireSockService e o registro da publicação com o disco e o PowerShell
          * simulados. O comando "elevated" é a publicação pelo script elevado; o resto, a retomada.
          */
-        function harness(fixture: { record: Registro; resumeFails?: boolean; publishFails?: boolean; recordFails?: boolean }) {
+        function harness(fixture: { record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean }) {
             const files = new Map<string, string>();
             if (fixture.record !== "nenhum") files.set(record, records[fixture.record]);
             const recordDuringPublish: Array<string | undefined> = [];
             const shell = vi.fn(async (_file: string, args: string[]) => {
                 const elevated = args[0] === "elevated";
                 if (elevated) recordDuringPublish.push(files.get(record));
+                if (!elevated && fixture.resumeInterrupted) throw Object.assign(new Error("fixture: a worker parou"), { code: WINDOWS_COMMAND_INTERRUPTED });
                 if (elevated ? fixture.publishFails : fixture.resumeFails) throw new Error("fixture: comando falhou");
                 return "";
             });
@@ -166,6 +169,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
                 serviceScript: () => "configure",
                 elevatedPowerShellArgs: () => ["elevated"],
                 runWindowsCommand: shell,
+                WINDOWS_COMMAND_INTERRUPTED,
                 logError: (error: Error) => error.message,
             };
             vm.runInNewContext(javascript, sandbox);
@@ -188,6 +192,8 @@ describe("início automático com serviço existente ou ainda não preparado", (
             { name: "configura quando o serviço ainda não está preparado", options: { preferExisting: true }, record: "mesmo", resumeFails: true, resume: true, publish: true, after: "mesmo" },
             { name: "retomada estrita retoma o perfil já publicado", options: { resumeExisting: true }, record: "mesmo", resume: true, publish: false, after: "mesmo" },
             { name: "mantém retomada estrita sem reconfiguração", options: { resumeExisting: true }, record: "mesmo", resumeFails: true, resume: true, publish: false, rejects: true, after: "mesmo" },
+            // Sem resposta da worker, a retomada pode ter iniciado o serviço: publicar pediria outro UAC.
+            { name: "retomada sem resposta da worker não publica de novo", options: { preferExisting: true }, record: "mesmo", resumeInterrupted: true, resume: true, publish: false, rejects: true, after: "mesmo" },
             // Perfil diferente do publicado ou sem registro: publica com elevação, sem tentar retomar.
             { name: "publica de novo um perfil diferente do publicado", options: { preferExisting: true }, record: "outro", resume: false, publish: true, after: "mesmo" },
             { name: "publica e registra o perfil quando não há registro (primeiro uso ou migração)", options: { preferExisting: true }, record: "nenhum", resume: false, publish: true, after: "mesmo" },
@@ -198,8 +204,8 @@ describe("início automático com serviço existente ou ainda não preparado", (
             { name: "publicação que falha não registra o perfil que tentou publicar", options: {}, record: "mesmo", publishFails: true, resume: false, publish: true, rejects: true, after: "nenhum" },
         ];
 
-        it.each(casos.map(caso => [caso.name, caso] as const))("%s", async (_name, { options, record: before, resumeFails, publishFails, resume, publish, rejects, after }) => {
-            const run = harness({ record: before, resumeFails, publishFails });
+        it.each(casos.map(caso => [caso.name, caso] as const))("%s", async (_name, { options, record: before, resumeFails, resumeInterrupted, publishFails, resume, publish, rejects, after }) => {
+            const run = harness({ record: before, resumeFails, resumeInterrupted, publishFails });
             const operation = run.start(options);
             if (rejects) await expect(operation).rejects.toThrow("Não foi possível configurar/iniciar");
             else await expect(operation).resolves.toMatchObject({ executable: "fixture.exe", serviceReused: !publish });
@@ -313,6 +319,29 @@ describe("permissão de controle do serviço da live", () => {
             else expect(written.map(line => aces(line.slice("SDSET ".length))), name).toEqual([aces(expected)]);
         }
     }, 120_000);
+
+    it.each([
+        ["preparar", (log: () => void) => ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", log), "não consegui preparar o controle automático do túnel"],
+        ["revogar", (log: () => void) => revokeStreamTunnelControl(log, PROTECTED_CONFIG), "não consegui revogar o controle automático do túnel"],
+    ] as const)("ao %s o controle, script sem resposta da worker não abre o UAC", async (_name, operation, message) => {
+        const worker = vi.mocked(runWireSockCommandOutsideMainThread);
+        const original = worker.getMockImplementation()!;
+        // A worker recebe o script sem elevação e para sem responder. O Start-Process -Verb RunAs, se
+        // chegasse a ela, daria certo.
+        worker.mockClear();
+        worker.mockImplementation(async (file, args, timeoutMs) => args.includes("-EncodedCommand")
+            ? { ran: false, reason: "interrupted" }
+            : original(file, args, timeoutMs));
+        try {
+            const log = vi.fn();
+            expect(await operation(log)).toBe(false);
+            expect(worker.mock.calls.map(([file, args]) => `${file} ${args[0]}`)).toEqual(["whoami.exe /user", "powershell.exe -NoProfile"]);
+            expect(worker.mock.calls.some(([, args]) => args.some(arg => arg.includes("-Verb RunAs")))).toBe(false);
+            expect(log).toHaveBeenCalledWith("warn", message, { erro: expect.stringContaining("EWORKERINTERRUPTED") });
+        } finally {
+            worker.mockImplementation(original);
+        }
+    });
 
     it("revogação sem identidade do usuário não edita a DACL", async () => {
         vi.mocked(execFileSync).mockReturnValue('"fixture","S-1-5-18"' as never);

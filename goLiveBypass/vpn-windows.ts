@@ -21,7 +21,7 @@ import {
     type WireGuardConfigValidation,
 } from "./vpn-types";
 import { parseWireSockSnapshot, type WireSockSnapshot } from "./vpn-snapshot";
-import { runWireSockCommandOutsideMainThread, runWireSockSnapshotOutsideMainThread, type WireSockCommandFailure } from "./vpn-snapshot-worker";
+import { runWireSockCommandOutsideMainThread, runWireSockSnapshotOutsideMainThread, type WireSockCommandFailure, type WireSockSnapshotRun } from "./vpn-snapshot-worker";
 
 // 3.8.2.1 corrige o checksum TCP de fragmentos IPv4 recebidos (wiresock/WireSockUI#168);
 // também é o mínimo aceito, então uma instalação anterior é trocada pelo instalador fixado.
@@ -293,27 +293,19 @@ function readWireSockSnapshot(names: readonly string[]): WireSockSnapshot | null
     }
 }
 
-function readWireSockSnapshotInProcessAsync(script: string, names: readonly string[]): Promise<WireSockSnapshot | null> {
-    const { promise, resolve } = Promise.withResolvers<WireSockSnapshot | null>();
+/**
+ * A leitura do status dentro do processo, quando a worker não a roda ou foi encerrada pelo vigia.
+ * Vai pelo mesmo caminho dos comandos, com a entrada fechada e o prazo de reserva: um PowerShell que
+ * nem o timeout encerra não segura a fila do controlador, e a leitura volta desconhecida.
+ */
+async function readWireSockSnapshotInProcessAsync(script: string, names: readonly string[], timeoutMs = 8000): Promise<WireSockSnapshot | null> {
+    const run = await runWindowsCommandInProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], timeoutMs);
+    if (!run.ran || run.error || !run.stdout) return null;
     try {
-        execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-            encoding: "utf8", windowsHide: true, timeout: 8000,
-        }, (error, stdout) => {
-            if (error || !stdout) {
-                resolve(null);
-                return;
-            }
-            try {
-                const output = String(stdout).trim();
-                resolve(output ? parseWireSockSnapshot(output, names) : null);
-            } catch {
-                resolve(null);
-            }
-        });
+        return parseWireSockSnapshot(run.stdout, names);
     } catch {
-        resolve(null);
+        return null;
     }
-    return promise;
 }
 async function assertPluginServiceSlot(configPath: string): Promise<void> {
     const inspection = await inspectWireSockAsync(configPath);
@@ -562,16 +554,31 @@ function scanWireSockCandidates(env: NodeJS.ProcessEnv = process.env): WireSockC
     });
 }
 
-async function scanWireSockCandidatesAsync(): Promise<WireSockCandidate[]> {
+async function scanWireSockCandidatesAsync(log: WireSockLogger): Promise<WireSockCandidate[]> {
     const candidates: WireSockCandidate[] = [];
     for (const pair of candidatePairs()) {
         try {
             const files = [pair.executable, pair.booster].map(quotePowerShell).join(",");
             const script = `$ErrorActionPreference='Stop'; $files=@(${files}); @($files | ForEach-Object { (Get-Item -LiteralPath $_ -ErrorAction Stop).VersionInfo.FileVersion }) | ConvertTo-Json -Compress`;
-            const versions = JSON.parse(await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 5_000));
+            // Só leitura: se a worker parar no meio, a consulta roda de novo no processo. O prazo cobre
+            // um PowerShell frio, que pode passar de 5 s, e com o SDK validado a varredura não se repete
+            // enquanto os arquivos não mudam.
+            const versions = JSON.parse(await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 15_000, { readOnly: true }));
             if (Array.isArray(versions) && versions.length === 2 && versions.every(version => typeof version === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(version)))
                 candidates.push({ ...pair, executableVersion: versions[0], boosterVersion: versions[1] });
-        } catch { }
+        } catch (error) {
+            // Só uma resposta do PowerShell descarta o par: um código de saída, como o de arquivo
+            // ausente, ou uma versão ilegível. Código em texto é falta de resposta (timeout, PowerShell
+            // que nem abriu), e seguir sem o par levaria a baixar o instalador e reinstalar um WireSock
+            // que funciona. O código vai para o log, e a mensagem, que chega ao painel e ao aviso da
+            // live, fica em texto simples.
+            const code = (error as { code?: unknown } | null)?.code;
+            if (typeof code !== "string") continue;
+            log("warn", "não consegui conferir a versão do WireSock instalado", { codigo: code, erro: logError(error) });
+            throw new Error(code === "ETIMEDOUT"
+                ? "Não consegui conferir o WireSock instalado porque o Windows demorou a responder. Nada foi reinstalado. Tente de novo."
+                : "Não consegui conferir o WireSock instalado. Nada foi reinstalado. Tente de novo.");
+        }
     }
     return candidates;
 }
@@ -1112,7 +1119,7 @@ async function ensureWireSockInstalledOnce(log: WireSockLogger): Promise<string>
     }
     validatedSdk = null;
     const stamps = new Map(candidatePairs().map(pair => [pair.executable, wireSockCandidateStamp(pair)]));
-    const candidates = await scanWireSockCandidatesAsync();
+    const candidates = await scanWireSockCandidatesAsync(log);
     const existing = selectWireSockCandidate(candidates);
     if (existing) {
         const stamp = wireSockCandidateStamp(existing);
@@ -1325,7 +1332,7 @@ try {
 export async function ensureStreamTunnelControl(configPath: string, log: WireSockLogger): Promise<boolean> {
     if (!isWindows()) return false;
     try {
-        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000);
+        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000, { readOnly: true });
         const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
         if (!sid) throw new Error("Não consegui identificar o usuário Windows para controlar o túnel.");
         // Consulta, início e parada; não concede alteração de configuração nem de ACL.
@@ -1361,7 +1368,7 @@ try {
 export async function revokeStreamTunnelControl(log: WireSockLogger, configPath = streamTunnelServiceConfigPath()): Promise<boolean> {
     if (!isWindows()) return true;
     try {
-        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000);
+        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000, { readOnly: true });
         const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
         if (!sid) throw new Error("Não consegui identificar o usuário Windows para revogar o controle do túnel.");
         // RemoveAccess tira só os bits de consulta, início e parada da ACE do usuário, também
@@ -1536,7 +1543,9 @@ export async function startWireSockService(
                     const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
                     if (snapshot) resumedInspection = inspectWireSock(target, undefined, snapshot);
                 } catch (error) {
-                    if (options.resumeExisting) throw error;
+                    // Sem resposta da worker, a retomada pode já ter iniciado o serviço: publicar de novo
+                    // pediria outro UAC e reiniciaria o serviço.
+                    if (options.resumeExisting || (error as { code?: unknown } | null)?.code === WINDOWS_COMMAND_INTERRUPTED) throw error;
                 }
             } else {
                 if (options.resumeExisting) throw new Error("O perfil do serviço WireSock mudou; ative a VPN novamente pelo painel");
@@ -1624,9 +1633,68 @@ function windowsCommandError(file: string, args: readonly string[], failure: Wir
     return Object.assign(error, { stderr: `${label} ${detail}` });
 }
 
-async function runWindowsCommand(file: string, args: string[], timeoutMs: number): Promise<string> {
-    const result = await runWireSockCommandOutsideMainThread(file, args, timeoutMs);
-    if (!result.ran) throw new Error("Não foi possível executar o controle WireSock fora do processo principal.");
+/**
+ * Código do erro de um comando do WireSock que a worker recebeu e não respondeu: ela parou pelo
+ * vigia, por erro ou no encerramento do plugin, e o comando pode já ter rodado. Não é resposta do
+ * comando, e quem chama não o repete nem pede o UAC por causa dele.
+ */
+export const WINDOWS_COMMAND_INTERRUPTED = "EWORKERINTERRUPTED";
+
+/**
+ * O comando dentro do processo, quando a worker não o roda: o mesmo arquivo e os mesmos argumentos,
+ * com execFile assíncrono e nunca execFileSync. Criar o processo volta a custar a thread principal,
+ * mas a espera, inclusive por um UAC aberto, não. A resposta tem a forma da que a worker devolve.
+ */
+function runWindowsCommandInProcess(file: string, args: string[], timeoutMs: number): Promise<WireSockSnapshotRun> {
+    const { promise, resolve } = Promise.withResolvers<WireSockSnapshotRun>();
+    let settled = false;
+    const settle = (run: WireSockSnapshotRun) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(backstop);
+        resolve(run);
+    };
+    // O callback do execFile só vem quando o processo sai. Um processo que nem o timeout encerra
+    // seguraria para sempre a fila do controlador: com a mesma folga do vigia da worker, o comando
+    // vira timeout e o processo fica para trás.
+    const backstop = setTimeout(() => settle({
+        ran: true, stdout: null, error: { message: `execFile ${file} ETIMEDOUT (o processo não saiu depois do timeout)`, code: "ETIMEDOUT" },
+    }), timeoutMs + 2_000);
+    try {
+        const child = execFile(file, args, { encoding: "utf8", windowsHide: true, timeout: timeoutMs }, (error, stdout, stderr) => {
+            if (!error) {
+                settle({ ran: true, stdout: String(stdout ?? "").trim() || null });
+                return;
+            }
+            // Como na worker: o fim do stderr vai à parte, e a mensagem do Node fica sem ele, só com o
+            // comando. O processo encerrado pelo timeout vira ETIMEDOUT, como no execFileSync dela.
+            const text = String(stderr ?? "");
+            const timedOut = error.killed === true;
+            let message = String(error.message);
+            if (message.endsWith(`\n${text}`)) message = message.slice(0, -(text.length + 1));
+            if (timedOut) message = `execFile ${file} ETIMEDOUT`;
+            const tail = text.trim().slice(-16_000);
+            settle({ ran: true, stdout: null, error: { message, code: timedOut ? "ETIMEDOUT" : error.code ?? undefined, ...(tail ? { stderr: tail } : {}) } });
+        });
+        // A worker roda o comando com o stdin fechado: aqui também nada fica esperando entrada.
+        child.stdin?.end();
+    } catch (error) {
+        const failure = error as { message?: unknown; code?: unknown } | null;
+        const code = typeof failure?.code === "string" || typeof failure?.code === "number" ? failure.code : undefined;
+        settle({ ran: true, stdout: null, error: { message: String(failure?.message ?? error), code } });
+    }
+    return promise;
+}
+
+async function runWindowsCommand(file: string, args: string[], timeoutMs: number, options: { readOnly?: boolean } = {}): Promise<string> {
+    let result = await runWireSockCommandOutsideMainThread(file, args, timeoutMs);
+    // A worker não recebeu o comando (sem worker_threads neste ambiente, ou o envio falhou): ele roda
+    // aqui. Uma leitura, como o whoami e a versão do SDK, também roda aqui, uma vez, quando a worker
+    // para sem responder: repetir uma consulta não muda nada no Windows.
+    if (!result.ran && (result.reason === "unavailable" || options.readOnly)) result = await runWindowsCommandInProcess(file, args, timeoutMs);
+    // Um comando que muda o Windows e ficou sem resposta não se repete: ele pode já ter parado o
+    // serviço ou aberto o UAC.
+    if (!result.ran) throw Object.assign(new Error(`A worker do AST parou antes de responder ao comando do WireSock (${WINDOWS_COMMAND_INTERRUPTED}).`), { code: WINDOWS_COMMAND_INTERRUPTED });
     if (result.error) throw windowsCommandError(file, args, result.error);
     return result.stdout ?? "";
 }
@@ -1635,7 +1703,10 @@ async function runAsAdministratorAsync(file: string, args: string[], log: WireSo
     try {
         await runWindowsCommand(file, args, 30_000);
         return true;
-    } catch {
+    } catch (unelevated) {
+        // Sem resposta da worker, não se sabe se o comando rodou nem se falharia: o UAC só vem depois de
+        // uma resposta dele. Quem chama registra o erro.
+        if ((unelevated as { code?: unknown } | null)?.code === WINDOWS_COMMAND_INTERRUPTED) throw unelevated;
         try {
             const argumentList = args.map(arg => quotePowerShell(arg)).join(",");
             const script = `$p=Start-Process -FilePath ${quotePowerShell(file)} -ArgumentList @(${argumentList}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode`;
