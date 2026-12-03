@@ -115,11 +115,12 @@ describe("início automático com serviço existente ou ainda não preparado", (
          * simulados. O comando "elevated" é a publicação pelo script elevado; o resto, a retomada.
          * A retomada devolve a leitura do estado feita no mesmo script: `resumeRead` "vazia" é a
          * leitura que falhou depois do Start-Service, e "incompleta", a que veio sem estado definido.
-         * As inspeções seguintes dão `inspections` na ordem, e a última se repete.
+         * As inspeções seguintes dão `inspections` na ordem, e a última se repete. A checagem do slot
+         * antes da publicação só roda de verdade com `slotCheck`, e então usa a primeira inspeção.
          */
         function harness(fixture: {
             record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean;
-            resumeRead?: "vazia" | "incompleta"; inspections?: WireSockInspection[];
+            resumeRead?: "vazia" | "incompleta"; inspections?: WireSockInspection[]; slotCheck?: boolean;
         }) {
             const files = new Map<string, string>();
             if (fixture.record !== "nenhum") files.set(record, records[fixture.record]);
@@ -156,6 +157,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
             const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
             const names = ["startWireSockService", "readPublishedServiceProfile", "writePublishedServiceProfile", "inspectWireSockUntilReliableAsync"];
+            if (fixture.slotCheck) names.push("assertPluginServiceSlot");
             const javascript = ts.transpileModule(source.statements
                 .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
                 .map(node => node.getText(source))
@@ -173,7 +175,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
                 inspectWireSockAsync: inspectAsync,
                 wait: async () => {},
                 WIRESOCK_INSPECTION_RETRIES: 6,
-                assertPluginServiceSlot: vi.fn(),
+                ...fixture.slotCheck ? {} : { assertPluginServiceSlot: vi.fn() },
                 ensureWireSockInstalled: async () => "fixture.exe",
                 streamTunnelServiceConfigPath: () => PROTECTED_CONFIG,
                 sanitizeWireGuardConfig: () => profile,
@@ -279,6 +281,37 @@ describe("início automático com serviço existente ou ainda não preparado", (
             // A inspeção que repete leituras incompletas, até o limite dela.
             expect(run.inspectAsync).toHaveBeenCalledTimes(6);
             expect(run.log).toHaveBeenCalledWith("error", "WireSock não confirmou o perfil próprio após a ativação", { motivo: "fixture: estado desconhecido" });
+        });
+
+        // As mensagens da checagem do slot dizem ao usuário o que fazer. Dentro do catch da
+        // ativação, elas viravam o aviso genérico de permissão de administrador.
+        const occupied = { reliable: true, active: true, owned: false, origin: "external", reason: "fixture: WireSock externo" } as WireSockInspection;
+        it.each([
+            ["outro perfil no serviço depois de uma retomada que falhou", { preferExisting: true }, "mesmo", true, occupied, "O serviço WireSock já está registrado com outro perfil"],
+            ["outro perfil no serviço na ativação pelo painel", {}, "mesmo", false, occupied, "O serviço WireSock já está registrado com outro perfil"],
+            ["estado desconhecido antes de publicar um perfil novo", { preferExisting: true }, "outro", false, unknown, "Não foi possível confirmar o estado do serviço WireSock"],
+        ] as const)("%s chega ao usuário, sem publicar", async (_name, options, before, resume, slot, message) => {
+            const run = harness({ record: before, resumeFails: true, inspections: [slot], slotCheck: true });
+            await expect(run.start(options)).rejects.toThrow(message);
+            expect(run.resumes()).toBe(resume ? 1 : 0);
+            expect(run.publishes()).toBe(0);
+            // A checagem vem antes de mexer no registro, e só ela inspeciona.
+            expect(run.files.get(record)).toBe(records[before]);
+            expect(run.inspectAsync).toHaveBeenCalledTimes(1);
+            // O motivo da retomada que falhou fica no log, porque o aviso leva o da checagem.
+            if (resume) expect(run.log).toHaveBeenCalledWith("info", "retomada do serviço WireSock falhou; publicando com elevação", { erro: "fixture: comando falhou" });
+        });
+
+        it("retomada e publicação que falham levam os dois motivos ao log e a mensagem genérica ao usuário", async () => {
+            const run = harness({ record: "mesmo", resumeFails: true, publishFails: true });
+            await expect(run.start({ preferExisting: true })).rejects.toThrow("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
+            expect(run.resumes()).toBe(1);
+            expect(run.publishes()).toBe(1);
+            expect(run.files.has(record)).toBe(false);
+            expect(run.log.mock.calls).toEqual([
+                ["info", "retomada do serviço WireSock falhou; publicando com elevação", { erro: "fixture: comando falhou" }],
+                ["error", "falha ao iniciar o serviço WireSock", { erro: "fixture: comando falhou" }],
+            ]);
         });
     });
 });

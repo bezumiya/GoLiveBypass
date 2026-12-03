@@ -1543,6 +1543,13 @@ export async function startWireSockService(
 
     let resumed = false;
     let resumedInspection: WireSockInspection | null = null;
+    // A retomada que falha sem passar à publicação e a publicação que falha dão a mensagem
+    // genérica, com o motivo no log.
+    const startFailure = (error: unknown): Error => {
+        try { fs.rmSync(staging, { force: true }); } catch {}
+        log("error", "falha ao iniciar o serviço WireSock", { erro: logError(error) });
+        return new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
+    };
     try {
         if (options.resumeExisting || options.preferExisting) {
             // A retomada não vê a cópia protegida: só vale para o perfil que o script elevado
@@ -1560,6 +1567,7 @@ export async function startWireSockService(
                     // Sem resposta da worker, a retomada pode já ter iniciado o serviço: publicar de novo
                     // pediria outro UAC e reiniciaria o serviço.
                     if (options.resumeExisting || (error as { code?: unknown } | null)?.code === WINDOWS_COMMAND_INTERRUPTED) throw error;
+                    log("info", "retomada do serviço WireSock falhou; publicando com elevação", { erro: logError(error) });
                 }
             } else {
                 if (options.resumeExisting) throw new Error("O perfil do serviço WireSock mudou; ative a VPN novamente pelo painel");
@@ -1568,19 +1576,23 @@ export async function startWireSockService(
                 });
             }
         }
-        if (!resumed) {
-            // A retomada valida o comando exato do serviço; reconfigurá-lo exige uma inspeção nova.
-            await assertPluginServiceSlot(configPath);
+    } catch (error) {
+        throw startFailure(error);
+    }
+    if (!resumed) {
+        // A retomada valida o comando exato do serviço; reconfigurá-lo exige uma inspeção nova. Ela
+        // fica fora do catch da publicação: as mensagens dela, de outro perfil no serviço ou de estado
+        // desconhecido, já dizem ao usuário o que fazer, e a mensagem genérica as escondia.
+        await assertPluginServiceSlot(configPath);
+        try {
             // O script pode falhar depois de já ter trocado a cópia protegida: o registro antigo sai
             // antes, e o novo só entra depois de o script terminar com sucesso.
             writePublishedServiceProfile(publishedRecord, null, log);
             await runWindowsCommand("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, serviceTarget, target, digest)), 120_000);
             writePublishedServiceProfile(publishedRecord, digest, log);
+        } catch (error) {
+            throw startFailure(error);
         }
-    } catch (error) {
-        try { fs.rmSync(staging, { force: true }); } catch {}
-        log("error", "falha ao iniciar o serviço WireSock", { erro: logError(error) });
-        throw new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
     }
 
     // Depois da retomada, o serviço já foi iniciado sem UAC. Sem a leitura do próprio script, ou com
