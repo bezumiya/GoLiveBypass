@@ -27,9 +27,10 @@ test("desativar o plugin não solicita relaunch automático", () => {
     // não consegue voltar à rede host sozinho. A asserção antiga exigia o literal
     // `shutdown(false)` e ficou obsoleta quando o argumento virou a condição de plataforma --
     // ela falhava sem que o comportamento tivesse mudado.
-    assert.match(shutdown, /controller\.shutdown\(process\.platform === "linux"\)/);
+    // O segundo argumento leva o `releaseControl` do stop do plugin e não muda o relaunch.
+    assert.match(shutdown, /controller\.shutdown\(process\.platform === "linux", \{ releaseControl \}\)/);
     assert.match(shutdown, /controller\.cancelProtonLogin\(\)/);
-    assert.doesNotMatch(shutdown, /controller\.shutdown\(true\)/);
+    assert.doesNotMatch(shutdown, /controller\.shutdown\(true\b/);
     assert.match(restart, /controller\.restartDiscord\(\)/);
 });
 

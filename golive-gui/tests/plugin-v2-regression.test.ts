@@ -328,6 +328,8 @@ describe("recuperação segura para inspeção WireSock desconhecida", () => {
     beforeEach(() => {
         restoreHost = forcePluginHost("win32");
         vi.mocked(execFileSync).mockReset();
+        // Restaurar rede também revoga a permissão do AST, que pode vir de uma sessão anterior.
+        vi.spyOn(windows, "revokeStreamTunnelControl").mockResolvedValue(true);
     });
 
     afterEach(() => {

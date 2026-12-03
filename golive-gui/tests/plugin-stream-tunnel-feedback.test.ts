@@ -8,8 +8,11 @@ import { StreamTunnelSessions, StreamTunnelStops } from "../../goLiveBypass/stre
 
 const source = ts.createSourceFile("index.tsx", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
-    && ["showStreamTunnelFeedback", "requestStreamWithTunnel", "pollStreamTunnel"].includes(node.name?.text ?? ""));
-const javascript = ts.transpileModule(functions.map(node => node.getText(source)).join("\n"), {
+    && ["showStreamTunnelFeedback", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch"].includes(node.name?.text ?? ""));
+// O estado da revogação vem da fonte, com o valor inicial dela, e não do fixture.
+const state = source.statements.filter(node => ts.isVariableStatement(node)
+    && node.declarationList.declarations.some(declaration => declaration.name.getText(source) === "streamTunnelControlReleased"));
+const javascript = ts.transpileModule([...state, ...functions].map(node => node.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -27,7 +30,6 @@ function fixture() {
         },
         pluginLifecycleGeneration: 1,
         streamTunnelFeedbackRevision: 0,
-        streamTunnelControlReleased: false,
         streamTunnelToastTimes: new Map<string, number>(),
         streamTunnelSessions: new StreamTunnelSessions(),
         streamTunnelStops: new StreamTunnelStops(),
@@ -41,11 +43,24 @@ function fixture() {
         showToast: vi.fn(),
         record: vi.fn(),
         recordRendererError: vi.fn(),
+        // O início da observação, com o estado dela, sem os timers e a sondagem da live.
+        streamClaimTimer: null,
+        streamTunnelTimer: null,
+        streamClaimState: null,
+        streamClaimStatus: "idle",
+        streamClaimProbeFailed: false,
+        lastStreamObservationKey: null,
+        lastStreamObservation: null,
+        lastSelectedStreamRegion: null,
+        initialStreamClaimState: () => ({}),
+        pollStreamClaim: () => {},
+        setInterval: () => 1,
     };
     vm.runInNewContext(javascript, sandbox);
     return sandbox as typeof sandbox & {
         requestStreamWithTunnel: (key: string, send: () => void) => void;
         pollStreamTunnel: () => void;
+        startStreamClaimWatch: () => void;
     };
 }
 
@@ -133,12 +148,45 @@ describe("feedback das etapas do AST", () => {
         expect(app.showToast.mock.calls[0][1]).toBe("failure");
     });
 
-    it("revoga o controle do serviço uma vez ao desmarcar a opção", async () => {
+    // Só a troca da opção de ligada para desligada é ação do usuário. Desligada desde o início do
+    // plugin, ela não revoga a permissão nem pede UAC sozinha.
+    it("não revoga na primeira leitura depois do início com a opção já desmarcada", async () => {
         const app = fixture();
         app.settings.store.automaticStreamTunnel = false;
         app.pollStreamTunnel();
         app.pollStreamTunnel();
         await flush();
+        expect(app.Native.releaseStreamTunnelControl).not.toHaveBeenCalled();
+        expect(app.recordRendererError).not.toHaveBeenCalled();
+    });
+
+    it("revoga o controle do serviço uma vez a cada troca da opção de ligada para desligada", async () => {
+        const app = fixture();
+        const poll = (automatic: boolean) => {
+            app.settings.store.automaticStreamTunnel = automatic;
+            app.pollStreamTunnel();
+        };
+        poll(false);
+        poll(true);
+        poll(false);
+        poll(false);
+        await flush();
         expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledOnce();
+        poll(true);
+        poll(false);
+        await flush();
+        expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledTimes(2);
+        expect(app.recordRendererError).not.toHaveBeenCalled();
+    });
+
+    it("volta a não revogar na primeira leitura a cada início do plugin", async () => {
+        const app = fixture();
+        app.pollStreamTunnel();
+        // O plugin parado e iniciado de novo, agora com a opção desmarcada.
+        app.startStreamClaimWatch();
+        app.settings.store.automaticStreamTunnel = false;
+        app.pollStreamTunnel();
+        await flush();
+        expect(app.Native.releaseStreamTunnelControl).not.toHaveBeenCalled();
     });
 });

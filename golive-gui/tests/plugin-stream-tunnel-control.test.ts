@@ -25,7 +25,7 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
 });
 
 import { runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
-import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, STREAM_TUNNEL_REVOKE_DENIED_EXIT, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
 const PROTECTED_CONFIG = String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`;
@@ -46,14 +46,14 @@ function aces(dacl: string): string[] {
 /**
  * Roda o script de revogação com Get-CimInstance e sc.exe trocados por funções: o serviço usa o
  * perfil protegido, o sdshow devolve a DACL do fixture e o sdset só escreve no stdout a DACL que
- * gravaria. Nenhum serviço é consultado nem alterado. As saídas são conferidas só em trechos
- * ASCII, que não dependem da página de código do console.
+ * gravaria e sai com `sdsetExit`. Nenhum serviço é consultado nem alterado. As saídas são
+ * conferidas só em trechos ASCII, que não dependem da página de código do console.
  */
-async function runRevokeScript(script: string, dacl: string) {
+async function runRevokeScript(script: string, dacl: string, sdsetExit = 0) {
     const { spawnSync } = await vi.importActual<typeof import("child_process")>("child_process");
     const command = `"C:\\Program Files\\WireSock Secure Connect\\sdk\\wiresock-client.exe" service -config "${PROTECTED_CONFIG}" -log-level info -network-lock disabled`;
     const fixture = `function Get-CimInstance { [PSCustomObject]@{ PathName='${command}' } }
-function sc.exe { $global:LASTEXITCODE=0; if($args[0] -eq 'sdshow'){ ''; '${dacl}' } elseif($args[0] -eq 'sdset'){ [Console]::Out.WriteLine('SDSET ' + $args[2]) } else { $global:LASTEXITCODE=1 } }
+function sc.exe { $global:LASTEXITCODE=0; if($args[0] -eq 'sdshow'){ ''; '${dacl}' } elseif($args[0] -eq 'sdset'){ [Console]::Out.WriteLine('SDSET ' + $args[2]); $global:LASTEXITCODE=${sdsetExit} } else { $global:LASTEXITCODE=1 } }
 ${script}`;
     return spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(fixture, "utf16le").toString("base64")], {
         encoding: "utf8", windowsHide: true, timeout: 30_000,
@@ -501,6 +501,47 @@ describe("permissão de controle do serviço da live", () => {
         }
     }, 120_000);
 
+    /** O script de revogação que foi para o PowerShell sem elevação. */
+    const revokeScript = () => {
+        const [, args] = vi.mocked(execFileSync).mock.calls.find(([file, args]) => file === "powershell.exe" && args?.[2] === "-EncodedCommand")!;
+        return Buffer.from(args![3] as string, "base64").toString("utf16le");
+    };
+
+    // Sem elevação, o script só sai com o código que leva ao UAC quando o usuário tem a permissão e o
+    // Windows nega o sdset (o sc.exe sai com 5, acesso negado). Sem a permissão, sai com 0 antes do sdset.
+    it("o script de revogação sai com 0 sem a permissão do usuário e com o código do UAC só no sdset negado", async () => {
+        expect(await revokeStreamTunnelControl(vi.fn(), PROTECTED_CONFIG)).toBe(true);
+        const script = revokeScript();
+        const noGrant = script.indexOf("  if(($granted -band $mask) -eq 0){ exit 0 }\n");
+        const sdset = script.indexOf("  & sc.exe sdset $name $updatedSddl\n");
+        expect(noGrant).toBeGreaterThan(0);
+        expect(sdset).toBeGreaterThan(noGrant);
+        expect(script.slice(sdset).split("\n").slice(1, 3)).toEqual([
+            `  if($LASTEXITCODE -eq 5){ exit ${STREAM_TUNNEL_REVOKE_DENIED_EXIT} }`,
+            "  if($LASTEXITCODE -ne 0){ throw 'Não consegui revogar o controle automático do túnel' }",
+        ]);
+        // O código do UAC não se confunde com a saída das outras falhas do script.
+        expect(STREAM_TUNNEL_REVOKE_DENIED_EXIT).not.toBe(0);
+        expect(STREAM_TUNNEL_REVOKE_DENIED_EXIT).not.toBe(1);
+    });
+
+    it.runIf(process.platform === "win32")("no PowerShell, a revogação sai com 0 sem a permissão do usuário e com o código do UAC só no sdset negado", async () => {
+        expect(await revokeStreamTunnelControl(vi.fn(), PROTECTED_CONFIG)).toBe(true);
+        const script = revokeScript();
+        const granted = `${SERVICE_DEFAULT_DACL}(A;;CCLCRPWP;;;S-1-5-21-1-2-3-4)`;
+        const cases: Array<[string, string, number, number, boolean]> = [
+            ["usuário sem a permissão", SERVICE_DEFAULT_DACL, 5, 0, false],
+            ["sdset negado", granted, 5, STREAM_TUNNEL_REVOKE_DENIED_EXIT, true],
+            ["sdset com outra falha", granted, 87, 1, true],
+        ];
+        for (const [name, dacl, sdsetExit, expected, sdsetCalled] of cases) {
+            const result = await runRevokeScript(script, dacl, sdsetExit);
+            expect(result.error, name).toBeUndefined();
+            expect(result.status, `${name}: ${result.stderr}`).toBe(expected);
+            expect(result.stdout.includes("SDSET "), name).toBe(sdsetCalled);
+        }
+    }, 120_000);
+
     it.each([
         ["preparar", (log: () => void) => ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", log), "não consegui preparar o controle automático do túnel", "failed"],
         ["revogar", (log: () => void) => revokeStreamTunnelControl(log, PROTECTED_CONFIG), "não consegui revogar o controle automático do túnel", false],
@@ -525,13 +566,14 @@ describe("permissão de controle do serviço da live", () => {
     });
 
     /**
-     * Sem elevação, o script do controle não consegue editar a DACL do serviço e sai com 1. A
-     * tentativa elevada sai com `exit`, o código do powershell.exe, ou dá certo quando é null.
+     * Sem elevação, o script do controle não consegue editar a DACL do serviço e sai com `denied`: 1
+     * no da permissão e STREAM_TUNNEL_REVOKE_DENIED_EXIT no da revogação. A tentativa elevada sai
+     * com `exit`, o código do powershell.exe, ou dá certo quando é null.
      */
-    function elevationExits(exit: number | null) {
+    function elevationExits(exit: number | null, denied = 1) {
         vi.mocked(execFileSync).mockImplementation(((file: string, args: string[]) => {
             if (file === "whoami.exe") return '"fixture","S-1-5-21-1-2-3-4"';
-            if (file === "powershell.exe" && args[2] === "-EncodedCommand") throw Object.assign(new Error("fixture: sdset negado"), { status: 1 });
+            if (file === "powershell.exe" && args[2] === "-EncodedCommand") throw Object.assign(new Error("fixture: sdset negado"), { status: denied });
             if (file === "powershell.exe" && args[2] === "-Command" && args[3].includes("-Verb RunAs")) {
                 if (exit === null) return "";
                 throw Object.assign(new Error(`fixture: elevação saiu com ${exit}`), { status: exit });
@@ -558,12 +600,12 @@ describe("permissão de controle do serviço da live", () => {
     }
 
     const controlOperations = [
-        ["preparar", (log: () => void) => ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", log), { ok: "ok", declined: "declined", failed: "failed" }],
-        ["revogar", (log: () => void) => revokeStreamTunnelControl(log, PROTECTED_CONFIG), { ok: true, declined: false, failed: false }],
+        ["preparar", (log: () => void) => ensureStreamTunnelControl("C:\\fixture\\wiresock-discord.conf", log), { ok: "ok", declined: "declined", failed: "failed" }, 1],
+        ["revogar", (log: () => void) => revokeStreamTunnelControl(log, PROTECTED_CONFIG), { ok: true, declined: false, failed: false }, STREAM_TUNNEL_REVOKE_DENIED_EXIT],
     ] as const;
 
-    it.each(controlOperations)("ao %s o controle, o UAC recusado não conta como sucesso", async (_name, operation, results) => {
-        elevationExits(1223);
+    it.each(controlOperations)("ao %s o controle, o UAC recusado não conta como sucesso", async (_name, operation, results, denied) => {
+        elevationExits(1223, denied);
         const log = vi.fn();
         expect(await operation(log)).toBe(results.declined);
         expect(log).toHaveBeenCalledWith("warn", "elevação do WireSock recusada no UAC", { codigo: 1223 });
@@ -573,16 +615,16 @@ describe("permissão de controle do serviço da live", () => {
         expectDeclineHandled(commands[0]);
     });
 
-    it.each(controlOperations)("ao %s o controle, a elevação que falha por outro motivo continua falha, com o código no log", async (_name, operation, results) => {
-        elevationExits(1);
+    it.each(controlOperations)("ao %s o controle, a elevação que falha por outro motivo continua falha, com o código no log", async (_name, operation, results, denied) => {
+        elevationExits(1, denied);
         const log = vi.fn();
         expect(await operation(log)).toBe(results.failed);
         expect(log).toHaveBeenCalledWith("warn", "operação elevada do WireSock falhou", { erro: expect.stringContaining("fixture: elevação saiu com 1"), codigo: 1 });
         expect(log).not.toHaveBeenCalledWith("warn", "elevação do WireSock recusada no UAC", expect.anything());
     });
 
-    it.each(controlOperations)("ao %s o controle, a elevação aceita dá certo com o mesmo script", async (_name, operation, results) => {
-        elevationExits(null);
+    it.each(controlOperations)("ao %s o controle, a elevação aceita dá certo com o mesmo script", async (_name, operation, results, denied) => {
+        elevationExits(null, denied);
         const log = vi.fn();
         expect(await operation(log)).toBe(results.ok);
         const commands = elevatedCommands();
@@ -591,6 +633,24 @@ describe("permissão de controle do serviço da live", () => {
         const [, unelevated] = vi.mocked(execFileSync).mock.calls.find(([file, args]) => file === "powershell.exe" && args?.[2] === "-EncodedCommand")!;
         expect(commands[0]).toContain(`-FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${String(unelevated![3])}') `);
         expect(log).not.toHaveBeenCalled();
+    });
+
+    // A revogação sem elevação que falha por outro motivo não mostra que a permissão existe: vai para
+    // o log, sem UAC, e quem chama mantém a permissão marcada para a próxima ação do usuário.
+    it.each([
+        ["o script falha antes do sdset", { status: 1 }],
+        ["o script passa do prazo", { code: "ETIMEDOUT" }],
+    ] as const)("ao revogar o controle, sem UAC quando %s", async (_name, failure) => {
+        vi.mocked(execFileSync).mockImplementation(((file: string, args: string[]) => {
+            if (file === "whoami.exe") return '"fixture","S-1-5-21-1-2-3-4"';
+            if (file === "powershell.exe" && args[2] === "-EncodedCommand") throw Object.assign(new Error("fixture: revogação sem elevação falhou"), failure);
+            // A elevação, se viesse, daria certo.
+            return "";
+        }) as never);
+        const log = vi.fn();
+        expect(await revokeStreamTunnelControl(log, PROTECTED_CONFIG)).toBe(false);
+        expect(elevatedCommands()).toEqual([]);
+        expect(log).toHaveBeenCalledWith("warn", "não consegui revogar o controle automático do túnel", { erro: expect.stringContaining("fixture: revogação sem elevação falhou") });
     });
 
     it("revogação sem identidade do usuário não edita a DACL", async () => {

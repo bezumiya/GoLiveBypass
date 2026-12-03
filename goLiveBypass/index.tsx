@@ -197,7 +197,10 @@ const streamTunnelGateway = new StreamTunnelGateway();
 const streamTunnelStops = new StreamTunnelStops();
 const streamTunnelToastTimes = new Map<string, number>();
 let streamTunnelFeedbackRevision = 0;
-let streamTunnelControlReleased = false;
+// A revogação da permissão do AST já foi pedida para a opção desligada, ou não cabe. Vale true a cada
+// início do plugin: a opção já desligada ao iniciar não revoga nada, e só a troca de ligada para
+// desligada, que é ação do usuário, pede a revogação.
+let streamTunnelControlReleased = true;
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let lastNotifiedPendingVersion: string | null = null;
 let lastNotifiedUpdateErrorKey: string | null = null;
@@ -3001,6 +3004,7 @@ function stopStreamWithTunnel(key: string, send: () => void) {
 
 function startStreamClaimWatch() {
     if (streamClaimTimer !== null) return;
+    streamTunnelControlReleased = true;
     streamClaimState = initialStreamClaimState();
     streamClaimStatus = "idle";
     streamClaimProbeFailed = false;
@@ -3440,7 +3444,8 @@ export default definePlugin({
         stopStreamClaimWatch();
         restoreRegion();
         if (typeof Native?.shutdown === "function") {
-            void Native.shutdown().catch(error => recordRendererError("Failed to reach the desktop process", error));
+            // Desativar o plugin é ação do usuário: além de parar a VPN, revoga a permissão do AST.
+            void Native.shutdown({ releaseControl: true }).catch(error => recordRendererError("Failed to reach the desktop process", error));
         }
     }
 });

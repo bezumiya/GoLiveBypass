@@ -1468,6 +1468,13 @@ try {
     }
 }
 
+/**
+ * Saída do script de revogação quando o usuário tem a permissão do AST no serviço e o Windows nega o
+ * sdset sem elevação (o sc.exe sai com 5, acesso negado). Só ela leva ao UAC: sem a permissão, o
+ * script sai com 0, e outra falha vai para o log sem UAC.
+ */
+export const STREAM_TUNNEL_REVOKE_DENIED_EXIT = 5;
+
 export async function revokeStreamTunnelControl(log: WireSockLogger, configPath = streamTunnelServiceConfigPath()): Promise<boolean> {
     if (!isWindows()) return true;
     try {
@@ -1499,10 +1506,12 @@ try {
   $null=$security.DiscretionaryAcl.RemoveAccess([Security.AccessControl.AccessControlType]::Allow,$sid,$mask,[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None)
   $updatedSddl=$security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
   & sc.exe sdset $name $updatedSddl
+  if($LASTEXITCODE -eq 5){ exit ${STREAM_TUNNEL_REVOKE_DENIED_EXIT} }
   if($LASTEXITCODE -ne 0){ throw 'Não consegui revogar o controle automático do túnel' }
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
-        // O UAC recusado não conta como revogação feita: a permissão continua no serviço.
-        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log) === "ok";
+        // O UAC só vem quando o script, sem elevação, acha a permissão e não consegue tirá-la. O UAC
+        // recusado não conta como revogação feita: a permissão continua no serviço.
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log, { elevateOnExit: STREAM_TUNNEL_REVOKE_DENIED_EXIT }) === "ok";
     } catch (error) {
         log("warn", "não consegui revogar o controle automático do túnel", { erro: logError(error) });
         return false;
@@ -1911,14 +1920,18 @@ function elevationFailure(error: unknown, log: WireSockLogger): "declined" | "fa
     return "failed";
 }
 
-async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger): Promise<WireSockElevationResult> {
+async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger, options: { elevateOnExit?: number } = {}): Promise<WireSockElevationResult> {
     try {
         await runWindowsCommand(file, args, 30_000);
         return "ok";
     } catch (unelevated) {
+        const code = (unelevated as { code?: unknown } | null)?.code;
         // Sem resposta da worker, não se sabe se o comando rodou nem se falharia: o UAC só vem depois de
         // uma resposta dele. Quem chama registra o erro.
-        if ((unelevated as { code?: unknown } | null)?.code === WINDOWS_COMMAND_INTERRUPTED) throw unelevated;
+        if (code === WINDOWS_COMMAND_INTERRUPTED) throw unelevated;
+        // Com `elevateOnExit`, só esse código de saída mostra que falta o administrador. Outra falha
+        // volta a quem chama, também sem UAC.
+        if (options.elevateOnExit !== undefined && code !== options.elevateOnExit) throw unelevated;
         try {
             await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], 30_000);
             return "ok";

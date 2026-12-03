@@ -700,23 +700,134 @@ describe("ciclo automático do túnel Windows", () => {
 
     it("remove a permissão do serviço ao desativar o plugin", async () => {
         vi.mocked(windows.revokeStreamTunnelControl).mockClear();
-        await instance.shutdown(false);
-        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function));
+        await instance.shutdown(false, { releaseControl: true });
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function), windows.streamTunnelServiceConfigPath());
     });
 
-    it("revoga a permissão quando a opção é desmarcada", async () => {
-        await instance.shutdown(false);
-        await instance.prepareStreamTunnel();
+    // Quem revoga ao desmarcar a opção é o renderer, que chama releaseStreamTunnelControl na troca.
+    // Uma live pedida com a opção desmarcada não revoga nem pede UAC.
+    it("revoga a permissão quando a opção é desmarcada, e não na live pedida com ela desmarcada", async () => {
         automaticStreamTunnel = false;
         vi.mocked(windows.revokeStreamTunnelControl).mockClear();
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, suppressed: true });
+        expect(windows.revokeStreamTunnelControl).not.toHaveBeenCalled();
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
         expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function), windows.streamTunnelServiceConfigPath());
+    });
+
+    /** O Discord reaberto: um controlador novo, que não pediu a permissão do AST nesta sessão. */
+    const reopenDiscord = async () => {
+        await instance.shutdown(false);
+        instance = new PluginVpnController({
+            dataDir: root,
+            guiDataDir: path.join(root, "gui"),
+            readSettings: () => ({ mode: "custom", customConfigPath: path.join(root, "source.conf"), automaticStreamTunnel }),
+            isEnabled: () => pluginEnabled,
+            log: vi.fn(),
+            requestRelaunch: relaunch,
+        });
+        await instance.initialize();
+    };
+
+    // As ações do usuário que revogam a permissão do AST. O fechamento do Discord não está entre elas.
+    const releases: Array<[string, (controller: PluginVpnController) => Promise<unknown>]> = [
+        ["desmarcar a opção", controller => controller.releaseStreamTunnelControl()],
+        ["desativar o plugin", controller => controller.shutdown(false, { releaseControl: true })],
+        ["Restaurar rede", controller => controller.restoreNetwork()],
+    ];
+
+    it.each(releases)("%s revoga a permissão deixada por uma sessão anterior, uma vez só", async (_name, release) => {
+        await reopenDiscord();
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear();
+        await release(instance);
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function), windows.streamTunnelServiceConfigPath());
+        // Revogada, a permissão não volta a ser conferida pelas ações seguintes.
+        for (const [, again] of releases) await again(instance);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+    });
+
+    it("Ativar pelo painel não faz esquecer a permissão dada antes, e desmarcar a opção depois a revoga", async () => {
+        await instance.enable();
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear();
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function), windows.streamTunnelServiceConfigPath());
+    });
+
+    it("fechar o Discord não revoga a permissão, nem a pedida nesta sessão nem a de uma sessão anterior", async () => {
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear();
+        await reopenDiscord();
+        await instance.shutdown(false);
+        expect(windows.revokeStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    it("revogação recusada fica no log, e só a próxima ação do usuário tenta de novo", async () => {
+        const log = (instance as unknown as { options: { log: ReturnType<typeof vi.fn> } }).options.log;
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear().mockResolvedValueOnce(false);
+        expect(await instance.releaseStreamTunnelControl()).toBe(false);
+        expect(log).toHaveBeenCalledWith("warn", "a permissão do AST pode continuar no serviço WireSock; a próxima ação do usuário tenta revogar de novo");
+        // Nada tenta de novo sozinho: nem o tempo, nem uma live com a opção desmarcada, nem o fechamento.
+        vi.spyOn(windows, "inspectWireSockAsync").mockImplementation(async () => inspection);
+        await vi.advanceTimersByTimeAsync(60_000);
+        automaticStreamTunnel = false;
+        await instance.prepareStreamTunnel();
+        await instance.shutdown(false);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledTimes(2);
+        // Feita a revogação, a marca sai.
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledTimes(2);
+    });
+
+    it("um novo pedido da permissão, mesmo recusado, volta a marcá-la para a revogação", async () => {
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear();
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockResolvedValueOnce("declined");
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, error: expect.stringContaining("Autorize o controle") });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledTimes(2);
+    });
+
+    // A revogação entra na fila do controlador: não corre ao lado do UAC da permissão, que edita a
+    // mesma DACL, e o controle dado por esse UAC não fica pronto depois dela.
+    it("desmarcar a opção com o UAC da permissão do AST aberto revoga depois da resposta dele", async () => {
+        await instance.shutdown(false);
+        vi.mocked(windows.stopOwnedWireSock).mockClear();
+        let answerUac!: (result: windows.WireSockElevationResult) => void;
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockImplementationOnce(() => new Promise(resolve => { answerUac = resolve; }));
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear();
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(answerUac).toBeTypeOf("function"));
+        automaticStreamTunnel = false;
+        const release = instance.releaseStreamTunnelControl();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(windows.revokeStreamTunnelControl).not.toHaveBeenCalled();
+        answerUac("ok");
+        expect(await prepare).toMatchObject({ success: true });
+        expect(await release).toBe(true);
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        const [granted] = vi.mocked(windows.ensureStreamTunnelControl).mock.invocationCallOrder;
+        const [revoked] = vi.mocked(windows.revokeStreamTunnelControl).mock.invocationCallOrder;
+        expect(granted).toBeLessThan(revoked);
+        // Com a opção marcada de novo, a pausa seguinte não usa a permissão revogada.
+        automaticStreamTunnel = true;
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, suppressed: true });
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
     });
 
     // A revogação pede UAC e tira o início/parada que o sc stop usa sem elevação: feita antes da
     // parada, a parada pedia outro UAC.
     const endings: Array<[string, (controller: PluginVpnController) => Promise<unknown>]> = [
-        ["desativar o plugin", controller => controller.shutdown(false)],
+        ["desativar o plugin", controller => controller.shutdown(false, { releaseControl: true })],
         ["Restaurar rede", controller => controller.restoreNetwork()],
     ];
 
@@ -737,7 +848,7 @@ describe("ciclo automático do túnel Windows", () => {
         // O resultado é o da parada, mesmo com a revogação falhando.
         expect(await operation).toMatchObject({ success: true, state: "inactive" });
         expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
-        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function));
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function), windows.streamTunnelServiceConfigPath());
     });
 
     it.each(endings)("%s revoga mesmo se a parada lançar, sem esconder o erro", async (_name, end) => {
@@ -746,6 +857,7 @@ describe("ciclo automático do túnel Windows", () => {
         await expect(end(instance)).rejects.toThrow("fixture: parada lançou");
         expect(windows.stopOwnedWireSock).toHaveBeenCalledOnce();
         expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledWith(expect.any(Function), windows.streamTunnelServiceConfigPath());
         const [stopped] = vi.mocked(windows.stopOwnedWireSock).mock.invocationCallOrder;
         const [revoked] = vi.mocked(windows.revokeStreamTunnelControl).mock.invocationCallOrder;
         expect(stopped).toBeLessThan(revoked);
@@ -783,7 +895,7 @@ describe("ciclo automático do túnel Windows", () => {
     // silêncio, sem o resultado da etapa.
     const cancels: Array<[string, (controller: PluginVpnController) => Promise<unknown>]> = [
         ["Restaurar rede", controller => controller.restoreNetwork()],
-        ["desativar o plugin", controller => controller.shutdown(false)],
+        ["desativar o plugin", controller => controller.shutdown(false, { releaseControl: true })],
         ["o plugin desligado", async () => { pluginEnabled = false; }],
     ];
 
@@ -791,16 +903,23 @@ describe("ciclo automático do túnel Windows", () => {
     // o aviso da permissão.
     const uacAnswers = cancels.flatMap(([name, cancel]) => (["ok", "declined"] as const).map(answer => [name, answer, cancel] as const));
 
-    it.each(uacAnswers)("%s com o UAC da permissão do AST aberto e a resposta %s descarta a live em silêncio e não marca o controle como pronto", async (_name, answer, cancel) => {
+    it.each(uacAnswers)("%s com o UAC da permissão do AST aberto e a resposta %s descarta a live em silêncio e não marca o controle como pronto", async (name, answer, cancel) => {
         await instance.shutdown(false);
         let answerUac!: (result: windows.WireSockElevationResult) => void;
         vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockImplementationOnce(() => new Promise(resolve => { answerUac = resolve; }));
         const prepare = instance.prepareStreamTunnel();
         await vi.waitFor(() => expect(answerUac).toBeTypeOf("function"));
+        vi.mocked(windows.revokeStreamTunnelControl).mockClear();
         const cancelled = cancel(instance);
+        // A revogação espera a resposta do UAC: a permissão aceita nele também sai.
+        await vi.advanceTimersByTimeAsync(10);
+        expect(windows.revokeStreamTunnelControl).not.toHaveBeenCalled();
         answerUac(answer);
         expect(await prepare).toEqual({ success: false, state: "active", suppressed: true });
         await cancelled;
+        // Restaurar rede e a desativação do plugin revogam depois da resposta. O plugin desligado sem
+        // reiniciar não passa por aqui: quem pede a revogação nesse caso é o renderer.
+        expect(windows.revokeStreamTunnelControl).toHaveBeenCalledTimes(name === "o plugin desligado" ? 0 : 1);
         pluginEnabled = true;
         // A live seguinte confere a permissão de novo.
         expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });

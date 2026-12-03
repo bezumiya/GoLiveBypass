@@ -394,6 +394,12 @@ export class PluginVpnController {
     private streamTunnelStartId = 0;
     private streamTunnelControlReady = false;
     /**
+     * A permissão do AST pode estar no serviço WireSock, dada nesta sessão ou numa anterior, que este
+     * processo não vê. Começa marcada, volta a ser marcada a cada pedido da permissão e só sai com uma
+     * revogação feita.
+     */
+    private streamTunnelControlMayExist = true;
+    /**
      * O túnel pode ter sido (re)iniciado depois da última preparação bem-sucedida do AST: o gateway
      * do Discord ainda está na conexão aberta antes dele e precisa ser retomado antes do pedido da live.
      */
@@ -827,8 +833,10 @@ export class PluginVpnController {
     public prepareStreamTunnel(): Promise<VpnOperationResult> {
         if (!isSupportedWindowsArchitecture(process.platform, process.arch))
             return Promise.resolve({ success: true, state: this.state, suppressed: true });
+        // Com a opção desmarcada, a live segue sem o AST. A revogação não vem daqui, só de ação do
+        // usuário: desmarcar a opção, desativar o plugin ou Restaurar rede.
         if (!this.settings().automaticStreamTunnel)
-            return this.releaseStreamTunnelControl().then(() => ({ success: true, state: this.state, suppressed: true }));
+            return Promise.resolve({ success: true, state: this.state, suppressed: true });
         if (this.optimization || this.routeSelection || this.protonLogin)
             return Promise.resolve({ success: false, state: this.state, error: "Aguarde a operação VPN atual terminar antes de iniciar a live." });
         const revision = this.streamTunnelRevision;
@@ -858,6 +866,8 @@ export class PluginVpnController {
                 this.streamTunnelPaused = false;
             }
             if (!this.streamTunnelControlReady) {
+                // Recusado ou sem resposta, o pedido ainda pode ter gravado a permissão.
+                this.streamTunnelControlMayExist = true;
                 const control = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
                 // O UAC da permissão pode ficar aberto por muito tempo. Se a preparação foi cancelada
                 // nesse meio, a resposta dele não envia a live nem marca o controle como pronto, e a
@@ -879,11 +889,30 @@ export class PluginVpnController {
         });
     }
 
-    /** Remove o start/stop persistente do AST do serviço WireSock. */
-    public async releaseStreamTunnelControl(): Promise<boolean> {
-        if (!this.streamTunnelControlReady) return true;
-        this.streamTunnelControlReady = false;
-        return windows.revokeStreamTunnelControl(this.options.log, windows.streamTunnelServiceConfigPath());
+    /**
+     * Remove o start/stop persistente do AST do serviço WireSock. O renderer chama quando o usuário
+     * desmarca a opção. Roda na fila, depois de um pedido da permissão em curso, e revoga também a
+     * permissão de uma sessão anterior.
+     */
+    public releaseStreamTunnelControl(): Promise<boolean> {
+        if (!isSupportedWindowsArchitecture(process.platform, process.arch)) return Promise.resolve(true);
+        return this.serial(async () => {
+            this.streamTunnelControlReady = false;
+            return this.revokeStreamTunnelControlIfGranted();
+        });
+    }
+
+    /**
+     * Revoga a permissão do AST quando ela pode estar no serviço. Só uma revogação feita limpa a
+     * marca. A recusada no UAC ou que falha fica no log, e quem tenta de novo é a próxima ação do
+     * usuário, nunca o plugin sozinho.
+     */
+    private async revokeStreamTunnelControlIfGranted(): Promise<boolean> {
+        if (!this.streamTunnelControlMayExist || !isSupportedWindowsArchitecture(process.platform, process.arch)) return true;
+        const revoked = await windows.revokeStreamTunnelControl(this.options.log, windows.streamTunnelServiceConfigPath());
+        if (revoked) this.streamTunnelControlMayExist = false;
+        else this.options.log("warn", "a permissão do AST pode continuar no serviço WireSock; a próxima ação do usuário tenta revogar de novo");
+        return revoked;
     }
 
     public pauseStreamTunnel(streamKey: unknown): Promise<VpnOperationResult> {
@@ -959,8 +988,11 @@ export class PluginVpnController {
         return this.startInternal(false);
     }
 
-    public shutdown(relaunch = true): Promise<VpnOperationResult> {
-        const controlReady = this.streamTunnelControlReady;
+    /**
+     * Para a VPN. `releaseControl` vem só do stop do plugin: desativar o plugin revoga também a
+     * permissão do AST, e o fechamento do Discord não.
+     */
+    public shutdown(relaunch = true, options: { releaseControl?: boolean } = {}): Promise<VpnOperationResult> {
         this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
@@ -975,13 +1007,12 @@ export class PluginVpnController {
             try {
                 return await this.stopInternal(relaunch);
             } finally {
-                if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+                if (options.releaseControl) await this.revokeStreamTunnelControlIfGranted();
             }
         });
     }
 
     public restoreNetwork(): Promise<VpnOperationResult> {
-        const controlReady = this.streamTunnelControlReady;
         this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
@@ -995,7 +1026,7 @@ export class PluginVpnController {
             try {
                 return await this.stopInternal(isLinux(), { manual: true });
             } finally {
-                if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+                await this.revokeStreamTunnelControlIfGranted();
             }
         });
     }

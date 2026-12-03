@@ -1041,12 +1041,14 @@ export function releaseStreamTunnelControl(_: IpcMainInvokeEvent) {
     return runLogOperation("stream-tunnel-release", () => controller.releaseStreamTunnelControl());
 }
 
-export function shutdown(_: IpcMainInvokeEvent) {
+export function shutdown(_: IpcMainInvokeEvent, options?: unknown) {
     // Desativar o userplugin no Windows não reinicia o Discord para não interromper
     // chamadas em andamento. No Linux, contudo, um processo dentro de netns não consegue
     // voltar à rede host sem relaunch; portanto pedimos relaunch externo apenas no Linux.
+    // O stop do plugin pede `releaseControl`: desativar o plugin também revoga a permissão do AST.
+    const releaseControl = (options as { releaseControl?: unknown } | null | undefined)?.releaseControl === true;
     controller.cancelProtonLogin();
-    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux"))
+    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux", { releaseControl }))
         .finally(disposeWireSockSnapshotWorker);
 }
 
@@ -2881,6 +2883,9 @@ app.on("before-quit", event => {
     // (restore.catch(log).finally(app.quit)): o que falhou fica no log e o boot seguinte
     // adota owner.lock + WireSock para concluir a restauracao. Continuar vivo nao restaura
     // nada -- so esconde o erro e deixa o usuario sem conseguir fechar nem reabrir.
+    //
+    // O fechamento nao revoga a permissao do AST: a revogacao fica para a acao do usuario
+    // (desmarcar a opcao, desativar o plugin ou Restaurar rede), e o UAC dela seguraria o fechamento.
     void runLogOperation("vpn-shutdown", () => controller.shutdown(false))
         .then(result => {
             if (!result.success)

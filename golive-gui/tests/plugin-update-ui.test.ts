@@ -73,7 +73,8 @@ describe("preferências e painel do updater do plugin", () => {
     expect(start).not.toContain("Native.enable()");
     expect(source).toContain("stopStreamClaimWatch()");
     expect(source).toMatch(/typeof Native\?\.shutdown === "function"/);
-    expect(source).toContain("Native.shutdown()");
+    // Desativar o plugin também revoga a permissão do AST.
+    expect(blockBetween("    stop() {", "\n});")).toContain("Native.shutdown({ releaseControl: true })");
     expect(update).not.toContain("shutdown");
   });
 
