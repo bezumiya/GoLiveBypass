@@ -197,10 +197,15 @@ const streamTunnelGateway = new StreamTunnelGateway();
 const streamTunnelStops = new StreamTunnelStops();
 const streamTunnelToastTimes = new Map<string, number>();
 let streamTunnelFeedbackRevision = 0;
-// A revogação da permissão do AST já foi pedida para a opção desligada, ou não cabe. Vale true a cada
-// início do plugin: a opção já desligada ao iniciar não revoga nada, e só a troca de ligada para
-// desligada, que é ação do usuário, pede a revogação.
+// A revogação da permissão do AST já foi pedida para a opção desmarcada, ou não cabe, e o mesmo para o
+// plugin desativado sem reiniciar o Discord. Valem true a cada início do plugin: a opção ou o plugin já
+// desligado ao iniciar não revoga nada. Só a troca de ligado para desligado, que é ação do usuário, pede
+// a revogação, uma vez para cada um dos dois, e assim tenta de novo uma revogação recusada antes.
 let streamTunnelControlReleased = true;
+let streamTunnelPluginReleased = true;
+// Uma preparação que o processo principal descartou pode ter ligado o túnel, e ele guarda a retomada do
+// gateway para a próxima live do AST. A live que sai sem passar por ele faz essa retomada antes.
+let streamTunnelReconnectOwed = false;
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let lastNotifiedPendingVersion: string | null = null;
 let lastNotifiedUpdateErrorKey: string | null = null;
@@ -2893,21 +2898,41 @@ function showStreamTunnelFeedback(text: string, kind: PluginToastKind = "message
     showToast(text, kind, { duration: kind === "message" ? 8_000 : 5_000 });
 }
 
+/**
+ * O Vencord e o Equicord não param um plugin com patches quando ele é desativado nas configurações:
+ * só marcam `enabled` e pedem o reinício do Discord. Até lá os patches seguem passando as lives pelo
+ * AST, que confere a mesma marca que o processo principal lê. Ela fica fora das opções do plugin,
+ * daí o Reflect.get.
+ */
+function pluginEnabled(): boolean {
+    return Reflect.get(settings.store, "enabled") === true;
+}
+
+// O AST só segura os pedidos de live no desktop Windows, com o plugin ativado e a opção marcada.
+function streamTunnelActive(): boolean {
+    return !IS_WEB && navigator.platform.startsWith("Win") && pluginEnabled()
+        && settings.store.automaticStreamTunnel !== false && typeof Native?.prepareStreamTunnel === "function";
+}
+
 function pollStreamTunnel() {
     try {
-        if (settings.store.automaticStreamTunnel === false) {
+        const enabled = pluginEnabled();
+        const automatic = settings.store.automaticStreamTunnel !== false;
+        // A troca de ligado para desligado, da opção ou do plugin desativado sem reiniciar, revoga a
+        // permissão do AST. As duas na mesma leitura revogam uma vez só.
+        const release = (!automatic && !streamTunnelControlReleased) || (!enabled && !streamTunnelPluginReleased);
+        streamTunnelControlReleased = !automatic;
+        streamTunnelPluginReleased = !enabled;
+        if (release && typeof Native?.releaseStreamTunnelControl === "function") {
+            void Native.releaseStreamTunnelControl().catch(error => {
+                recordRendererError("Falha ao revogar o controle do túnel da live", error);
+            });
+        }
+        // O plugin desativado sem reiniciar conta como a opção desmarcada: não pede pausa.
+        if (!enabled || !automatic) {
             streamTunnelSessions.resetObservation();
-            if (!streamTunnelControlReleased) {
-                streamTunnelControlReleased = true;
-                if (typeof Native?.releaseStreamTunnelControl === "function") {
-                    void Native.releaseStreamTunnelControl().catch(error => {
-                        recordRendererError("Falha ao revogar o controle do túnel da live", error);
-                    });
-                }
-            }
             return;
         }
-        streamTunnelControlReleased = false;
         if (typeof Native?.pauseStreamTunnel !== "function") {
             streamTunnelSessions.resetObservation();
             return;
@@ -2944,9 +2969,38 @@ function pollStreamTunnel() {
     }
 }
 
+/**
+ * Espera a sessão do gateway antes de uma live que sai sem a preparação do AST. A retomada que uma
+ * preparação descartada deixou pendente vem antes, uma vez, porque o pedido pela conexão aberta antes do
+ * túnel pode dar o erro 2001. Uma espera já em curso, de um clique anterior por exemplo, também vale.
+ */
+async function awaitGatewayWithoutTunnel(): Promise<void> {
+    const reconnect = streamTunnelReconnectOwed;
+    streamTunnelReconnectOwed = false;
+    if (!reconnect && !streamTunnelGateway.isPreparing()) return;
+    record(`stream.gateway | aguardando sessão do Discord sem o AST | tunnel_started=${reconnect}`);
+    await streamTunnelGateway.prepare(GatewayConnectionStore.getSocket(), FluxDispatcher, reconnect);
+    record("stream.gateway | sessão confirmada; liberando pedido da live");
+}
+
+// Sem o AST, com o plugin desativado sem reiniciar ou a opção desmarcada, a live sai na hora. Com a
+// retomada do gateway pendente ou em curso, ela espera numa sessão do AST, que o encerramento cancela.
+function sendStreamWithoutTunnel(key: string, send: () => void) {
+    if (!streamTunnelReconnectOwed && !streamTunnelGateway.isPreparing()) return send();
+    const generation = pluginLifecycleGeneration;
+    void streamTunnelSessions.start(key, async () => {
+        await awaitGatewayWithoutTunnel();
+        return { success: true };
+    }, send).catch(error => {
+        if (generation !== pluginLifecycleGeneration) return;
+        recordRendererError("Falha ao aguardar o gateway antes da live", error);
+        showToast("O Discord não confirmou a reconexão antes da live. Tente de novo.", "failure");
+    });
+}
+
 function requestStreamWithTunnel(key: string, send: () => void) {
     streamTunnelStops.confirm(key);
-    if (IS_WEB || !navigator.platform.startsWith("Win") || settings.store.automaticStreamTunnel === false || typeof Native?.prepareStreamTunnel !== "function") return send();
+    if (!streamTunnelActive()) return sendStreamWithoutTunnel(key, send);
     const generation = pluginLifecycleGeneration;
     let prepared = false;
     void streamTunnelSessions.start(key, async () => {
@@ -2955,7 +3009,10 @@ function requestStreamWithTunnel(key: string, send: () => void) {
         showStreamTunnelFeedback(key === "own"
             ? "AST: preparando a VPN para iniciar sua live..."
             : "AST: preparando a VPN para assistir à live...");
-        const result = await Native.prepareStreamTunnel();
+        // streamTunnelActive() já conferiu o prepareStreamTunnel da bridge.
+        const result = await Native!.prepareStreamTunnel();
+        // O processo principal só entrega a retomada pendente do gateway com a live preparada por ele.
+        streamTunnelReconnectOwed = !result.success || result.suppressed === true;
         if (!result.success || result.suppressed || generation !== pluginLifecycleGeneration) return result;
         record(`stream.gateway | aguardando sessão do Discord | tunnel_started=${result.tunnelStarted === true}`);
         await streamTunnelGateway.prepare(GatewayConnectionStore.getSocket(), FluxDispatcher, result.tunnelStarted === true);
@@ -2969,6 +3026,8 @@ function requestStreamWithTunnel(key: string, send: () => void) {
         }
         showToast(result.error || "Não consegui preparar o túnel para a live.", "failure");
     }).catch(error => {
+        // Sem a resposta do processo principal, o túnel pode ter ligado sem a retomada do gateway.
+        streamTunnelReconnectOwed = true;
         if (generation !== pluginLifecycleGeneration) return;
         recordRendererError("Falha ao preparar o túnel da live", error);
         showToast("Não consegui preparar o túnel para a live. Confira o painel VPN.", "failure");
@@ -2984,7 +3043,7 @@ function stopStreamTunnelSession(event: { streamKey?: string }) {
 }
 
 function stopStreamWithTunnel(key: string, send: () => void) {
-    if (IS_WEB || !navigator.platform.startsWith("Win") || settings.store.automaticStreamTunnel === false || typeof Native?.prepareStreamTunnel !== "function") {
+    if (!streamTunnelActive()) {
         const { connectionState } = GatewayConnectionStore.getSocket();
         if (connectionState === "SESSION_ESTABLISHED" || connectionState === "RESUMING") send();
         return;
@@ -3005,6 +3064,7 @@ function stopStreamWithTunnel(key: string, send: () => void) {
 function startStreamClaimWatch() {
     if (streamClaimTimer !== null) return;
     streamTunnelControlReleased = true;
+    streamTunnelPluginReleased = true;
     streamClaimState = initialStreamClaimState();
     streamClaimStatus = "idle";
     streamClaimProbeFailed = false;
@@ -3444,7 +3504,8 @@ export default definePlugin({
         stopStreamClaimWatch();
         restoreRegion();
         if (typeof Native?.shutdown === "function") {
-            // Desativar o plugin é ação do usuário: além de parar a VPN, revoga a permissão do AST.
+            // Parar o plugin é ação do usuário: além de parar a VPN, revoga a permissão do AST. Ao desativar
+            // um plugin com patches, o Vencord e o Equicord não chamam este stop, e o pollStreamTunnel revoga.
             void Native.shutdown({ releaseControl: true }).catch(error => recordRendererError("Failed to reach the desktop process", error));
         }
     }

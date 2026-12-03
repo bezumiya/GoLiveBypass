@@ -891,8 +891,9 @@ export class PluginVpnController {
 
     /**
      * Remove o start/stop persistente do AST do serviço WireSock. O renderer chama quando o usuário
-     * desmarca a opção. Roda na fila, depois de um pedido da permissão em curso, e revoga também a
-     * permissão de uma sessão anterior.
+     * desmarca a opção ou desativa o plugin nas configurações, sem parar a VPN: com ela ativa, a parada
+     * seguinte, no reinício do Discord ou em Restaurar rede, volta a pedir o UAC. Roda na fila, depois
+     * de um pedido da permissão em curso, e revoga também a permissão de uma sessão anterior.
      */
     public releaseStreamTunnelControl(): Promise<boolean> {
         if (!isSupportedWindowsArchitecture(process.platform, process.arch)) return Promise.resolve(true);
@@ -989,8 +990,10 @@ export class PluginVpnController {
     }
 
     /**
-     * Para a VPN. `releaseControl` vem só do stop do plugin: desativar o plugin revoga também a
-     * permissão do AST, e o fechamento do Discord não.
+     * Para a VPN. `releaseControl` vem só do stop do plugin e revoga também a permissão do AST, depois
+     * da parada. O Vencord e o Equicord não chamam esse stop ao desativar um plugin com patches, e a
+     * desativação nas configurações revoga pelo renderer, sem parar a VPN. O fechamento do Discord não
+     * revoga.
      */
     public shutdown(relaunch = true, options: { releaseControl?: boolean } = {}): Promise<VpnOperationResult> {
         this.cancelStreamTunnel();

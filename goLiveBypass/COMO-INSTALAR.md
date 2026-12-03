@@ -75,6 +75,9 @@ o plugin ou usar **Restaurar rede**, o plugin revoga a permissão de iniciar/par
 serviço WireSock que havia sido concedida ao usuário, também numa sessão anterior do
 Discord, e a próxima preparação pede de novo as autorizações do Windows, como no
 primeiro uso. Fechar o Discord não revoga a permissão.
+Desativar o plugin nas configurações revoga a permissão sem desligar a VPN do
+plugin, e a parada dela, no reinício do Discord ou em **Restaurar rede**, volta a
+pedir o UAC.
 O perfil que o serviço lê fica em `%ProgramData%\GoLiveBypass`, com
 acesso restrito a administradores e SYSTEM, e é reconfigurado no primeiro uso desta
 versão. Quando o perfil muda, com o Discord atualizado, outra rota, um perfil novo ou

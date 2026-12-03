@@ -1045,7 +1045,8 @@ export function shutdown(_: IpcMainInvokeEvent, options?: unknown) {
     // Desativar o userplugin no Windows não reinicia o Discord para não interromper
     // chamadas em andamento. No Linux, contudo, um processo dentro de netns não consegue
     // voltar à rede host sem relaunch; portanto pedimos relaunch externo apenas no Linux.
-    // O stop do plugin pede `releaseControl`: desativar o plugin também revoga a permissão do AST.
+    // O stop do plugin pede `releaseControl` e revoga a permissão do AST depois da parada. Desativado
+    // nas configurações, sem esse stop, o plugin revoga pelo renderer, sem parar a VPN.
     const releaseControl = (options as { releaseControl?: unknown } | null | undefined)?.releaseControl === true;
     controller.cancelProtonLogin();
     return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux", { releaseControl }))

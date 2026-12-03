@@ -8,11 +8,16 @@ import { StreamTunnelSessions, StreamTunnelStops } from "../../goLiveBypass/stre
 
 const source = ts.createSourceFile("index.tsx", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
-    && ["showStreamTunnelFeedback", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch"].includes(node.name?.text ?? ""));
+    && ["showStreamTunnelFeedback", "pluginEnabled", "streamTunnelActive", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch",
+        "streamTunnelSessionKey", "stopStreamTunnelSession", "stopStreamWithTunnel"].includes(node.name?.text ?? ""));
 // O estado da revogação vem da fonte, com o valor inicial dela, e não do fixture.
 const state = source.statements.filter(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(declaration => declaration.name.getText(source) === "streamTunnelControlReleased"));
-const javascript = ts.transpileModule([...state, ...functions].map(node => node.getText(source)).join("\n"), {
+// O mesmo para o plugin desativado e a retomada pendente do gateway, com os envios sem o AST.
+const withoutTunnel = source.statements.filter(node => (ts.isVariableStatement(node)
+    && node.declarationList.declarations.some(declaration => ["streamTunnelPluginReleased", "streamTunnelReconnectOwed"].includes(declaration.name.getText(source))))
+    || (ts.isFunctionDeclaration(node) && ["awaitGatewayWithoutTunnel", "sendStreamWithoutTunnel"].includes(node.name?.text ?? "")));
+const javascript = ts.transpileModule([...state, ...withoutTunnel, ...functions].map(node => node.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -22,7 +27,8 @@ function fixture() {
         Date,
         IS_WEB: false,
         navigator: { platform: "Win32" },
-        settings: { store: { automaticStreamTunnel: true } },
+        // `enabled` é a marca do plugin ativado nas configurações do Vencord e do Equicord.
+        settings: { store: { automaticStreamTunnel: true, enabled: true } },
         Native: {
             prepareStreamTunnel: vi.fn(async () => ({ success: true, state: "active", tunnelStarted: true })),
             pauseStreamTunnel: vi.fn(async () => ({ success: true, state: "inactive", suppressed: false })),
@@ -34,7 +40,7 @@ function fixture() {
         streamTunnelSessions: new StreamTunnelSessions(),
         streamTunnelStops: new StreamTunnelStops(),
         streamTunnelGateway: { prepare: vi.fn(async () => {}), isPreparing: () => false },
-        GatewayConnectionStore: { getSocket: () => ({}) },
+        GatewayConnectionStore: { getSocket: () => ({ connectionState: "SESSION_ESTABLISHED" }) },
         FluxDispatcher: {},
         ApplicationStreamingStore: {},
         StreamRTCConnectionStore: {},
@@ -59,6 +65,7 @@ function fixture() {
     vm.runInNewContext(javascript, sandbox);
     return sandbox as typeof sandbox & {
         requestStreamWithTunnel: (key: string, send: () => void) => void;
+        stopStreamWithTunnel: (key: string, send: () => void) => void;
         pollStreamTunnel: () => void;
         startStreamClaimWatch: () => void;
     };
@@ -103,10 +110,16 @@ describe("feedback das etapas do AST", () => {
         expect(send).not.toHaveBeenCalled();
     });
 
-    it.each(["disabled", "linux"])("não mostra feedback de AST no caminho %s", async mode => {
+    it.each(["disabled", "linux", "plugin-off"])("não mostra feedback de AST no caminho %s", async mode => {
         const app = fixture();
         if (mode === "disabled") app.settings.store.automaticStreamTunnel = false;
-        else app.navigator.platform = "Linux x86_64";
+        else if (mode === "linux") app.navigator.platform = "Linux x86_64";
+        else {
+            // Desativado nas configurações sem reiniciar o Discord, o plugin segue com os patches, e o
+            // processo principal descarta a preparação com o plugin desativado.
+            app.settings.store.enabled = false;
+            app.Native.prepareStreamTunnel.mockResolvedValue({ success: false, state: "inactive", suppressed: true } as never);
+        }
         const send = vi.fn();
         app.requestStreamWithTunnel("own", send);
         await flush();
@@ -188,5 +201,140 @@ describe("feedback das etapas do AST", () => {
         app.pollStreamTunnel();
         await flush();
         expect(app.Native.releaseStreamTunnelControl).not.toHaveBeenCalled();
+    });
+});
+
+// O Vencord e o Equicord não chamam o stop de um plugin com patches desativado nas configurações: só
+// trocam `enabled` e pedem o reinício do Discord. Até lá os patches e a observação da live seguem
+// rodando, e o plugin desativado conta como o AST desligado.
+describe("plugin desativado sem reiniciar o Discord", () => {
+    it("descarta em silêncio a live que o AST já preparava, e o clique seguinte sai sem o AST depois de retomar o gateway", async () => {
+        const app = fixture();
+        let finish!: (value: { success: boolean; state: string; suppressed: boolean }) => void;
+        // Depois de desativado, o processo principal descarta toda preparação.
+        app.Native.prepareStreamTunnel
+            .mockResolvedValue({ success: false, state: "active", suppressed: true } as never)
+            .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+        const first = vi.fn();
+        app.requestStreamWithTunnel("own", first);
+        app.settings.store.enabled = false;
+        finish({ success: false, state: "active", suppressed: true });
+        await flush();
+        expect(first).not.toHaveBeenCalled();
+        // Só o aviso da preparação, dado antes de desativar.
+        expect(app.showToast).toHaveBeenCalledOnce();
+        // A preparação descartada pode ter ligado o túnel, e o processo principal guarda a retomada do
+        // gateway para a próxima live do AST. O clique seguinte, que não passa por ele, a faz antes.
+        const second = vi.fn();
+        app.requestStreamWithTunnel("own", second);
+        await flush();
+        expect(second).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledWith(expect.anything(), app.FluxDispatcher, true);
+        expect(app.streamTunnelGateway.prepare.mock.invocationCallOrder[0]).toBeLessThan(second.mock.invocationCallOrder[0]);
+        expect(app.Native.prepareStreamTunnel).toHaveBeenCalledOnce();
+        expect(app.showToast).toHaveBeenCalledOnce();
+        // A retomada vem uma vez: o clique depois dela sai na hora.
+        const third = vi.fn();
+        app.requestStreamWithTunnel("guild:1:2:4", third);
+        expect(third).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledOnce();
+    });
+
+    it("espera a retomada do gateway em curso, e o encerramento nesse meio descarta a live", async () => {
+        const app = fixture();
+        app.settings.store.enabled = false;
+        let preparing = true;
+        let ready!: () => void;
+        app.streamTunnelGateway.isPreparing = () => preparing;
+        app.streamTunnelGateway.prepare.mockImplementation(() => new Promise<void>(resolve => {
+            ready = () => {
+                preparing = false;
+                resolve();
+            };
+        }));
+        const first = vi.fn();
+        app.requestStreamWithTunnel("own", first);
+        expect(first).not.toHaveBeenCalled();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledWith(expect.anything(), app.FluxDispatcher, false);
+        // O STREAM_STOP da própria live chega antes da sessão do gateway.
+        app.stopStreamTunnelSession({ streamKey: "guild:1:2:3" });
+        ready();
+        await flush();
+        expect(first).not.toHaveBeenCalled();
+        // Sem espera em curso, a live seguinte sai na hora.
+        const second = vi.fn();
+        app.requestStreamWithTunnel("own", second);
+        expect(second).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledOnce();
+        expect(app.showToast).not.toHaveBeenCalled();
+    });
+
+    it("encerra a live pela guarda original do Discord, sem esperar o gateway nem a confirmação", () => {
+        const app = fixture();
+        app.settings.store.enabled = false;
+        const request = vi.spyOn(app.streamTunnelStops, "request");
+        const send = vi.fn();
+        app.stopStreamWithTunnel("guild:1:2:3", send);
+        expect(send).toHaveBeenCalledOnce();
+        expect(request).not.toHaveBeenCalled();
+    });
+
+    it("não pede a pausa do túnel e revoga a permissão do AST uma vez", async () => {
+        const app = fixture();
+        app.pollStreamTunnel();
+        vi.spyOn(app.streamTunnelSessions, "observe").mockReturnValue("guild:1:2:3");
+        app.settings.store.enabled = false;
+        app.pollStreamTunnel();
+        app.pollStreamTunnel();
+        await flush();
+        expect(app.Native.pauseStreamTunnel).not.toHaveBeenCalled();
+        expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(app.recordRendererError).not.toHaveBeenCalled();
+    });
+
+    // Como a opção já desmarcada no início do plugin, o plugin já desativado na primeira leitura não é
+    // uma troca feita pelo usuário.
+    it("já desativado na primeira leitura, não pede a pausa nem revoga", async () => {
+        const app = fixture();
+        app.settings.store.enabled = false;
+        vi.spyOn(app.streamTunnelSessions, "observe").mockReturnValue("guild:1:2:3");
+        app.pollStreamTunnel();
+        app.pollStreamTunnel();
+        await flush();
+        expect(app.Native.pauseStreamTunnel).not.toHaveBeenCalled();
+        expect(app.Native.releaseStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    // Cada troca é uma ação do usuário, e a revogação recusada antes só volta numa delas.
+    it("revoga a cada troca de ligado para desligado, da opção ou do plugin, e uma vez só com as duas juntas", async () => {
+        const app = fixture();
+        const poll = (automatic: boolean, enabled: boolean) => {
+            app.settings.store.automaticStreamTunnel = automatic;
+            app.settings.store.enabled = enabled;
+            app.pollStreamTunnel();
+        };
+        // A revogação da opção desmarcada é recusada no UAC.
+        app.Native.releaseStreamTunnelControl.mockResolvedValueOnce(false);
+        poll(true, true);
+        poll(false, true);
+        await flush();
+        expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledOnce();
+        // Desativar o plugin com a opção já desmarcada revoga de novo. Marcar a opção com o plugin
+        // desativado não revoga.
+        poll(false, false);
+        poll(true, false);
+        await flush();
+        expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledTimes(2);
+        poll(true, true);
+        poll(false, false);
+        poll(false, false);
+        await flush();
+        expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledTimes(3);
+        poll(true, true);
+        poll(true, false);
+        await flush();
+        expect(app.Native.releaseStreamTunnelControl).toHaveBeenCalledTimes(4);
+        expect(app.recordRendererError).not.toHaveBeenCalled();
     });
 });
