@@ -3038,6 +3038,15 @@ function streamTunnelSessionKey(key: string): string {
     return key.split(":").at(-1) === UserStore.getCurrentUser()?.id ? "own" : key;
 }
 
+// O Discord pode pedir para assistir à própria live, com a chave real dela. Esse pedido acompanha o
+// STREAM_CREATE, como sem o AST: sai logo depois dele quando o AST ainda o prepara, ou na hora, e é
+// descartado junto com ele. Não ganha preparação nem sessão própria, porque o encerramento e a pausa
+// tratam essa live como "own".
+function watchStreamWithTunnel(key: string, send: () => void) {
+    if (streamTunnelSessionKey(key) !== "own") return requestStreamWithTunnel(key, send);
+    streamTunnelSessions.follow("own", send, error => recordRendererError("Falha ao assistir à própria live", error));
+}
+
 // A chave do Discord vai junto: a sessão da própria live é "own", e a pausa do túnel depois dela pede
 // a chave real.
 function stopStreamTunnelSession(event: { streamKey?: string }): StreamTunnelStopStatus {
@@ -3375,9 +3384,7 @@ export default definePlugin({
         return requestStreamWithTunnel("own", send);
     },
 
-    watchStreamWithTunnel(key: string, send: () => void) {
-        return requestStreamWithTunnel(key, send);
-    },
+    watchStreamWithTunnel,
 
     stopStreamWithTunnel,
 

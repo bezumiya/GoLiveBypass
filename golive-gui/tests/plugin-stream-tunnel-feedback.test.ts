@@ -9,7 +9,7 @@ import { StreamTunnelSessions, StreamTunnelStops } from "../../goLiveBypass/stre
 const source = ts.createSourceFile("index.tsx", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
     && ["showStreamTunnelFeedback", "pluginEnabled", "streamTunnelActive", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch",
-        "streamTunnelSessionKey", "stopStreamTunnelSession", "sendStreamDelete", "stopStreamWithTunnel"].includes(node.name?.text ?? ""));
+        "streamTunnelSessionKey", "watchStreamWithTunnel", "stopStreamTunnelSession", "sendStreamDelete", "stopStreamWithTunnel"].includes(node.name?.text ?? ""));
 // O estado da revogação vem da fonte, com o valor inicial dela, e não do fixture.
 const state = source.statements.filter(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(declaration => declaration.name.getText(source) === "streamTunnelControlReleased"));
@@ -65,6 +65,7 @@ function fixture() {
     vm.runInNewContext(javascript, sandbox);
     return sandbox as typeof sandbox & {
         requestStreamWithTunnel: (key: string, send: () => void) => void;
+        watchStreamWithTunnel: (key: string, send: () => void) => void;
         stopStreamWithTunnel: (key: string, send: () => void) => void;
         stopStreamTunnelSession: (event: { streamKey?: string }) => unknown;
         pollStreamTunnel: () => void;
@@ -449,5 +450,76 @@ describe("pausa do túnel depois da própria live que não saiu", () => {
         } finally {
             now.mockRestore();
         }
+    });
+});
+
+// O Discord pode pedir para assistir à própria live, com a chave real dela. A sessão da própria live é
+// "own", e esse pedido acompanha o STREAM_CREATE, sem preparação nem sessão própria.
+describe("assistir à própria live", () => {
+    const KEY = "guild:1:2:3";
+    const FRIEND = "guild:1:2:4";
+
+    it("sai logo depois do STREAM_CREATE, sem outra preparação, e a live assistida depois do fim dela ainda pausa o túnel", async () => {
+        const app = fixture();
+        let finish!: (value: { success: boolean; state: string; tunnelStarted: boolean }) => void;
+        app.Native.prepareStreamTunnel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+        const sent: string[] = [];
+        app.requestStreamWithTunnel("own", () => sent.push("create"));
+        app.watchStreamWithTunnel(KEY, () => sent.push("watch-own"));
+        expect(sent).toEqual([]);
+        finish({ success: true, state: "active", tunnelStarted: true });
+        await flush();
+        expect(sent).toEqual(["create", "watch-own"]);
+        // Com o pedido da própria live enviado, sai na hora.
+        app.watchStreamWithTunnel(KEY, () => sent.push("watch-own-again"));
+        expect(sent).toEqual(["create", "watch-own", "watch-own-again"]);
+        expect(app.Native.prepareStreamTunnel).toHaveBeenCalledOnce();
+        expect(app.showToast.mock.calls.map(([text]) => text)).toEqual([
+            "AST: preparando a VPN para iniciar sua live...",
+            "AST: conectando a live. Aguarde...",
+        ]);
+        // A própria live termina, e a live de uma amiga, já conectada, leva à pausa um segundo depois.
+        app.stopStreamTunnelSession({ streamKey: KEY });
+        const watchFriend = vi.fn();
+        app.watchStreamWithTunnel(FRIEND, watchFriend);
+        await flush();
+        expect(watchFriend).toHaveBeenCalledOnce();
+        expect(app.Native.prepareStreamTunnel).toHaveBeenCalledTimes(2);
+        app.readStore = ((_store: unknown, method: string) => ({
+            known: true,
+            value: method === "getCurrentUserActiveStream" ? null : { [FRIEND]: { state: "RTC_CONNECTED" } },
+        })) as unknown as typeof app.readStore;
+        const now = vi.spyOn(Date, "now");
+        try {
+            now.mockReturnValue(20_000);
+            app.pollStreamTunnel();
+            now.mockReturnValue(20_999);
+            app.pollStreamTunnel();
+            expect(app.Native.pauseStreamTunnel).not.toHaveBeenCalled();
+            now.mockReturnValue(21_000);
+            app.pollStreamTunnel();
+            expect(app.Native.pauseStreamTunnel).toHaveBeenCalledOnce();
+            expect(app.Native.pauseStreamTunnel).toHaveBeenCalledWith(FRIEND);
+        } finally {
+            now.mockRestore();
+        }
+    });
+
+    it("a falha ao enviar o pedido de assistir fica no log, sem aviso, e a própria live segue enviada", async () => {
+        const app = fixture();
+        let finish!: (value: { success: boolean; state: string; tunnelStarted: boolean }) => void;
+        app.Native.prepareStreamTunnel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+        const create = vi.fn();
+        const error = new Error("fixture");
+        app.requestStreamWithTunnel("own", create);
+        app.watchStreamWithTunnel(KEY, () => { throw error; });
+        finish({ success: true, state: "active", tunnelStarted: true });
+        await flush();
+        expect(create).toHaveBeenCalledOnce();
+        expect(app.recordRendererError).toHaveBeenCalledOnce();
+        expect(app.recordRendererError).toHaveBeenCalledWith(expect.stringContaining("assistir à própria live"), error);
+        expect(app.showToast.mock.calls.filter(([, kind]) => kind === "failure")).toEqual([]);
+        expect(app.showToast).toHaveBeenLastCalledWith("AST: conectando a live. Aguarde...", "message", expect.anything());
+        expect(app.stopStreamTunnelSession({ streamKey: KEY })).toBe("sent");
     });
 });

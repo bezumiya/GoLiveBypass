@@ -360,6 +360,89 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         expect(sessions.observe(null, "3", {}, 7_000)).toBe(KEY);
         expect(sessions.observe(null, "3", {}, 9_000)).toBeNull();
     });
+
+    // O Discord pode pedir para assistir à própria live. Esse pedido acompanha o STREAM_CREATE, como
+    // sem o AST, sem outra preparação.
+    it("assistir à própria live sai na hora sem pedido pendente e logo depois do STREAM_CREATE que ainda espera a preparação", async () => {
+        const sessions = new StreamTunnelSessions();
+        const report = vi.fn();
+        const sent: string[] = [];
+        sessions.follow("own", () => sent.push("watch-before"), report);
+        expect(sent).toEqual(["watch-before"]);
+        let finish!: (result: { success: boolean }) => void;
+        const prepare = vi.fn(() => new Promise<{ success: boolean }>(resolve => { finish = resolve; }));
+        const starting = sessions.start("own", prepare, () => sent.push("create"));
+        sessions.follow("own", () => sent.push("watch"), report);
+        expect(sent).toEqual(["watch-before"]);
+        finish({ success: true });
+        expect(await starting).toMatchObject({ success: true });
+        expect(sent).toEqual(["watch-before", "create", "watch"]);
+        // Com o pedido da própria live já enviado, sai na hora.
+        sessions.follow("own", () => sent.push("watch-after"), report);
+        expect(sent).toEqual(["watch-before", "create", "watch", "watch-after"]);
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(report).not.toHaveBeenCalled();
+        expect(sessions.stop("own", KEY)).toBe("sent");
+    });
+
+    it.each(["cancelada", "com falha", "rejeitada", "descartada ao desativar o plugin"])("assistir à própria live não sai sem o STREAM_CREATE, com a preparação %s", async mode => {
+        const sessions = new StreamTunnelSessions();
+        let finish!: (result: { success: boolean; error?: string }) => void;
+        let fail!: (error: Error) => void;
+        const create = vi.fn();
+        const watch = vi.fn();
+        const starting = sessions.start("own", () => new Promise((resolve, reject) => { finish = resolve; fail = reject; }), create);
+        sessions.follow("own", watch, vi.fn());
+        if (mode === "cancelada") sessions.stop("own", KEY);
+        if (mode === "descartada ao desativar o plugin") sessions.clear();
+        if (mode === "rejeitada") {
+            fail(new Error("fixture"));
+            await expect(starting).rejects.toThrow("fixture");
+        } else {
+            finish(mode === "com falha" ? { success: false, error: "fixture" } : { success: true });
+            expect(await starting).toMatchObject({ success: false });
+        }
+        // A próxima live própria não leva o pedido de assistir descartado.
+        await sessions.start("own", async () => ({ success: true }), create);
+        expect(create).toHaveBeenCalledOnce();
+        expect(watch).not.toHaveBeenCalled();
+    });
+
+    it("o STREAM_CREATE repetido durante a preparação leva junto o pedido de assistir à própria live", async () => {
+        const sessions = new StreamTunnelSessions();
+        const sent: string[] = [];
+        let finishFirst!: (result: { success: boolean }) => void;
+        let finishSecond!: (result: { success: boolean }) => void;
+        const first = sessions.start("own", () => new Promise(resolve => { finishFirst = resolve; }), () => sent.push("create-1"));
+        sessions.follow("own", () => sent.push("watch"), vi.fn());
+        const second = sessions.start("own", () => new Promise(resolve => { finishSecond = resolve; }), () => sent.push("create-2"));
+        finishFirst({ success: true });
+        expect(await first).toMatchObject({ success: false, suppressed: true });
+        expect(sent).toEqual([]);
+        finishSecond({ success: true });
+        expect(await second).toMatchObject({ success: true });
+        expect(sent).toEqual(["create-2", "watch"]);
+    });
+
+    it("a falha ao enviar o pedido de assistir à própria live vai para o log e não desfaz o STREAM_CREATE enviado", async () => {
+        const sessions = new StreamTunnelSessions();
+        const report = vi.fn();
+        const error = new Error("fixture");
+        let finish!: (result: { success: boolean }) => void;
+        const create = vi.fn();
+        const next = vi.fn();
+        const starting = sessions.start("own", () => new Promise(resolve => { finish = resolve; }), create);
+        sessions.follow("own", () => { throw error; }, report);
+        sessions.follow("own", next, report);
+        finish({ success: true });
+        expect(await starting).toMatchObject({ success: true });
+        expect(create).toHaveBeenCalledOnce();
+        expect(report).toHaveBeenCalledOnce();
+        expect(report).toHaveBeenCalledWith(error);
+        // Cada envio adiado tem a própria falha, e a sessão da própria live continua com o pedido enviado.
+        expect(next).toHaveBeenCalledOnce();
+        expect(sessions.stop("own", KEY)).toBe("sent");
+    });
 });
 
 describe("confirmação do gateway antes do pedido da live", () => {

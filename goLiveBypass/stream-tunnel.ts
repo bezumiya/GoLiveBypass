@@ -193,8 +193,14 @@ type StreamTunnelResult = Pick<VpnOperationResult, "success" | "suppressed" | "e
 // O que o stop encontrou: o pedido da live enviado, removido antes do envio ou nenhum pedido.
 export type StreamTunnelStopStatus = "sent" | "unsent" | "none";
 
+interface StreamTunnelRequest {
+    sent: boolean;
+    // Envios que só saem depois deste pedido, como assistir à própria live depois do STREAM_CREATE.
+    followers: Array<() => void>;
+}
+
 export class StreamTunnelSessions {
-    private readonly requests = new Map<string, { sent: boolean }>();
+    private readonly requests = new Map<string, StreamTunnelRequest>();
     // Lives com o pedido removido antes do envio, até um novo pedido da mesma live. A marca responde
     // também à segunda chamada do stop, da guarda do encerramento ou do STREAM_STOP, em qualquer ordem.
     private readonly unsent = new Set<string>();
@@ -204,17 +210,20 @@ export class StreamTunnelSessions {
     private idleKey: string | null = null;
 
     public async start(key: string, prepare: () => Promise<StreamTunnelResult>, send: () => void): Promise<StreamTunnelResult> {
-        if (this.requests.get(key)?.sent) {
+        const previous = this.requests.get(key);
+        if (previous?.sent) {
             send();
             return { success: true };
         }
-        const request = { sent: false };
+        // O pedido repetido substitui o que ainda não saiu e leva junto os envios que esperavam por ele.
+        const request: StreamTunnelRequest = { sent: false, followers: previous?.followers.splice(0) ?? [] };
         this.requests.set(key, request);
         this.unsent.delete(key);
         this.idleKey = null;
         this.resetObservation();
+        let result: StreamTunnelResult;
         try {
-            const result = await prepare();
+            result = await prepare();
             if (this.requests.get(key) !== request) return { success: false, suppressed: true };
             if (!result.success) {
                 this.stop(key);
@@ -222,12 +231,34 @@ export class StreamTunnelSessions {
             }
             request.sent = true;
             send();
-            return result;
         } catch (error) {
             if (this.requests.get(key) !== request) return { success: false, suppressed: true };
             this.stop(key);
             throw error;
         }
+        // Fora do try: o pedido já saiu. Cada envio que o acompanha trata a própria falha, que não o desfaz.
+        for (const follow of request.followers.splice(0)) follow();
+        return result;
+    }
+
+    /**
+     * Envia junto com o pedido `key`: na hora, quando ele já saiu ou não existe, ou logo depois dele,
+     * quando ainda espera a preparação. O envio adiado é descartado com o pedido cancelado ou que falhou,
+     * e a falha dele vai para `report`, porque o pedido que ele acompanha já saiu.
+     */
+    public follow(key: string, send: () => void, report: (error: unknown) => void): void {
+        const request = this.requests.get(key);
+        if (!request || request.sent) {
+            send();
+            return;
+        }
+        request.followers.push(() => {
+            try {
+                send();
+            } catch (error) {
+                report(error);
+            }
+        });
     }
 
     public observe(activeStream: unknown, userId: unknown, connections: unknown, now: number): string | null {
@@ -245,7 +276,7 @@ export class StreamTunnelSessions {
         const connected = samples.length > 0
             && samples.every(sample => sample?.connected)
             && [...this.requests.values()].every(request => request.sent);
-        if (own?.connected && !this.requests.has("own")) this.requests.set("own", { sent: true });
+        if (own?.connected && !this.requests.has("own")) this.requests.set("own", { sent: true, followers: [] });
         return this.observer.observe({ key, connected: connected || idle !== null }, now);
     }
 
