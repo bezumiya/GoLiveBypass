@@ -3038,8 +3038,10 @@ function streamTunnelSessionKey(key: string): string {
     return key.split(":").at(-1) === UserStore.getCurrentUser()?.id ? "own" : key;
 }
 
+// A chave do Discord vai junto: a sessão da própria live é "own", e a pausa do túnel depois dela pede
+// a chave real.
 function stopStreamTunnelSession(event: { streamKey?: string }): StreamTunnelStopStatus {
-    return event.streamKey ? streamTunnelSessions.stop(streamTunnelSessionKey(event.streamKey)) : "none";
+    return event.streamKey ? streamTunnelSessions.stop(streamTunnelSessionKey(event.streamKey), event.streamKey) : "none";
 }
 
 // A guarda original do Discord: o encerramento só sai com a sessão do gateway estabelecida ou

@@ -405,3 +405,49 @@ describe("encerramento de uma live que o AST preparava", () => {
         expect(create).not.toHaveBeenCalled();
     });
 });
+
+// A sessão da própria live é "own", e a pausa do túnel pede a chave real da live. A guarda do
+// encerramento e o STREAM_STOP do plugin trazem essa chave.
+describe("pausa do túnel depois da própria live que não saiu", () => {
+    const KEY = "guild:1:2:3";
+
+    it.each([false, true])("pede a pausa pela chave real, cancelada durante a preparação ou depois do gateway sem confirmação; gateway sem confirmação: %s", async gatewayFails => {
+        const app = fixture();
+        let finish!: (value: { success: boolean; state: string; tunnelStarted: boolean }) => void;
+        app.Native.prepareStreamTunnel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+        if (gatewayFails) app.streamTunnelGateway.prepare.mockRejectedValueOnce(new Error("fixture"));
+        const create = vi.fn();
+        app.requestStreamWithTunnel("own", create);
+        const end = () => {
+            app.stopStreamWithTunnel(KEY, vi.fn());
+            app.stopStreamTunnelSession({ streamKey: KEY });
+        };
+        // Cancelada com a preparação em curso, ou encerrada pelo usuário depois da falha.
+        if (!gatewayFails) end();
+        finish({ success: true, state: "active", tunnelStarted: true });
+        await flush();
+        if (gatewayFails) end();
+        expect(create).not.toHaveBeenCalled();
+        // Depois do encerramento, o Discord não tem mais a própria live nem conexões de live.
+        app.readStore = ((_store: unknown, method: string) => ({
+            known: true,
+            value: method === "getCurrentUserActiveStream" ? null : {},
+        })) as unknown as typeof app.readStore;
+        const now = vi.spyOn(Date, "now");
+        try {
+            now.mockReturnValue(10_000);
+            app.pollStreamTunnel();
+            now.mockReturnValue(10_999);
+            app.pollStreamTunnel();
+            expect(app.Native.pauseStreamTunnel).not.toHaveBeenCalled();
+            now.mockReturnValue(11_000);
+            app.pollStreamTunnel();
+            expect(app.Native.pauseStreamTunnel).toHaveBeenCalledOnce();
+            expect(app.Native.pauseStreamTunnel).toHaveBeenCalledWith(KEY);
+            await flush();
+            expect(app.showToast).toHaveBeenLastCalledWith(expect.stringContaining("túnel desligado"), "success", expect.anything());
+        } finally {
+            now.mockRestore();
+        }
+    });
+});

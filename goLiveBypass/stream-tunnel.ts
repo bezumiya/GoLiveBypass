@@ -199,7 +199,9 @@ export class StreamTunnelSessions {
     // também à segunda chamada do stop, da guarda do encerramento ou do STREAM_STOP, em qualquer ordem.
     private readonly unsent = new Set<string>();
     private observer = new StreamTunnelObserver();
-    private cancelledWatchKey: string | null = null;
+    // Chave da última live encerrada, cancelada ou que falhou, para pedir a pausa quando não sobra
+    // nenhuma. A sessão da própria live é "own", e a chave dela vem do encerramento.
+    private idleKey: string | null = null;
 
     public async start(key: string, prepare: () => Promise<StreamTunnelResult>, send: () => void): Promise<StreamTunnelResult> {
         if (this.requests.get(key)?.sent) {
@@ -209,7 +211,7 @@ export class StreamTunnelSessions {
         const request = { sent: false };
         this.requests.set(key, request);
         this.unsent.delete(key);
-        this.cancelledWatchKey = null;
+        this.idleKey = null;
         this.resetObservation();
         try {
             const result = await prepare();
@@ -238,18 +240,25 @@ export class StreamTunnelSessions {
             const connection = (connections as Record<string, { state?: unknown }>)[key];
             samples.push({ key, connected: connection?.state === "RTC_CONNECTED" });
         }
-        const cancelled = samples.length === 0 && own?.key === "" ? this.cancelledWatchKey : null;
-        const key = samples.find(sample => sample?.key)?.key ?? cancelled ?? "";
+        const idle = samples.length === 0 && own?.key === "" ? this.idleKey : null;
+        const key = samples.find(sample => sample?.key)?.key ?? idle ?? "";
         const connected = samples.length > 0
             && samples.every(sample => sample?.connected)
             && [...this.requests.values()].every(request => request.sent);
         if (own?.connected && !this.requests.has("own")) this.requests.set("own", { sent: true });
-        return this.observer.observe({ key, connected: connected || cancelled !== null }, now);
+        return this.observer.observe({ key, connected: connected || idle !== null }, now);
     }
 
-    public stop(key: string): StreamTunnelStopStatus {
+    /**
+     * `streamKey` é a chave do Discord da live encerrada. Com ela, a própria live cancelada, que falhou
+     * na preparação ou que termina sem conectar também pede a pausa do túnel. A falha dentro do start
+     * não tem a chave, e o encerramento seguinte a traz pela marca do pedido não enviado.
+     */
+    public stop(key: string, streamKey?: string): StreamTunnelStopStatus {
         const request = this.requests.get(key);
-        if (this.requests.delete(key) && key !== "own") this.cancelledWatchKey = key;
+        this.requests.delete(key);
+        const idleKey = key === "own" ? streamKey : key;
+        if (idleKey && (request || this.unsent.has(key))) this.idleKey = idleKey;
         this.resetObservation();
         if (request?.sent) {
             this.unsent.delete(key);
@@ -266,7 +275,7 @@ export class StreamTunnelSessions {
     public clear(): void {
         this.requests.clear();
         this.unsent.clear();
-        this.cancelledWatchKey = null;
+        this.idleKey = null;
         this.resetObservation();
     }
 }

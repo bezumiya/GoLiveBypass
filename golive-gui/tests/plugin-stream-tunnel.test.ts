@@ -290,6 +290,76 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         sessions.clear();
         expect(sessions.stop(FRIEND)).toBe("none");
     });
+
+    // A sessão da própria live é "own", e a pausa do túnel pede a chave real da live, que vem do
+    // encerramento. Sem ela, o túnel que a preparação ligou continuava ligado.
+    it("cancelar a própria live durante a preparação pede a pausa pela chave real, e assistir antes dela espera a nova conexão", async () => {
+        const sessions = new StreamTunnelSessions();
+        let finish!: (result: { success: boolean }) => void;
+        const send = vi.fn();
+        const starting = sessions.start("own", () => new Promise(resolve => { finish = resolve; }), send);
+        // A guarda do encerramento e o STREAM_STOP trazem a chave real.
+        expect(sessions.stop("own", KEY)).toBe("unsent");
+        expect(sessions.stop("own", KEY)).toBe("unsent");
+        finish({ success: true });
+        expect(await starting).toMatchObject({ success: false, suppressed: true });
+        expect(sessions.observe(null, "3", {}, 0)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 999)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 1_000)).toBe(KEY);
+        // Outra live própria cancelada e, antes da pausa dela, assistir a uma live: nada é pausado
+        // enquanto a live assistida conecta.
+        const again = sessions.start("own", () => new Promise(resolve => { finish = resolve; }), send);
+        sessions.stop("own", KEY);
+        finish({ success: true });
+        await again;
+        expect(sessions.observe(null, "3", {}, 2_000)).toBeNull();
+        const watching = vi.fn();
+        await sessions.start(FRIEND, async () => ({ success: true }), watching);
+        expect(watching).toHaveBeenCalledOnce();
+        expect(sessions.observe(null, "3", { [FRIEND]: { state: "RTC_CONNECTING" } }, 3_500)).toBeNull();
+        expect(sessions.observe(null, "3", { [FRIEND]: { state: "RTC_CONNECTING" } }, 5_000)).toBeNull();
+        expect(sessions.observe(null, "3", { [FRIEND]: ready }, 6_000)).toBeNull();
+        expect(sessions.observe(null, "3", { [FRIEND]: ready }, 7_000)).toBe(FRIEND);
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each(["falha", "rejeição"])("a própria live com %s na preparação pede a pausa quando o Discord encerra a tentativa", async mode => {
+        const sessions = new StreamTunnelSessions();
+        const send = vi.fn();
+        // A falha dentro do start, como o gateway que não confirma a reconexão, não tem a chave real.
+        const starting = sessions.start("own", async () => {
+            if (mode === "rejeição") throw new Error("fixture");
+            return { success: false, error: "fixture" };
+        }, send);
+        if (mode === "rejeição") await expect(starting).rejects.toThrow("fixture");
+        else expect(await starting).toMatchObject({ success: false, error: "fixture" });
+        // A tentativa continua no Discord, sem conexão da live, e nada é pausado.
+        expect(sessions.observe(STREAM, "3", {}, 0)).toBeNull();
+        expect(sessions.observe(STREAM, "3", {}, 5_000)).toBeNull();
+        // O encerramento da tentativa traz a chave, e a pausa vem um segundo depois.
+        expect(sessions.stop("own", KEY)).toBe("unsent");
+        expect(sessions.observe(null, "3", {}, 6_000)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 6_999)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 7_000)).toBe(KEY);
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it("a própria live enviada que termina sem conectar pede a pausa uma vez", async () => {
+        const sessions = new StreamTunnelSessions();
+        const send = vi.fn();
+        await sessions.start("own", async () => ({ success: true }), send);
+        expect(send).toHaveBeenCalledOnce();
+        const connecting = { [KEY]: { state: "RTC_CONNECTING" } };
+        expect(sessions.observe(STREAM, "3", connecting, 0)).toBeNull();
+        expect(sessions.observe(STREAM, "3", connecting, 5_000)).toBeNull();
+        // O Discord encerra a live, pela parada do usuário ou pelo STREAM_DELETE.
+        expect(sessions.stop("own", KEY)).toBe("sent");
+        expect(sessions.stop("own", KEY)).toBe("none");
+        expect(sessions.observe(null, "3", {}, 6_000)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 6_999)).toBeNull();
+        expect(sessions.observe(null, "3", {}, 7_000)).toBe(KEY);
+        expect(sessions.observe(null, "3", {}, 9_000)).toBeNull();
+    });
 });
 
 describe("confirmação do gateway antes do pedido da live", () => {
