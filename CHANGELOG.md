@@ -6,6 +6,13 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.22-beta-3] - 2026-12-03
+
+Beta de correção da 2.0.22-beta-2. Quem rodou a 2.0.22-beta-1 deve ativar a VPN
+uma vez depois de atualizar: a migração do serviço para o perfil protegido em
+`%ProgramData%` encerra a permissão de iniciar/parar que aquela beta deixou com o
+usuário sobre um perfil ainda gravável.
+
 ### Corrigido
 
 - **Plugin no Windows: ativação da VPN travada na 2.0.22-beta-2.** O comando elevado que configura o serviço WireSock levava o script em base64 duas vezes, dentro de um wrapper também em base64. Com o script novo do serviço, a linha de comando passou de 70 mil caracteres, acima do limite de 32.767 do Windows, e o processo nem era criado. Toda ativação que precisava configurar o serviço falhava antes do UAC, com o aviso genérico de permissão de administrador, e com o AST ligado o mesmo acontecia ao transmitir e ao assistir. Agora o script vai uma vez, como texto, e o próprio wrapper o codifica: cerca de 15 mil caracteres no comando e 13 mil no processo elevado, com o mesmo UAC, a mesma janela oculta e os mesmos códigos de saída. A recuperação de rede depois de uma instalação que falha usa o mesmo wrapper. Os erros dos comandos do WireSock deixam de repetir a linha de comando no log e no painel, porque ela traria caminhos da pasta do usuário, inclusive em base64, que o log não consegue ocultar. Quando o instalador do WireSock pede para reiniciar o Windows, o painel passa a dizer isso.
