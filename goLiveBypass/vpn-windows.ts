@@ -102,17 +102,36 @@ export interface WindowsNetworkDiagnostic {
     detail: string;
 }
 
+/**
+ * O Node abre a mensagem de um comando que falhou com "Command failed: <arquivo> <argumentos>".
+ * Os scripts do WireSock levam caminhos do perfil do usuário (C:\Users\<nome>), inclusive em
+ * base64 no -EncodedCommand, onde o log e o relato de bug não conseguem ocultá-los. Fica só o
+ * executável; o que vem depois da linha do comando (stderr) continua. Com o comando conhecido, o
+ * eco sai inteiro mesmo quando um argumento é um script de várias linhas.
+ */
+function withoutCommandEcho(message: string, file?: string, args?: readonly string[]): string {
+    if (file !== undefined && args !== undefined) {
+        const echo = `Command failed: ${[file, ...args].join(" ")}`;
+        if (message.startsWith(echo)) return `Command failed: ${file}${message.slice(echo.length)}`;
+    }
+    return message.replace(/(Command failed: \S+)[^\r\n]*/g, "$1");
+}
+
 function logError(error: unknown): string {
     const value = error as { stderr?: unknown; stdout?: unknown; message?: unknown; code?: unknown } | null;
-    return safeDiagnosticDetail(value?.stderr || value?.stdout || value?.message || error, 500);
+    const detail = value?.stderr || value?.stdout || value?.message || error;
+    return safeDiagnosticDetail(withoutCommandEcho(String(detail instanceof Error ? detail.message : detail ?? "")), 500);
 }
 
 function isWindows(): boolean {
     return process.platform === "win32";
 }
 
+// O PowerShell fecha o texto entre aspas simples também nas aspas tipográficas ‘ ’ ‚ ‛ (U+2018 a
+// U+201B) e lê qualquer uma delas dobrada como um caractere só. Dobrar só a ' deixava um caminho
+// com ’ no nome do usuário quebrar o script.
 function quotePowerShell(value: string): string {
-    return `'${value.replace(/'/g, "''")}'`;
+    return `'${value.replace(/['\u2018-\u201B]/g, "$&$&")}'`;
 }
 
 function normalizedPath(value: string): string {
@@ -773,7 +792,8 @@ function runElevatedInstaller(installer: string, mode: WireSockInstallerMode, ti
     const argumentsLiteral = wireSockInstallerArguments(mode).map(value => quotePowerShell(value)).join(",");
     const command = `try { $p=Start-Process -FilePath ${quotePowerShell(installer)} -ArgumentList @(${argumentsLiteral}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if($null -eq $p){ exit 1223 }; exit [int]$p.ExitCode } catch { if($_.Exception.NativeErrorCode -eq 1223){ exit 1223 }; Write-Error $_; exit 1 }`;
     return new Promise((resolve, reject) => {
-        const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+        const args = ["-NoProfile", "-NonInteractive", "-Command", command];
+        const child = execFile("powershell.exe", args, {
             windowsHide: true,
             timeout: timeoutMs,
         }, error => {
@@ -785,7 +805,10 @@ function runElevatedInstaller(installer: string, mode: WireSockInstallerMode, ti
                 reject(new Error(`O instalador WireSock (modo ${mode}) não terminou em ${Math.round(timeoutMs / 1000)} s e foi encerrado.`));
                 return;
             }
-            reject(error);
+            // O código de saída continua no erro e a mensagem vai sem o comando, que traz a pasta
+            // temporária do usuário. O reinício pendente (3010/1641) ganha mensagem própria em
+            // ensureWireSockInstalledOnce.
+            reject(Object.assign(new Error(withoutCommandEcho(error.message, "powershell.exe", args)), { code: (error as { code?: unknown }).code }));
         });
         child.once("error", reject);
     });
@@ -1164,8 +1187,10 @@ async function ensureWireSockInstalledOnce(log: WireSockLogger): Promise<string>
         const cancelled = exit.code === 1223;
         // Reinicialização pedida pelo setup (3010/1641): a instalação nova pode estar pela metade,
         // não dá para confiar na anterior até o Windows reiniciar (mesma defesa da GUI,
-        // wireSockInstallerExitKind).
-        if (exit.code === 3010 || exit.code === 1641) throw error;
+        // wireSockInstallerExitKind). A mensagem do erro original é só "Command failed:
+        // powershell.exe", sem o comando: o painel recebe o que fazer, e o código continua no erro.
+        if (exit.code === 3010 || exit.code === 1641)
+            throw Object.assign(new Error(`O instalador do WireSock pediu para reiniciar o Windows (código ${exit.code}). Reinicie o computador e ative a VPN de novo.`), { code: exit.code });
         // O setup ja tocou o driver: a maquina nao pode ficar sem saida por causa disso.
         const restore = cancelled ? null : await restoreWireSockNetwork(log, { force: true });
         const installerFolder = windowsInstallerFolderPresent();
@@ -1213,6 +1238,24 @@ export function validateWireGuardProfile(raw: string): WireGuardConfigValidation
     return validateWireGuardConfig(raw);
 }
 
+/**
+ * Direitos que deixam alterar a pasta do SDK do WireSock: criar arquivos e subpastas, apagar ou
+ * renomear o que há nela, mudar atributos, a ACL ou o dono, além de GENERIC_WRITE e GENERIC_ALL.
+ * Leitura, execução, ReadPermissions e Synchronize ficam de fora, então o RX que Users herda em
+ * Program Files (0x1200A9) não conta. FullControl e Modify não servem de máscara: incluem leitura
+ * e Synchronize, e qualquer ACE de Users passaria por escrita.
+ */
+export const WIRESOCK_FOLDER_WRITE_RIGHTS = 0x2 // WriteData: criar arquivos
+    | 0x4 // AppendData: criar subpastas
+    | 0x10 // WriteExtendedAttributes
+    | 0x40 // DeleteSubdirectoriesAndFiles
+    | 0x100 // WriteAttributes
+    | 0x1_0000 // Delete
+    | 0x4_0000 // ChangePermissions
+    | 0x8_0000 // TakeOwnership
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
 function serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string {
     const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
     return `$ErrorActionPreference='Stop'
@@ -1225,10 +1268,12 @@ try {
   # usuário consiga reescrever (WinGet por usuário, TEMP etc.).
   $exeAcl=Get-Acl -LiteralPath (Split-Path -Parent ${quotePowerShell(executable)})
   $current=[Security.Principal.WindowsIdentity]::GetCurrent().User
-  $writeMask=[System.Security.AccessControl.FileSystemRights]::Write -bor [System.Security.AccessControl.FileSystemRights]::Modify -bor [System.Security.AccessControl.FileSystemRights]::FullControl -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+  $writeMask=${WIRESOCK_FOLDER_WRITE_RIGHTS}
   foreach($ace in $exeAcl.Access){
     if($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){ continue }
-    if(($ace.FileSystemRights -band $writeMask) -eq 0){ continue }
+    # ACE só de herança para subpastas não vale para a pasta nem para os arquivos dela.
+    if((($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) -and (($ace.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -eq 0)){ continue }
+    if((([int]$ace.FileSystemRights) -band $writeMask) -eq 0){ continue }
     try { $aceSid=$ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { continue }
     if($aceSid -eq $current -or $aceSid.Value -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){ throw 'A pasta do WireSock é gravável pelo usuário; instale o SDK em Program Files' }
   }
@@ -1319,6 +1364,10 @@ export async function revokeStreamTunnelControl(log: WireSockLogger, configPath 
         const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000);
         const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
         if (!sid) throw new Error("Não consegui identificar o usuário Windows para revogar o controle do túnel.");
+        // RemoveAccess tira só os bits de consulta, início e parada da ACE do usuário, também
+        // quando ela reúne outros direitos. No powershell.exe não há RemoveAccessSpecific de três
+        // argumentos (o script saía com erro e nada era revogado), e a versão de cinco só remove
+        // uma ACE com exatamente essa máscara.
         const script = `$ErrorActionPreference='Stop'
 try {
   $name='wiresock-client-service'
@@ -1337,7 +1386,7 @@ try {
     if($ace.SecurityIdentifier -eq $sid -and $ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed){ $granted=$granted -bor $ace.AccessMask }
   }
   if(($granted -band $mask) -eq 0){ exit 0 }
-  $security.DiscretionaryAcl.RemoveAccessSpecific([Security.AccessControl.AccessControlType]::Allow,$sid,$mask)
+  $null=$security.DiscretionaryAcl.RemoveAccess([Security.AccessControl.AccessControlType]::Allow,$sid,$mask,[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None)
   $updatedSddl=$security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
   & sc.exe sdset $name $updatedSddl
   if($LASTEXITCODE -ne 0){ throw 'Não consegui revogar o controle automático do túnel' }
@@ -1386,15 +1435,63 @@ try {
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
 }
 
+// O script vai uma vez só, como literal, e o próprio wrapper o codifica para o processo elevado.
+// Em base64 duas vezes dentro de um wrapper também em base64, o script do serviço do AST gerava
+// uma linha de comando de mais de 70 mil caracteres, acima do limite de 32.767 do Windows: o
+// processo nem era criado (erro 206), antes de qualquer UAC.
 function elevatedPowerShellArgs(script: string): string[] {
-    const encoded = Buffer.from(script, "utf16le").toString("base64");
     const wrapper = `$ErrorActionPreference='Stop'
+$inner=${quotePowerShell(script)}
+$encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=New-Object Security.Principal.WindowsPrincipal($identity)
-if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ & powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}; exit $LASTEXITCODE }
-$child=Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -EncodedCommand ${encoded}'
+if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ & powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded; exit $LASTEXITCODE }
+$child=Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList ('-NoProfile -NonInteractive -EncodedCommand ' + $encoded)
 exit $child.ExitCode`;
     return ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(wrapper, "utf16le").toString("base64")];
+}
+
+/**
+ * Registro, no estado do próprio plugin, do SHA-256 do perfil que o script elevado publicou por
+ * último na cópia protegida do serviço. A retomada sem elevação só confere o comando do serviço e
+ * o inicia, sem ver o conteúdo dessa cópia: sem o registro, depois de uma atualização do Discord
+ * (o AllowedApps leva o caminho da versão instalada), de uma troca de rota ou de um perfil novo, o
+ * AST subia o serviço com o perfil anterior e ainda indicava sucesso.
+ *
+ * O registro só escolhe entre retomar e publicar de novo. Apagado ou alterado, custa no máximo um
+ * UAC a mais ou retoma o perfil que já está na cópia protegida, publicado pelo script elevado; não
+ * muda nenhuma permissão nem o comando do serviço.
+ */
+export const PUBLISHED_SERVICE_PROFILE_FILE = "wiresock-service-published.sha256";
+
+function readPublishedServiceProfile(recordPath: string): string | null {
+    try {
+        const digest = fs.readFileSync(recordPath, "utf8").trim();
+        return /^[0-9a-f]{64}$/.test(digest) ? digest : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Grava o registro de forma atômica, ou o apaga quando `digest` é nulo. Uma falha só vai para o
+ * log e não interrompe a ativação; o efeito é o de um registro apagado ou alterado, descrito acima.
+ */
+function writePublishedServiceProfile(recordPath: string, digest: string | null, log: WireSockLogger): void {
+    const staging = `${recordPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+        if (digest === null) {
+            fs.rmSync(recordPath, { force: true });
+            return;
+        }
+        fs.writeFileSync(staging, digest, "utf8");
+        fs.renameSync(staging, recordPath);
+    } catch (error) {
+        try { fs.rmSync(staging, { force: true }); } catch {}
+        // Só o código do erro: a mensagem do fs traz o caminho do registro, na pasta do usuário.
+        const code = (error as { code?: unknown } | null)?.code;
+        log("warn", "não consegui atualizar o registro do perfil publicado no serviço WireSock", { codigo: typeof code === "string" ? code : "desconhecido" });
+    }
 }
 
 export async function startWireSockService(
@@ -1421,25 +1518,41 @@ export async function startWireSockService(
     fs.writeFileSync(staging, sanitized, "utf8");
     fs.renameSync(staging, target);
     const digest = crypto.createHash("sha256").update(sanitized, "utf8").digest("hex");
+    const publishedRecord = path.join(path.dirname(target), PUBLISHED_SERVICE_PROFILE_FILE);
 
     let resumed = false;
     let resumedInspection: WireSockInspection | null = null;
     try {
         if (options.resumeExisting || options.preferExisting) {
-            try {
-                const script = `${resumeServiceScript(executable, serviceTarget)}\n${wireSockSnapshotScript(VPN_SERVICE_NAMES)}`;
-                const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
-                resumed = true;
-                const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
-                if (snapshot) resumedInspection = inspectWireSock(target, undefined, snapshot);
-            } catch (error) {
-                if (options.resumeExisting) throw error;
+            // A retomada não vê a cópia protegida: só vale para o perfil que o script elevado
+            // publicou por último. Outro perfil é publicado de novo, com elevação; na retomada
+            // estrita, é erro.
+            const published = readPublishedServiceProfile(publishedRecord);
+            if (published === digest) {
+                try {
+                    const script = `${resumeServiceScript(executable, serviceTarget)}\n${wireSockSnapshotScript(VPN_SERVICE_NAMES)}`;
+                    const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
+                    resumed = true;
+                    const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
+                    if (snapshot) resumedInspection = inspectWireSock(target, undefined, snapshot);
+                } catch (error) {
+                    if (options.resumeExisting) throw error;
+                }
+            } else {
+                if (options.resumeExisting) throw new Error("O perfil do serviço WireSock mudou; ative a VPN novamente pelo painel");
+                log("info", "perfil do serviço WireSock não é o último publicado; publicando com elevação", {
+                    motivo: published === null ? "sem registro de publicação" : "perfil mudou",
+                });
             }
         }
         if (!resumed) {
             // A retomada valida o comando exato do serviço; reconfigurá-lo exige uma inspeção nova.
             await assertPluginServiceSlot(configPath);
+            // O script pode falhar depois de já ter trocado a cópia protegida: o registro antigo sai
+            // antes, e o novo só entra depois de o script terminar com sucesso.
+            writePublishedServiceProfile(publishedRecord, null, log);
             await runWindowsCommand("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, serviceTarget, target, digest)), 120_000);
+            writePublishedServiceProfile(publishedRecord, digest, log);
         }
     } catch (error) {
         try { fs.rmSync(staging, { force: true }); } catch {}
@@ -1464,7 +1577,7 @@ export async function startWireSockService(
 async function runWindowsCommand(file: string, args: string[], timeoutMs: number): Promise<string> {
     const result = await runWireSockCommandOutsideMainThread(file, args, timeoutMs);
     if (!result.ran) throw new Error("Não foi possível executar o controle WireSock fora do processo principal.");
-    if (result.error) throw Object.assign(new Error(result.error.message), { code: result.error.code });
+    if (result.error) throw Object.assign(new Error(withoutCommandEcho(result.error.message, file, args)), { code: result.error.code });
     return result.stdout ?? "";
 }
 

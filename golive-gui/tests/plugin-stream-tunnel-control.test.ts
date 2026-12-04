@@ -22,8 +22,40 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
     };
 });
 
-import { ensureStreamTunnelControl, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, streamTunnelServiceConfigPath, stopOwnedWireSock, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
+
+const PROTECTED_CONFIG = String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`;
+// DACL padrão de um serviço do Windows: SYSTEM, Administradores, Interativo e Serviço.
+const SERVICE_DEFAULT_DACL = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+
+/** Argumentos da chamada de RemoveAccess do script de revogação, na ordem. */
+function removeAccessArguments(script: string): string[] | null {
+    return script.match(/^ {2}\$null=\$security\.DiscretionaryAcl\.RemoveAccess\(([^()]*)\)$/m)?.[1].split(",") ?? null;
+}
+
+/** ACEs de uma DACL em SDDL, sem depender da ordem. */
+function aces(dacl: string): string[] {
+    expect(dacl.startsWith("D:"), dacl).toBe(true);
+    return (dacl.slice(2).match(/\([^()]*\)/g) ?? []).sort();
+}
+
+/**
+ * Roda o script de revogação com Get-CimInstance e sc.exe trocados por funções: o serviço usa o
+ * perfil protegido, o sdshow devolve a DACL do fixture e o sdset só escreve no stdout a DACL que
+ * gravaria. Nenhum serviço é consultado nem alterado. As saídas são conferidas só em trechos
+ * ASCII, que não dependem da página de código do console.
+ */
+async function runRevokeScript(script: string, dacl: string) {
+    const { spawnSync } = await vi.importActual<typeof import("child_process")>("child_process");
+    const command = `"C:\\Program Files\\WireSock Secure Connect\\sdk\\wiresock-client.exe" service -config "${PROTECTED_CONFIG}" -log-level info -network-lock disabled`;
+    const fixture = `function Get-CimInstance { [PSCustomObject]@{ PathName='${command}' } }
+function sc.exe { $global:LASTEXITCODE=0; if($args[0] -eq 'sdshow'){ ''; '${dacl}' } elseif($args[0] -eq 'sdset'){ [Console]::Out.WriteLine('SDSET ' + $args[2]) } else { $global:LASTEXITCODE=1 } }
+${script}`;
+    return spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(fixture, "utf16le").toString("base64")], {
+        encoding: "utf8", windowsHide: true, timeout: 30_000,
+    });
+}
 
 describe("início automático com serviço existente ou ainda não preparado", () => {
     it.each([
@@ -48,54 +80,150 @@ describe("início automático com serviço existente ou ainda não preparado", (
         expect(sandbox.inspectWireSockAsync).toHaveBeenCalledWith("fixture.conf");
     });
 
-    it.each([
-        { mode: "reutiliza sem elevação", options: { preferExisting: true }, directFailure: false, configure: false, rejects: false },
-        { mode: "configura quando ainda necessário", options: { preferExisting: true }, directFailure: true, configure: true, rejects: false },
-        { mode: "mantém retomada estrita sem reconfiguração", options: { resumeExisting: true }, directFailure: true, configure: false, rejects: true },
-    ])("$mode", async ({ options, directFailure, configure, rejects }) => {
-        const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
-        const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-        const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "startWireSockService")!;
-        const shell = vi.fn((_file: string, args: string[]) => {
-            if (args[0] !== "elevated" && directFailure) throw new Error("fixture: serviço não preparado");
-            return "";
+    describe("retomada só com o perfil que o script elevado publicou por último", () => {
+        const config = path.resolve("fixture", "plugin-vpn", "wiresock-discord.conf");
+        const record = path.join(path.dirname(config), PUBLISHED_SERVICE_PROFILE_FILE);
+        const profile = "[Peer]\r\n#@ws:AllowedApps = Discord.exe";
+        const digest = crypto.createHash("sha256").update(profile, "utf8").digest("hex");
+        // "outro" é o perfil publicado antes de o Discord atualizar, de a rota mudar ou de um perfil novo.
+        const records = { mesmo: digest, outro: "f".repeat(64) };
+        type Registro = keyof typeof records | "nenhum";
+
+        interface Caso {
+            name: string;
+            options: { resumeExisting?: boolean; preferExisting?: boolean };
+            record: Registro;
+            resumeFails?: boolean;
+            publishFails?: boolean;
+            resume: boolean;
+            publish: boolean;
+            rejects?: boolean;
+            after: Registro;
+        }
+
+        /**
+         * Compila startWireSockService e o registro da publicação com o disco e o PowerShell
+         * simulados. O comando "elevated" é a publicação pelo script elevado; o resto, a retomada.
+         */
+        function harness(fixture: { record: Registro; resumeFails?: boolean; publishFails?: boolean; recordFails?: boolean }) {
+            const files = new Map<string, string>();
+            if (fixture.record !== "nenhum") files.set(record, records[fixture.record]);
+            const recordDuringPublish: Array<string | undefined> = [];
+            const shell = vi.fn(async (_file: string, args: string[]) => {
+                const elevated = args[0] === "elevated";
+                if (elevated) recordDuringPublish.push(files.get(record));
+                if (elevated ? fixture.publishFails : fixture.resumeFails) throw new Error("fixture: comando falhou");
+                return "";
+            });
+            const missing = (file: string) => Object.assign(new Error(`fixture: ${path.basename(file)} não existe`), { code: "ENOENT" });
+            const disk = {
+                mkdirSync: vi.fn(),
+                readFileSync: vi.fn((file: string) => {
+                    const data = files.get(file);
+                    if (data === undefined) throw missing(file);
+                    return data;
+                }),
+                writeFileSync: vi.fn((file: string, data: string) => { files.set(file, String(data)); }),
+                renameSync: vi.fn((from: string, to: string) => {
+                    // Como a mensagem do Node, com os dois caminhos.
+                    if (fixture.recordFails && to === record) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`), { code: "EPERM" });
+                    const data = files.get(from);
+                    if (data === undefined) throw missing(from);
+                    files.delete(from);
+                    files.set(to, data);
+                }),
+                rmSync: vi.fn((file: string) => { files.delete(file); }),
+            };
+            const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
+            const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+            const names = ["startWireSockService", "readPublishedServiceProfile", "writePublishedServiceProfile"];
+            const javascript = ts.transpileModule(source.statements
+                .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
+                .map(node => node.getText(source))
+                .join("\n"), {
+                compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+            }).outputText;
+            const sandbox = {
+                exports: {} as { startWireSockService: typeof import("../../goLiveBypass/vpn-windows").startWireSockService },
+                Buffer, crypto, path, Date,
+                process: { arch: "x64", pid: 1 },
+                PUBLISHED_SERVICE_PROFILE_FILE,
+                isWindows: () => true,
+                formatAllowedApps: () => "Discord.exe",
+                validateWireGuardProfile: () => ({ valid: true }),
+                inspectWireSockAsync: vi.fn(async () => ({ reliable: true, active: true, owned: true })),
+                assertPluginServiceSlot: vi.fn(),
+                ensureWireSockInstalled: async () => "fixture.exe",
+                streamTunnelServiceConfigPath: () => PROTECTED_CONFIG,
+                sanitizeWireGuardConfig: () => profile,
+                fs: disk,
+                resumeServiceScript: () => "resume",
+                wireSockSnapshotScript: () => "snapshot",
+                VPN_SERVICE_NAMES: ["wiresock-client-service"],
+                parseWireSockSnapshot: () => ({ fixture: true }),
+                inspectWireSock: () => ({ reliable: true, active: true, owned: true }),
+                serviceScript: () => "configure",
+                elevatedPowerShellArgs: () => ["elevated"],
+                runWindowsCommand: shell,
+                logError: (error: Error) => error.message,
+            };
+            vm.runInNewContext(javascript, sandbox);
+            const log = vi.fn();
+            return {
+                files, log, recordDuringPublish,
+                inspectAsync: sandbox.inspectWireSockAsync,
+                start: (options: Caso["options"]) => sandbox.exports.startWireSockService(config, "fixture", ["Discord.exe"], log, {
+                    ...options, confirmedInspection: { reliable: true, active: false, owned: false } as WireSockInspection,
+                }),
+                resumes: () => shell.mock.calls.filter(([, args]) => args[0] !== "elevated").length,
+                publishes: () => shell.mock.calls.filter(([, args]) => args[0] === "elevated").length,
+                staging: () => [...files.keys()].filter(name => name.endsWith(".tmp")),
+            };
+        }
+
+        const casos: Caso[] = [
+            // Mesmo perfil já publicado: retoma sem UAC e, se a retomada falhar, publica.
+            { name: "reutiliza sem elevação o perfil já publicado", options: { preferExisting: true }, record: "mesmo", resume: true, publish: false, after: "mesmo" },
+            { name: "configura quando o serviço ainda não está preparado", options: { preferExisting: true }, record: "mesmo", resumeFails: true, resume: true, publish: true, after: "mesmo" },
+            { name: "retomada estrita retoma o perfil já publicado", options: { resumeExisting: true }, record: "mesmo", resume: true, publish: false, after: "mesmo" },
+            { name: "mantém retomada estrita sem reconfiguração", options: { resumeExisting: true }, record: "mesmo", resumeFails: true, resume: true, publish: false, rejects: true, after: "mesmo" },
+            // Perfil diferente do publicado ou sem registro: publica com elevação, sem tentar retomar.
+            { name: "publica de novo um perfil diferente do publicado", options: { preferExisting: true }, record: "outro", resume: false, publish: true, after: "mesmo" },
+            { name: "publica e registra o perfil quando não há registro (primeiro uso ou migração)", options: { preferExisting: true }, record: "nenhum", resume: false, publish: true, after: "mesmo" },
+            { name: "retomada estrita recusa um perfil diferente do publicado sem elevar", options: { resumeExisting: true }, record: "outro", resume: false, publish: false, rejects: true, after: "outro" },
+            { name: "ativação pelo painel publica e registra o perfil", options: {}, record: "outro", resume: false, publish: true, after: "mesmo" },
+            // A publicação que falha pode já ter trocado a cópia protegida: nenhum registro sobra.
+            { name: "publicação que falha descarta o registro anterior", options: { preferExisting: true }, record: "outro", publishFails: true, resume: false, publish: true, rejects: true, after: "nenhum" },
+            { name: "publicação que falha não registra o perfil que tentou publicar", options: {}, record: "mesmo", publishFails: true, resume: false, publish: true, rejects: true, after: "nenhum" },
+        ];
+
+        it.each(casos.map(caso => [caso.name, caso] as const))("%s", async (_name, { options, record: before, resumeFails, publishFails, resume, publish, rejects, after }) => {
+            const run = harness({ record: before, resumeFails, publishFails });
+            const operation = run.start(options);
+            if (rejects) await expect(operation).rejects.toThrow("Não foi possível configurar/iniciar");
+            else await expect(operation).resolves.toMatchObject({ executable: "fixture.exe", serviceReused: !publish });
+            expect(run.resumes()).toBe(resume ? 1 : 0);
+            expect(run.publishes()).toBe(publish ? 1 : 0);
+            // O registro só entra depois de o script elevado terminar com sucesso.
+            expect(run.recordDuringPublish).toEqual(publish ? [undefined] : []);
+            expect(run.files.get(record)).toBe(after === "nenhum" ? undefined : records[after]);
+            expect(run.staging()).toEqual([]);
+            expect(run.inspectAsync).toHaveBeenCalledTimes(publish && !rejects ? 1 : 0);
         });
-        const sandbox = {
-            exports: {} as { startWireSockService: typeof import("../../goLiveBypass/vpn-windows").startWireSockService },
-            Buffer, crypto, path, Date,
-            process: { arch: "x64", pid: 1 },
-            isWindows: () => true,
-            formatAllowedApps: () => "Discord.exe",
-            validateWireGuardProfile: () => ({ valid: true }),
-            inspectWireSockAsync: async () => ({ reliable: true, active: true, owned: true }),
-            assertPluginServiceSlot: vi.fn(),
-            ensureWireSockInstalled: async () => "fixture.exe",
-            streamTunnelServiceConfigPath: () => String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`,
-            sanitizeWireGuardConfig: () => "fixture",
-            fs: { mkdirSync: vi.fn(), writeFileSync: vi.fn(), renameSync: vi.fn(), rmSync: vi.fn() },
-            resumeServiceScript: () => "resume",
-            wireSockSnapshotScript: () => "snapshot",
-            VPN_SERVICE_NAMES: ["wiresock-client-service"],
-            parseWireSockSnapshot: () => ({ fixture: true }),
-            inspectWireSock: () => ({ reliable: true, active: true, owned: true }),
-            serviceScript: () => "configure",
-            elevatedPowerShellArgs: () => ["elevated"],
-            runWindowsCommand: shell,
-            logError: (error: Error) => error.message,
-        };
-        const javascript = ts.transpileModule(declaration.getText(source), {
-            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-        }).outputText;
-        vm.runInNewContext(javascript, sandbox);
-        const inspectAsync = vi.spyOn(sandbox, "inspectWireSockAsync");
-        const operation = sandbox.exports.startWireSockService("fixture.conf", "fixture", ["Discord.exe"], vi.fn(), {
-            ...options, confirmedInspection: { reliable: true, active: false, owned: false } as WireSockInspection,
+
+        it("falha ao gravar o registro não interrompe a ativação; a próxima retomada só publica de novo", async () => {
+            const run = harness({ record: "nenhum", recordFails: true });
+            await expect(run.start({})).resolves.toMatchObject({ executable: "fixture.exe", serviceReused: false });
+            expect(run.publishes()).toBe(1);
+            expect(run.files.has(record)).toBe(false);
+            expect(run.staging()).toEqual([]);
+            // O log leva só o código: a mensagem do fs traria o caminho da pasta do usuário.
+            expect(run.log).toHaveBeenCalledWith("warn", expect.stringContaining("registro do perfil publicado"), { codigo: "EPERM" });
+            expect(JSON.stringify(run.log.mock.calls)).not.toContain(PUBLISHED_SERVICE_PROFILE_FILE);
+            await expect(run.start({ preferExisting: true })).resolves.toMatchObject({ serviceReused: false });
+            expect(run.resumes()).toBe(0);
+            expect(run.publishes()).toBe(2);
         });
-        if (rejects) await expect(operation).rejects.toThrow("Não foi possível configurar/iniciar");
-        else await expect(operation).resolves.toMatchObject({ executable: "fixture.exe" });
-        expect(shell.mock.calls.filter(([, args]) => args[0] === "elevated")).toHaveLength(configure ? 1 : 0);
-        expect(shell).toHaveBeenCalledTimes(configure ? 2 : 1);
-        expect(inspectAsync).toHaveBeenCalledTimes(configure ? 1 : 0);
     });
 });
 
@@ -149,11 +277,41 @@ describe("permissão de controle do serviço da live", () => {
         expect(script).toContain("S-1-5-21-1-2-3-4");
         expect(script).toContain("$mask=0x35");
         expect(script).toContain("if(-not $service){ exit 0 }");
-        expect(script).toContain("RemoveAccessSpecific");
+        // No powershell.exe não há RemoveAccessSpecific de três argumentos: a revogação saía com erro.
+        expect(script).not.toContain("RemoveAccessSpecific");
+        expect(removeAccessArguments(script)).toEqual([
+            "[Security.AccessControl.AccessControlType]::Allow",
+            "$sid",
+            "$mask",
+            "[Security.AccessControl.InheritanceFlags]::None",
+            "[Security.AccessControl.PropagationFlags]::None",
+        ]);
         expect(script).toContain("sc.exe sdset");
         expect(script).not.toContain("AddAccess");
         expect(script.indexOf("if(-not $match.Success")).toBeLessThan(script.indexOf("sc.exe sdset"));
+        expect(script.indexOf("RemoveAccess(")).toBeLessThan(script.indexOf("sc.exe sdset"));
     });
+
+    it.runIf(process.platform === "win32")("no PowerShell, a revogação tira só o início/parada do usuário e mantém o resto da DACL", async () => {
+        expect(await revokeStreamTunnelControl(vi.fn(), PROTECTED_CONFIG)).toBe(true);
+        const [, args] = vi.mocked(execFileSync).mock.calls.find(([file]) => file === "powershell.exe")!;
+        const script = Buffer.from(args![3] as string, "base64").toString("utf16le");
+        const user = "S-1-5-21-1-2-3-4";
+        const others = `${SERVICE_DEFAULT_DACL}(A;;CCLCRPWP;;;S-1-5-21-5-6-7-8)`;
+        const cases: Array<[string, string, string | null]> = [
+            ["ACE só com o controle do AST", `${others}(A;;CCLCRPWP;;;${user})`, others],
+            ["ACE do usuário que reúne outros direitos", `${others}(A;;CCLCSWRPWPLO;;;${user})`, `${others}(A;;SWLO;;;${user})`],
+            ["usuário sem o controle do AST", `${others}(A;;SWLO;;;${user})`, null],
+        ];
+        for (const [name, dacl, expected] of cases) {
+            const result = await runRevokeScript(script, dacl);
+            expect(result.error, name).toBeUndefined();
+            expect(result.status, `${name}: ${result.stderr}`).toBe(0);
+            const written = result.stdout.split(/\r?\n/).filter(line => line.startsWith("SDSET "));
+            if (expected === null) expect(written, name).toEqual([]);
+            else expect(written.map(line => aces(line.slice("SDSET ".length))), name).toEqual([aces(expected)]);
+        }
+    }, 120_000);
 
     it("revogação sem identidade do usuário não edita a DACL", async () => {
         vi.mocked(execFileSync).mockReturnValue('"fixture","S-1-5-18"' as never);

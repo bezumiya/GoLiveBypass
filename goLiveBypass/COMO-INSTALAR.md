@@ -71,11 +71,14 @@ reativar a VPN. Os logs `stream.stop` registram o envio e a confirmação.
 
 Você pode desligar a opção para manter o túnel ativo durante a live. Quem já a
 desligou continua com essa preferência preservada. Ao desmarcar a opção, desativar
-o plugin ou usar **Restaurar rede**, o plugin revoga a permissão de iniciar/parar o
-serviço WireSock que havia sido concedida ao usuário; a próxima preparação pede a
-autorização do Windows de novo. O perfil que o serviço lê fica em
-`%ProgramData%\GoLiveBypass`, com acesso restrito a administradores e SYSTEM, e é
-reconfigurado no primeiro uso desta versão. Esse modo se aplica ao plugin Windows;
+o plugin, usar **Restaurar rede** ou fechar o Discord com o túnel ativo, o plugin
+revoga a permissão de iniciar/parar o serviço WireSock que havia sido concedida ao
+usuário, e a próxima preparação pede de novo as autorizações do Windows, como no
+primeiro uso. O perfil que o serviço lê fica em `%ProgramData%\GoLiveBypass`, com
+acesso restrito a administradores e SYSTEM, e é reconfigurado no primeiro uso desta
+versão. Quando o perfil muda, com o Discord atualizado, outra rota, um perfil novo ou
+depois de uma ativação pelo painel, o próximo início do túnel pede a autorização do
+Windows de novo para atualizar essa cópia. Esse modo se aplica ao plugin Windows.
 GUI, Linux e macOS mantêm o comportamento anterior.
 
 ## Atualizações do plugin
