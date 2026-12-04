@@ -1285,10 +1285,10 @@ try {
   $acl=New-Object System.Security.AccessControl.DirectorySecurity
   $acl.SetAccessRuleProtection($true,$false)
   foreach($sid in @('S-1-5-18','S-1-5-32-544')){
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl',$inherit,$none,'Allow')))
+    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new($sid),'FullControl',$inherit,$none,'Allow'))
   }
-  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('S-1-5-32-545','Traverse',$none,$none,'Allow')))
-  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('S-1-5-32-545','ReadAttributes',$inherit,$none,'Allow')))
+  $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'Traverse',$none,$none,'Allow'))
+  $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAttributes',$inherit,$none,'Allow'))
   Set-Acl -LiteralPath $dir -AclObject $acl
   Copy-Item -LiteralPath $source -Destination $target -Force
   # O hash é conferido na cópia de admin: se o arquivo do usuário mudar durante a cópia,
@@ -1300,9 +1300,9 @@ try {
   $fileAcl=New-Object System.Security.AccessControl.FileSecurity
   $fileAcl.SetAccessRuleProtection($true,$false)
   foreach($sid in @('S-1-5-18','S-1-5-32-544')){
-    $fileAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','None','None','Allow')))
+    $fileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new($sid),'FullControl','None','None','Allow'))
   }
-  $fileAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('S-1-5-32-545','ReadAttributes','None','None','Allow')))
+  $fileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAttributes','None','None','Allow'))
   Set-Acl -LiteralPath $target -AclObject $fileAcl
   $expected=${quotePowerShell(expected)}
   $service=Get-Service -Name $name -ErrorAction SilentlyContinue

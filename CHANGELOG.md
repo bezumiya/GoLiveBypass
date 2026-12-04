@@ -6,6 +6,10 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Plugin no Windows:** corrigida uma falha no registro do serviço WireSock que impedia a ativação da VPN no Windows PowerShell 5.1. As regras de acesso do perfil agora usam SIDs explícitos, com as mesmas permissões e herança ([#506](https://github.com/bezumiya/GoLiveBypass/issues/506)).
+
 ## [2.0.22-beta-3] - 2026-12-03
 
 Beta de correção da 2.0.22-beta-2. Quem rodou a 2.0.22-beta-1 deve ativar a VPN
