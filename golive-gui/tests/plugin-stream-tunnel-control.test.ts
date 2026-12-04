@@ -24,7 +24,9 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
     };
 });
 
+import { parseWireSockSnapshot } from "../../goLiveBypass/vpn-snapshot";
 import { runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
+import { formatAllowedApps, sanitizeWireGuardConfig, validateWireGuardConfig } from "../../goLiveBypass/vpn-types";
 import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, STREAM_TUNNEL_REVOKE_DENIED_EXIT, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
@@ -161,7 +163,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             };
             const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
             const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-            const names = ["startWireSockService", "readPublishedServiceProfile", "writePublishedServiceProfile", "inspectWireSockUntilReliableAsync", "otherWireSockResidualError", "otherWireSockStartError", "ownWireSockBesideOther"];
+            const names = ["startWireSockService", "serviceProfilePublication", "readPublishedServiceProfile", "writePublishedServiceProfile", "inspectWireSockUntilReliableAsync", "otherWireSockResidualError", "otherWireSockStartError", "ownWireSockBesideOther"];
             if (fixture.slotCheck) names.push("assertPluginServiceSlot");
             const javascript = ts.transpileModule(source.statements
                 .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
@@ -781,5 +783,118 @@ describe("permissão de controle do serviço da live", () => {
         await vi.runAllTimersAsync();
         await result;
         expect(log).toHaveBeenCalledWith("warn", "não consegui pausar o serviço WireSock sem elevação", { erro });
+    });
+});
+
+describe("conferência da retomada antes da permissão do AST", () => {
+    const config = path.resolve("fixture", "plugin-vpn", "wiresock-discord.conf");
+    const record = path.join(path.dirname(config), PUBLISHED_SERVICE_PROFILE_FILE);
+    const profile = `[Interface]
+PrivateKey = EJmruxrw1y1dxNMn/MwWNjqh6RdtbrrajBqlnlxjoFw=
+Address = 10.2.0.2/32
+[Peer]
+PublicKey = VIsNLxZusibbokXCLvUmRHmYhdIEUsWm+vGHoEvWd20=
+AllowedIPs = 0.0.0.0/0
+Endpoint = test.invalid:51820
+`;
+    const discord = [String.raw`C:\Users\fixture\AppData\Local\Discord\app-1.0.9000\Discord.exe`];
+    const rootSdk = String.raw`C:\Program Files\WireSock Secure Connect\wiresock-client.exe`;
+    const sdk = String.raw`C:\Program Files\WireSock Secure Connect\sdk\wiresock-client.exe`;
+    const command = (executable = sdk, configPath = PROTECTED_CONFIG, flags = "-log-level info -network-lock disabled") => `"${executable}" service -config "${configPath}" ${flags}`;
+    /** O registro que a publicação de `raw` para `apps` grava: o SHA-256 do perfil como o serviço o lê. */
+    const published = (raw: string, apps: string[]) => crypto.createHash("sha256").update(sanitizeWireGuardConfig(raw, formatAllowedApps(apps)), "utf8").digest("hex");
+    /** A leitura do serviço do plugin como o script de snapshot a devolve. */
+    const snapshot = (service: { state: string; command: string | null }) => JSON.stringify({ services: [{ name: "wiresock-client-service", processId: 0, ...service }], processes: [] });
+
+    /**
+     * Compila a conferência com o disco e o PowerShell simulados. O registro tem a publicação de
+     * `profile` para `discord`, ou `record`, e null é sem registro. `sdks` são os executáveis do SDK
+     * nas pastas aceitas, e `read`, a resposta da leitura do serviço.
+     */
+    function harness(fixture: { record?: string | null; sdks?: string[]; read?: () => string; windows?: boolean } = {}) {
+        const files = new Map<string, string>();
+        if (fixture.record !== null) files.set(record, fixture.record ?? published(profile, discord));
+        const read = vi.fn(async (_file: string, _args: string[], _timeoutMs: number, _options?: { readOnly?: boolean }) =>
+            (fixture.read ?? (() => snapshot({ state: "Stopped", command: command() })))());
+        const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
+        const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+        const names = ["streamTunnelServiceResumable", "serviceProfilePublication", "readPublishedServiceProfile", "pluginServiceCommand", "wireSockSnapshotScript", "quotePowerShell"];
+        const javascript = ts.transpileModule(source.statements
+            .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
+            .map(node => node.getText(source))
+            .join("\n"), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText;
+        const sandbox = {
+            exports: {} as { streamTunnelServiceResumable: typeof import("../../goLiveBypass/vpn-windows").streamTunnelServiceResumable },
+            crypto, path,
+            process: { arch: "x64" },
+            PUBLISHED_SERVICE_PROFILE_FILE,
+            isWindows: () => fixture.windows ?? true,
+            validateWireGuardProfile: validateWireGuardConfig,
+            formatAllowedApps,
+            sanitizeWireGuardConfig,
+            parseWireSockSnapshot,
+            streamTunnelServiceConfigPath: () => PROTECTED_CONFIG,
+            candidatePairs: () => (fixture.sdks ?? [rootSdk, sdk]).map(executable => ({ executable, booster: path.win32.join(path.win32.dirname(executable), "wgbooster.dll") })),
+            fs: {
+                readFileSync: (name: string) => {
+                    const data = files.get(name);
+                    if (data === undefined) throw Object.assign(new Error(`fixture: ${path.basename(name)} não existe`), { code: "ENOENT" });
+                    return data;
+                },
+            },
+            runWindowsCommand: read,
+        };
+        vm.runInNewContext(javascript, sandbox);
+        return { read, resumable: (raw = profile, apps = discord) => sandbox.exports.streamTunnelServiceResumable(config, raw, apps) };
+    }
+
+    it.each([
+        ["na pasta do SDK", sdk],
+        ["na raiz do WireSock", rootSdk],
+    ])("retomaria o serviço parado registrado com o comando da retomada, com o SDK %s, depois de uma leitura sem elevação", async (_name, executable) => {
+        const run = harness({ read: () => snapshot({ state: "Stopped", command: command(executable) }) });
+        await expect(run.resumable()).resolves.toBe(true);
+        expect(run.read).toHaveBeenCalledOnce();
+        const [file, args, timeoutMs, options] = run.read.mock.calls[0];
+        expect([file, args.slice(0, 3), timeoutMs, options]).toEqual(["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command"], 8000, { readOnly: true }]);
+        // Só a leitura do serviço do plugin: nada é iniciado, parado ou alterado.
+        expect(args[3]).toContain("Get-CimInstance Win32_Service");
+        expect(args[3]).toContain("wiresock-client-service");
+        expect(args[3]).not.toContain("wiresock-pro-client-service");
+        expect(args[3]).not.toMatch(/RunAs|Start-Service|Stop-Service|sdset|Invoke-CimMethod/);
+    });
+
+    const changed = profile.replace("test.invalid", "outro.invalid");
+    const otherDiscord = [String.raw`C:\Users\fixture\AppData\Local\DiscordPTB\app-1.0.9000\DiscordPTB.exe`];
+    it.each([
+        ["sem o registro da publicação", { record: null }, profile, discord],
+        ["com o perfil mudado depois da última publicação", {}, changed, discord],
+        ["com o AllowedApps mudado depois da última publicação", {}, profile, otherDiscord],
+        ["com um registro ilegível", { record: "registro" }, profile, discord],
+        ["sem o SDK numa das pastas aceitas", { sdks: [] }, profile, discord],
+        // O registro é do mesmo texto: só a validação recusa.
+        ["com um perfil inválido", { record: published("[Peer]", discord) }, "[Peer]", discord],
+        ["fora do Windows", { windows: false }, profile, discord],
+    ])("não retomaria %s, e o serviço nem é lido", async (_name, fixture, raw, apps) => {
+        const run = harness(fixture);
+        await expect(run.resumable(raw, apps)).resolves.toBe(false);
+        expect(run.read).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["sem o serviço", () => snapshot({ state: "Missing", command: null })],
+        ["com o serviço registrado para outro perfil", () => snapshot({ state: "Stopped", command: command(sdk, String.raw`C:\fixture\outro.conf`) })],
+        ["com o serviço registrado para outro executável", () => snapshot({ state: "Stopped", command: command(String.raw`C:\fixture\wiresock-client.exe`) })],
+        ["com outras opções no comando do serviço", () => snapshot({ state: "Stopped", command: command(sdk, PROTECTED_CONFIG, "-log-level debug -network-lock disabled") })],
+        ["com o comando do serviço em outra caixa", () => snapshot({ state: "Stopped", command: command().replace("-config", "-Config") })],
+        ["com a leitura incompleta", () => JSON.stringify({ services: [], processes: [] })],
+        ["com uma resposta que não é a leitura", () => "fixture"],
+        ["quando a leitura falha", () => { throw Object.assign(new Error("fixture: a leitura falhou"), { code: 1 }); }],
+    ])("não retomaria %s", async (_name, read) => {
+        const run = harness({ read });
+        await expect(run.resumable()).resolves.toBe(false);
+        expect(run.read).toHaveBeenCalledOnce();
     });
 });

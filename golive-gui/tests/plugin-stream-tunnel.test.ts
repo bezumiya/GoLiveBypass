@@ -1649,4 +1649,208 @@ describe("ciclo automático do túnel Windows", () => {
             busy.optimization = null;
         }
     });
+
+    /**
+     * O Windows sem a permissão do AST no serviço do plugin, como depois de uma revogação. A retomada
+     * sem elevação só inicia o serviço com a permissão, e sem ela a ativação publica o perfil com um
+     * UAC. O pedido da permissão abre um UAC quando ela falta, e `answer` é a resposta dele. A
+     * conferência diz que a ativação retomaria o serviço, registrado com o comando da retomada e com o
+     * perfil publicado por último. Os UACs e as publicações ficam contados.
+     */
+    const withoutPermission = () => {
+        const service = { granted: false, uacs: 0, publishes: 0, answer: "ok" as windows.WireSockElevationResult };
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockImplementation(async () => {
+            if (service.granted) return "ok";
+            service.uacs++;
+            if (service.answer === "ok") service.granted = true;
+            return service.answer;
+        });
+        vi.mocked(windows.revokeStreamTunnelControl).mockImplementation(async () => {
+            service.granted = false;
+            return true;
+        });
+        vi.mocked(windows.startWireSockService).mockClear().mockImplementation(async (configPath, _raw, apps) => {
+            const serviceReused = service.granted;
+            if (!serviceReused) {
+                service.uacs++;
+                service.publishes++;
+            }
+            inspection = { ...inspection, active: true, owned: true };
+            return { configPath, executable: "fixture.exe", allowedApps: apps.join(", "), serviceReused };
+        });
+        const resumable = vi.spyOn(windows, "streamTunnelServiceResumable").mockResolvedValue(true);
+        return { service, resumable };
+    };
+
+    /** A live conectou e o túnel pausou, e depois a opção foi desmarcada e marcada de novo. */
+    const pauseAndRevoke = async () => {
+        await pauseCleanly();
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        return withoutPermission();
+    };
+
+    const invocations = (mock: { mock: { invocationCallOrder: number[] } }) => mock.mock.invocationCallOrder;
+
+    // Sem a permissão, a retomada era negada, a ativação publicava o perfil com um UAC e a permissão
+    // vinha depois, com outro.
+    it("depois da revogação, com o serviço do plugin parado e o mesmo perfil, a live pede a permissão antes e retoma o serviço sem publicar, com um UAC só", async () => {
+        const { service, resumable } = await pauseAndRevoke();
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, state: "active", tunnelStarted: true });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.startWireSockService).toHaveBeenCalledOnce();
+        expect(invocations(vi.mocked(windows.ensureStreamTunnelControl))[0]).toBeLessThan(invocations(vi.mocked(windows.startWireSockService))[0]);
+        await expect(vi.mocked(windows.startWireSockService).mock.results[0].value).resolves.toMatchObject({ serviceReused: true });
+        expect(service).toMatchObject({ granted: true, uacs: 1, publishes: 0 });
+        // A conferência recebe o perfil e o AllowedApps que a ativação publica.
+        const [[configPath, raw, apps]] = vi.mocked(windows.startWireSockService).mock.calls;
+        expect(raw).toBe(CONFIG);
+        expect(resumable).toHaveBeenCalledOnce();
+        expect(resumable).toHaveBeenCalledWith(configPath, raw, apps);
+        // Com o controle pronto, a pausa depois da live acontece, e a live seguinte retoma sem pedir nada.
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, state: "inactive" });
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, state: "active", tunnelStarted: true });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(resumable).toHaveBeenCalledOnce();
+        expect(service).toMatchObject({ uacs: 1, publishes: 0 });
+    });
+
+    it("a permissão recusada antes da retomada fica guardada, e a live sai pela conexão atual sem ligar o túnel nem pedir outro UAC", async () => {
+        const { service } = await pauseAndRevoke();
+        service.answer = "declined";
+        const declined = { success: false, direct: true, state: "inactive", tunnelStarted: false, error: "A autorização do Windows para ligar e pausar o túnel foi recusada." };
+        expect(await instance.prepareStreamTunnel()).toEqual(declined);
+        // A live seguinte não pede a permissão nem publica o perfil com UAC.
+        expect(await instance.prepareStreamTunnel()).toEqual(declined);
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(service).toMatchObject({ uacs: 1, publishes: 0 });
+        // Desmarcar a opção esquece a recusa, e a live seguinte pede a permissão de novo.
+        service.answer = "ok";
+        expect(await instance.releaseStreamTunnelControl()).toBe(true);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
+        expect(service).toMatchObject({ uacs: 2, publishes: 0 });
+    });
+
+    it("a permissão que falha antes da retomada deixa a ativação seguir como antes, com a publicação e o pedido de novo depois dela", async () => {
+        const { service } = await pauseAndRevoke();
+        vi.mocked(windows.ensureStreamTunnelControl).mockResolvedValueOnce("failed");
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, state: "active", tunnelStarted: true });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
+        const [first, second] = invocations(vi.mocked(windows.ensureStreamTunnelControl));
+        const [started] = invocations(vi.mocked(windows.startWireSockService));
+        expect(first).toBeLessThan(started);
+        expect(started).toBeLessThan(second);
+        expect(service).toMatchObject({ granted: true, uacs: 2, publishes: 1 });
+    });
+
+    // A conferência diz não com o serviço ausente, com outro comando nele ou com outro perfil que o da
+    // última publicação. A publicação pede o UAC de qualquer forma, e a permissão vem depois dela.
+    it("sem a retomada prevista, a ativação publica primeiro e a permissão vem depois, como antes", async () => {
+        const { service, resumable } = await pauseAndRevoke();
+        resumable.mockResolvedValue(false);
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, state: "active", tunnelStarted: true });
+        expect(resumable).toHaveBeenCalledOnce();
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(invocations(vi.mocked(windows.startWireSockService))[0]).toBeLessThan(invocations(vi.mocked(windows.ensureStreamTunnelControl))[0]);
+        expect(service).toMatchObject({ granted: true, uacs: 2, publishes: 1 });
+    });
+
+    it("na migração do serviço de instalações antigas, a permissão continua depois da ativação, sem a conferência da retomada", async () => {
+        await instance.shutdown(false);
+        const { resumable } = withoutPermission();
+        inspection = { ...inspection, active: true, owned: true, configPath: instance.paths.serviceConfigPath };
+        vi.mocked(windows.startWireSockService).mockImplementationOnce(migrateToProtectedProfile);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        expect(resumable).not.toHaveBeenCalled();
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        expect(invocations(vi.mocked(windows.startWireSockService))[0]).toBeLessThan(invocations(vi.mocked(windows.ensureStreamTunnelControl))[0]);
+    });
+
+    // No modo Proton, a conferência recebe o perfil salvo quando ele ainda serve à conta e à rota. O
+    // perfil que a ativação vai gerar de novo nem passa por ela, e a ordem continua a de antes.
+    it.each([
+        ["o perfil salvo serve à conta e à rota", true],
+        ["a ativação vai gerar outro perfil", false],
+    ])("no modo Proton, quando %s", async (_name, reusable) => {
+        await instance.shutdown(false);
+        instance = new PluginVpnController({
+            dataDir: root,
+            guiDataDir: path.join(root, "gui"),
+            readSettings: () => ({ mode: "proton", protonUsername: "conta", automaticStreamTunnel }),
+            isEnabled: () => pluginEnabled,
+            log: vi.fn(),
+            requestRelaunch: relaunch,
+        });
+        await instance.initialize();
+        fs.writeFileSync(instance.paths.profilePath, CONFIG);
+        const internals = instance as unknown as { settings(): unknown; protonProfileSelection(settings: unknown): unknown; writeProtonProfileAccount(username: string, selection: unknown): void };
+        if (reusable) internals.writeProtonProfileAccount("conta", internals.protonProfileSelection(internals.settings()));
+        const generate = vi.spyOn(proton, "generateOptimalProtonConfig").mockImplementation(async dataDir => {
+            fs.writeFileSync(path.join(dataDir, "wireguard.conf"), CONFIG);
+            return { success: true, server: "US-FREE#1" } as never;
+        });
+        const { resumable } = withoutPermission();
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
+        const [granted] = invocations(vi.mocked(windows.ensureStreamTunnelControl));
+        const [started] = invocations(vi.mocked(windows.startWireSockService));
+        if (reusable) {
+            expect(resumable).toHaveBeenCalledWith(instance.paths.serviceConfigPath, CONFIG, expect.any(Array));
+            expect(generate).not.toHaveBeenCalled();
+            expect(granted).toBeLessThan(started);
+        } else {
+            expect(resumable).not.toHaveBeenCalled();
+            expect(generate).toHaveBeenCalledOnce();
+            expect(started).toBeLessThan(granted);
+        }
+    });
+
+    // O UAC da permissão pedida antes da retomada também pode ficar aberto por muito tempo. Cancelada
+    // nesse meio, a preparação descarta a live em silêncio, sem ligar o túnel e sem guardar a resposta.
+    it.each(uacAnswers)("%s com o UAC da permissão aberto antes da retomada e a resposta %s descarta a live sem ligar o túnel", async (_name, answer, cancel) => {
+        await pauseAndRevoke();
+        let answerUac!: (result: windows.WireSockElevationResult) => void;
+        vi.mocked(windows.ensureStreamTunnelControl).mockImplementationOnce(() => new Promise(resolve => { answerUac = resolve; }));
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(answerUac).toBeTypeOf("function"));
+        const cancelled = cancel(instance);
+        answerUac(answer);
+        expect(await prepare).toEqual({ success: false, state: "inactive", suppressed: true });
+        await cancelled;
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        pluginEnabled = true;
+        // Nem o controle pronto nem a recusa ficam: a live seguinte pede a permissão de novo.
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
+    });
+
+    it("desmarcar a opção com o UAC da permissão aberto antes da retomada deixa a live sair sem o AST e sem ligar o túnel", async () => {
+        await pauseAndRevoke();
+        let answerUac!: (result: windows.WireSockElevationResult) => void;
+        vi.mocked(windows.ensureStreamTunnelControl).mockImplementationOnce(() => new Promise(resolve => { answerUac = resolve; }));
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(answerUac).toBeTypeOf("function"));
+        automaticStreamTunnel = false;
+        answerUac("declined");
+        expect(await prepare).toEqual({ success: true, suppressed: true, state: "inactive", tunnelStarted: false });
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        // A recusa dada nesse UAC não fica guardada.
+        automaticStreamTunnel = true;
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
+    });
+
+    it("Restaurar rede durante a conferência da retomada descarta a live sem pedir a permissão nem ligar o túnel", async () => {
+        const { resumable } = await pauseAndRevoke();
+        let answerCheck!: (value: boolean) => void;
+        resumable.mockImplementationOnce(() => new Promise(resolve => { answerCheck = resolve; }));
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(answerCheck).toBeTypeOf("function"));
+        const restore = instance.restoreNetwork();
+        answerCheck(true);
+        expect(await prepare).toEqual({ success: false, state: "inactive", suppressed: true });
+        await restore;
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+    });
 });

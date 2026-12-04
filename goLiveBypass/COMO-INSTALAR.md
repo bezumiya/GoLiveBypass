@@ -78,11 +78,15 @@ conferir o painel VPN. Com a VPN do plugin configurada, durante a otimização, 
 troca de rota ou o login Proton, a live não sai, e o aviso pede para aguardar essa
 operação. No primeiro login Proton, ainda sem a conta, ela sai como sem o AST.
 
-Sem a autorização do Windows para controlar o serviço WireSock, recusada no UAC ou
-com falha, o túnel não pausa depois da live. A live sai pelo túnel já ligado, e o
-aviso diz que a call fica na VPN até você usar **Restaurar rede**. A recusa fica
-guardada, e as lives seguintes não pedem a autorização de novo até você desmarcar
-a opção, desativar o plugin, usar **Restaurar rede** ou reabrir o Discord.
+Quando o serviço WireSock do plugin já está configurado e o perfil não mudou, a
+autorização do Windows para controlar o serviço é pedida antes de ligar o túnel.
+Recusada no UAC, o túnel não liga, e a live sai pela conexão atual, com o aviso do
+motivo. Nos outros casos, ela é pedida depois de ligar o túnel. Sem a autorização
+depois de o túnel ligar, recusada no UAC ou com falha, o túnel não pausa depois da
+live. A live sai pelo túnel já ligado, e o aviso diz que a call fica na VPN até você
+usar **Restaurar rede**. A recusa fica guardada, e as lives seguintes não pedem a
+autorização de novo até você desmarcar a opção, desativar o plugin, usar
+**Restaurar rede** ou reabrir o Discord.
 
 Ao encerrar uma live, o plugin aguarda o gateway e a confirmação do Discord. Se a
 conexão cair durante o pedido, reenvia o encerramento após retomar a sessão, sem
@@ -94,8 +98,9 @@ Você pode desligar a opção para manter o túnel ativo durante a live. Quem j�
 desligou continua com essa preferência preservada. Ao desmarcar a opção, desativar
 o plugin ou usar **Restaurar rede**, o plugin revoga a permissão de iniciar/parar o
 serviço WireSock que havia sido concedida ao usuário, também numa sessão anterior do
-Discord, e a próxima preparação pede de novo as autorizações do Windows, como no
-primeiro uso. Fechar o Discord não revoga a permissão.
+Discord, e a próxima preparação pede de novo a autorização do Windows, com um UAC
+quando o serviço do plugin e o perfil continuam os mesmos, e com dois quando o
+perfil também precisa ser atualizado. Fechar o Discord não revoga a permissão.
 Desativar o plugin nas configurações revoga a permissão sem desligar a VPN do
 plugin, e a parada dela, no reinício do Discord ou em **Restaurar rede**, volta a
 pedir o UAC.

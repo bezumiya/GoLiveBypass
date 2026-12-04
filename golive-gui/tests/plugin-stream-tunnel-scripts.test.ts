@@ -14,7 +14,7 @@ const pluginConfig = "C:\\fixture user\\plugin-vpn\\wiresock-discord.conf";
 const executable = "C:\\fixture\\wiresock-client.exe";
 const source = ts.createSourceFile("vpn-windows.ts", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts"), "utf8"), ts.ScriptTarget.Latest, true);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
-    && ["quotePowerShell", "wireSockSnapshotScript", "pauseServiceScript", "otherWireSockGuard", "serviceScript", "resumeServiceScript"].includes(node.name?.text ?? ""));
+    && ["quotePowerShell", "wireSockSnapshotScript", "pauseServiceScript", "otherWireSockGuard", "serviceScript", "pluginServiceCommand", "resumeServiceScript"].includes(node.name?.text ?? ""));
 // O script da pausa também aceita o perfil que o serviço do AST usa, e sem ele nem é montado aqui.
 const sandbox = {
     path, VPN_SERVICE_NAMES: names, WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT,

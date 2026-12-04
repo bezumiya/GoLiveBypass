@@ -898,7 +898,41 @@ export class PluginVpnController {
             const runtimeKey = runtimeConfig.trim().replace(/^"|"$/g, "").replace(/[\\/]+/g, "\\").toLowerCase();
             const activeKey = inspection.configPath?.trim().replace(/^"|"$/g, "").replace(/[\\/]+/g, "\\").toLowerCase();
             const needsMigration = inspection.active && inspection.owned && activeKey !== undefined && activeKey !== runtimeKey;
+            // Pede a permissão do AST. Recusado ou sem resposta, o pedido ainda pode ter gravado a
+            // permissão. O UAC dela pode ficar aberto por muito tempo: se a preparação foi cancelada
+            // nesse meio, a resposta dele não envia a live, não marca o controle como pronto nem guarda
+            // a recusa, e a próxima live confere a permissão de novo. Só "ok" prepara o controle. A
+            // recusa fica guardada até a próxima ação do usuário que revoga a permissão, para cada live
+            // não abrir outro UAC. A falha não fica.
+            const requestControl = async (): Promise<VpnOperationResult | null> => {
+                this.streamTunnelControlMayExist = true;
+                const control = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
+                const afterControl = interrupted();
+                if (afterControl) return afterControl;
+                this.streamTunnelControlReady = control === "ok";
+                this.streamTunnelControlDeclined = control === "declined";
+                return null;
+            };
             if (!inspection.active || this.state !== "active" || needsMigration) {
+                // Sem a permissão, depois de uma revogação por exemplo, o Windows nega a retomada sem
+                // elevação: a ativação publica o perfil com um UAC, e a permissão vem depois, com outro.
+                // Quando a ativação retomaria o serviço do plugin parado, sem migração e com o perfil
+                // publicado por último, a permissão vem antes dela, e a retomada sai com um UAC só.
+                // Recusada nesse UAC, a live sai pela conexão atual, sem ligar o túnel nem pedir o UAC
+                // da publicação, também nas lives seguintes enquanto a recusa estiver guardada. Com
+                // falha, a ativação segue como antes, e a permissão é pedida de novo depois dela.
+                if (!inspection.active && !this.streamTunnelControlReady) {
+                    const resumable = await this.streamTunnelResumable();
+                    const afterCheck = interrupted();
+                    if (afterCheck) return afterCheck;
+                    if (resumable && !this.streamTunnelControlDeclined) {
+                        this.options.log("info", "permissão do AST pedida antes de retomar o serviço WireSock");
+                        const afterControl = await requestControl();
+                        if (afterControl) return afterControl;
+                    }
+                    if (resumable && this.streamTunnelControlDeclined)
+                        return this.streamTunnelDirect("A autorização do Windows para ligar e pausar o túnel foi recusada.");
+                }
                 // A ativação que lança erro, como a adoção do túnel com outra instância do GoLiveBypass no
                 // controle da VPN, conta como a que falha.
                 let result: VpnOperationResult;
@@ -930,18 +964,8 @@ export class PluginVpnController {
                 }
             }
             if (!this.streamTunnelControlReady && !this.streamTunnelControlDeclined) {
-                // Recusado ou sem resposta, o pedido ainda pode ter gravado a permissão.
-                this.streamTunnelControlMayExist = true;
-                const control = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
-                // O UAC da permissão pode ficar aberto por muito tempo. Se a preparação foi cancelada
-                // nesse meio, a resposta dele não envia a live, não marca o controle como pronto nem
-                // guarda a recusa, e a próxima live confere a permissão de novo.
-                const afterControl = interrupted();
+                const afterControl = await requestControl();
                 if (afterControl) return afterControl;
-                // Só "ok" prepara o controle. A recusa fica guardada até a próxima ação do usuário que
-                // revoga a permissão, para cada live não abrir outro UAC. A falha não fica.
-                this.streamTunnelControlReady = control === "ok";
-                this.streamTunnelControlDeclined = control === "declined";
             }
             // Sem a permissão, a pausa depois da live não acontece: a live sai pelo túnel já ligado, com o
             // aviso de que a call fica nele. A marca `tunnelKept` leva o aviso também à live cancelada
@@ -994,6 +1018,28 @@ export class PluginVpnController {
     /** A opção do AST, sem a leitura da sessão Proton que `settings()` faz quando falta o usuário. */
     private automaticStreamTunnelEnabled(): boolean {
         return normalizeVpnSettings(this.options.readSettings()).automaticStreamTunnel === true;
+    }
+
+    /**
+     * A ativação automática retomaria o serviço do plugin sem elevação, com o perfil que ela vai
+     * publicar: o arquivo WireGuard escolhido, que ela importa como está, ou o perfil Proton salvo,
+     * quando ele ainda serve à conta e à rota. Quando ela vai gerar outro perfil, ou sem ler o arquivo,
+     * a resposta é não.
+     */
+    private async streamTunnelResumable(): Promise<boolean> {
+        let raw: string;
+        try {
+            const settings = this.settings();
+            if (settings.mode === "custom") {
+                raw = fs.readFileSync(this.resolveCustomConfigSource(settings.customConfigPath), "utf8");
+            } else {
+                if (!settings.protonUsername || !this.protonProfileReusable(settings.protonUsername, this.protonProfileSelection(settings))) return false;
+                raw = fs.readFileSync(this.profilePath, "utf8");
+            }
+        } catch {
+            return false;
+        }
+        return windows.streamTunnelServiceResumable(this.serviceConfigPath, raw, this.discordAllowedApps()).catch(() => false);
     }
 
     /**
@@ -2119,7 +2165,7 @@ export class PluginVpnController {
             if (settings.mode === "proton") {
                 if (!settings.protonUsername) throw new Error("Faça login com sua conta Proton antes de ativar.");
                 const selection = this.protonProfileSelection(settings);
-                if (!fs.existsSync(this.profilePath) || !this.protonProfileMatches(settings.protonUsername, selection) || this.protonProfileOnExcludedRoute(selection)) {
+                if (!this.protonProfileReusable(settings.protonUsername, selection)) {
                     const generated = await proton.generateOptimalProtonConfig(this.dataDir, {
                         username: settings.protonUsername,
                         country: selection.country,
@@ -3371,6 +3417,11 @@ export class PluginVpnController {
         } catch {
             return false;
         }
+    }
+
+    /** O perfil Proton salvo serve à conta e à rota escolhidas, e a ativação no Windows não gera outro. */
+    private protonProfileReusable(username: string, selection: ProtonProfileSelection): boolean {
+        return fs.existsSync(this.profilePath) && this.protonProfileMatches(username, selection) && !this.protonProfileOnExcludedRoute(selection);
     }
 
     // Um perfil automático salvo antes da exclusão não pode manter o usuário numa rota excluída.

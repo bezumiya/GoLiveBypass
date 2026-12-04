@@ -1518,13 +1518,21 @@ try {
     }
 }
 
+/**
+ * O comando do serviço do plugin que a retomada sem elevação confere antes de iniciá-lo, o mesmo que o
+ * script elevado grava no serviço.
+ */
+function pluginServiceCommand(executable: string, configPath: string): string {
+    return `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
+}
+
 // A leitura do estado vem no mesmo script, depois do catch da retomada, num try só dela e sem exit:
 // um erro do WMI logo depois do Start-Service só deixa o script sem a leitura, e quem chama confirma
 // o estado com outra inspeção. Fora de um try, esse erro fazia o script sair com erro, e a retomada
 // que tinha funcionado caía na publicação com UAC, que para e reinicia o serviço. `configPath` é o
 // perfil do serviço e `pluginConfigPath`, o do plugin, que a conferência de outro WireSock também aceita.
 function resumeServiceScript(executable: string, configPath: string, pluginConfigPath: string): string {
-    const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
+    const expected = pluginServiceCommand(executable, configPath);
     const guard = otherWireSockGuard([configPath, pluginConfigPath], false);
     return `$ErrorActionPreference='Stop'
 ${guard.define}
@@ -1634,6 +1642,44 @@ function writePublishedServiceProfile(recordPath: string, digest: string | null,
 }
 
 /**
+ * O perfil como o serviço do plugin o lê, o SHA-256 dele e o registro da última publicação, ao lado
+ * do perfil do plugin. A retomada sem elevação só vale quando o registro tem esse SHA-256.
+ */
+function serviceProfilePublication(configPath: string, rawConfig: string, allowedApps: string): { sanitized: string; digest: string; record: string } {
+    const sanitized = sanitizeWireGuardConfig(rawConfig, allowedApps);
+    return {
+        sanitized,
+        digest: crypto.createHash("sha256").update(sanitized, "utf8").digest("hex"),
+        record: path.join(path.dirname(path.resolve(configPath)), PUBLISHED_SERVICE_PROFILE_FILE),
+    };
+}
+
+/**
+ * A ativação automática deste perfil retomaria o serviço do plugin sem elevação, como em
+ * startWireSockService: o perfil é o último que o script elevado publicou, e o serviço está
+ * registrado com o comando que a retomada confere, para o SDK numa das pastas aceitas. A leitura do
+ * serviço, sem elevação, só roda com o registro certo. Sem o registro, com outro perfil, sem o
+ * serviço, com outro comando ou sem a leitura, a resposta é false, e nada muda no Windows.
+ */
+export async function streamTunnelServiceResumable(configPath: string, rawConfig: string, allowedAppPaths: string[]): Promise<boolean> {
+    if (!isWindows() || process.arch !== "x64") return false;
+    try {
+        if (!validateWireGuardProfile(rawConfig).valid) return false;
+        const { digest, record } = serviceProfilePublication(configPath, rawConfig, formatAllowedApps(allowedAppPaths));
+        if (readPublishedServiceProfile(record) !== digest) return false;
+        const serviceTarget = streamTunnelServiceConfigPath();
+        const expected = candidatePairs().map(pair => pluginServiceCommand(pair.executable, serviceTarget));
+        if (expected.length === 0) return false;
+        const names = ["wiresock-client-service"];
+        const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", wireSockSnapshotScript(names)], 8000, { readOnly: true });
+        const command = parseWireSockSnapshot(output, names)?.services[0]?.command;
+        return typeof command === "string" && expected.includes(command);
+    } catch {
+        return false;
+    }
+}
+
+/**
  * O serviço do plugin ficou ligado ao lado de outro WireSock. Leva `serviceStarted` e `residual`:
  * quem chama não consegue pará-lo por essa leitura e fica com o lock, em recuperação manual.
  */
@@ -1676,12 +1722,10 @@ export async function startWireSockService(
     const target = path.resolve(configPath);
     const serviceTarget = streamTunnelServiceConfigPath();
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    const sanitized = sanitizeWireGuardConfig(rawConfig, allowedApps);
+    const { sanitized, digest, record: publishedRecord } = serviceProfilePublication(target, rawConfig, allowedApps);
     const staging = `${target}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(staging, sanitized, "utf8");
     fs.renameSync(staging, target);
-    const digest = crypto.createHash("sha256").update(sanitized, "utf8").digest("hex");
-    const publishedRecord = path.join(path.dirname(target), PUBLISHED_SERVICE_PROFILE_FILE);
 
     let resumed = false;
     let resumedInspection: WireSockInspection | null = null;
