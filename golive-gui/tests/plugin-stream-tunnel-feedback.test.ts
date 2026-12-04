@@ -8,7 +8,7 @@ import { StreamTunnelSessions, StreamTunnelStops } from "../../goLiveBypass/stre
 
 const source = ts.createSourceFile("index.tsx", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
-    && ["showStreamTunnelFeedback", "pluginEnabled", "streamTunnelActive", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch",
+    && ["showStreamTunnelFeedback", "pluginEnabled", "customVpnFileMissing", "protonAccountCheck", "streamTunnelActive", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch",
         "streamTunnelSessionKey", "watchStreamWithTunnel", "stopStreamTunnelSession", "sendStreamDelete", "stopStreamWithTunnel"].includes(node.name?.text ?? ""));
 // O estado da revogação vem da fonte, com o valor inicial dela, e não do fixture.
 const state = source.statements.filter(node => ts.isVariableStatement(node)
@@ -128,6 +128,145 @@ describe("feedback das etapas do AST", () => {
         expect(send).toHaveBeenCalledOnce();
         expect(app.Native.prepareStreamTunnel).not.toHaveBeenCalled();
         expect(app.showToast).not.toHaveBeenCalled();
+    });
+
+    // O modo de arquivo WireGuard sem o arquivo não tem o que iniciar. A conta Proton quem confere é o
+    // processo principal, porque o usuário do login não fica nas configurações do renderer.
+    it("sem o arquivo WireGuard no modo personalizado, a live sai sem o AST, sem aviso nem pedido ao processo principal", async () => {
+        const app = fixture();
+        const send = vi.fn();
+        for (const customConfigPath of ["", "  "]) {
+            Object.assign(app.settings.store, { vpnMode: "custom", customConfigPath });
+            app.requestStreamWithTunnel("own", send);
+        }
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(app.Native.prepareStreamTunnel).not.toHaveBeenCalled();
+        expect(app.showToast).not.toHaveBeenCalled();
+        // Com o arquivo, e no modo Proton mesmo sem o usuário nas configurações do renderer, o AST prepara.
+        Object.assign(app.settings.store, { customConfigPath: "C:\\fixture.conf" });
+        app.requestStreamWithTunnel("guild:1:2:4", send);
+        Object.assign(app.settings.store, { vpnMode: "proton", protonUsername: "" });
+        app.requestStreamWithTunnel("guild:1:2:5", send);
+        await flush();
+        expect(app.Native.prepareStreamTunnel).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledTimes(4);
+    });
+
+    // O usuário do login Proton fica só nas configurações do processo principal, e o AST pergunta a ele
+    // pela conta antes do aviso. Sem a resposta, quem decide é a preparação.
+    it("no modo Proton sem a conta no processo principal, a live sai sem o AST, sem aviso nem preparação", async () => {
+        const app = fixture();
+        const getProtonSettings = vi.fn()
+            .mockResolvedValueOnce({ mode: "proton", protonUsername: "", sessionUsername: null })
+            .mockResolvedValueOnce({ mode: "proton", protonUsername: "", sessionUsername: "conta@fixture" })
+            .mockRejectedValueOnce(new Error("fixture"));
+        (app.Native as Record<string, unknown>).getProtonSettings = getProtonSettings;
+        Object.assign(app.settings.store, { vpnMode: "proton", protonUsername: "" });
+        const send = vi.fn();
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(send).toHaveBeenCalledOnce();
+        expect(app.Native.prepareStreamTunnel).not.toHaveBeenCalled();
+        expect(app.streamTunnelGateway.prepare).not.toHaveBeenCalled();
+        expect(app.showToast).not.toHaveBeenCalled();
+        // Com a sessão salva, e sem a resposta, o AST prepara, com o aviso.
+        app.requestStreamWithTunnel("guild:1:2:4", send);
+        app.requestStreamWithTunnel("guild:1:2:5", send);
+        await flush();
+        expect(getProtonSettings).toHaveBeenCalledTimes(3);
+        expect(app.Native.prepareStreamTunnel).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledTimes(3);
+        expect(app.showToast.mock.calls[0][0]).toBe("AST: preparando a VPN para assistir à live...");
+    });
+
+    it("sem a conta Proton, a live ainda faz antes a retomada do gateway que uma preparação descartada deixou", async () => {
+        const app = fixture();
+        app.Native.prepareStreamTunnel.mockResolvedValueOnce({ success: false, state: "active", suppressed: true } as never);
+        const first = vi.fn();
+        app.requestStreamWithTunnel("own", first);
+        await flush();
+        expect(first).not.toHaveBeenCalled();
+        (app.Native as Record<string, unknown>).getProtonSettings = vi.fn(async () => ({ mode: "proton", protonUsername: "", sessionUsername: null }));
+        const second = vi.fn();
+        app.requestStreamWithTunnel("own", second);
+        await flush();
+        expect(second).toHaveBeenCalledOnce();
+        expect(app.Native.prepareStreamTunnel).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledWith(expect.anything(), app.FluxDispatcher, true);
+    });
+
+    // Sem o AST pronto, a live não fica presa: ela sai pela conexão atual, com o aviso do motivo. O
+    // gateway é retomado antes quando o túnel iniciou ou o estado dele ficou desconhecido.
+    it.each([true, false])("a live sai sem o AST pronto, com o aviso do motivo; túnel iniciado: %s", async tunnelStarted => {
+        const app = fixture();
+        app.Native.prepareStreamTunnel.mockResolvedValueOnce({ success: false, direct: true, state: "active", tunnelStarted, error: "Não consegui confirmar o estado do WireSock." } as never);
+        const send = vi.fn();
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledWith(expect.anything(), app.FluxDispatcher, tunnelStarted);
+        expect(send).toHaveBeenCalledOnce();
+        expect(app.showToast.mock.calls.map(([text, kind]) => [text, kind])).toEqual([
+            ["AST: preparando a VPN para iniciar sua live...", "message"],
+            ["AST: Não consegui confirmar o estado do WireSock. A live seguiu pela conexão atual.", "failure"],
+        ]);
+        expect(app.stopStreamTunnelSession({ streamKey: "guild:1:2:3" })).toBe("sent");
+    });
+
+    // Cancelada durante a preparação, a live não sai. Se a preparação deixou o túnel ligado sem a
+    // autorização da pausa, a call segue na VPN, e o aviso diz isso, sem a parte da live. Outro motivo
+    // não mostra nada, e o pedido substituído por um repetido segue com o aviso do novo.
+    it.each(["own", "guild:1:2:4"])("a live cancelada que deixa o túnel ligado sem a autorização da pausa avisa que a call fica na VPN; %s", async key => {
+        const warning = "A autorização do Windows para pausar o túnel foi recusada. A call fica na VPN até você usar Restaurar rede.";
+        const streamKey = key === "own" ? "guild:1:2:3" : key;
+        const failures = (app: ReturnType<typeof fixture>) => app.showToast.mock.calls.filter(([, kind]) => kind === "failure").map(([text]) => text);
+        const cancelDuring = async (result: Record<string, unknown>) => {
+            const app = fixture();
+            let finish!: (value: unknown) => void;
+            app.Native.prepareStreamTunnel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+            const send = vi.fn();
+            app.requestStreamWithTunnel(key, send);
+            await flush();
+            app.stopStreamTunnelSession({ streamKey });
+            finish({ success: false, direct: true, state: "active", tunnelStarted: true, ...result });
+            await flush();
+            expect(send).not.toHaveBeenCalled();
+            return failures(app);
+        };
+        expect(await cancelDuring({ tunnelKept: true, error: warning })).toEqual([`AST: ${warning}`]);
+        expect(await cancelDuring({ error: "Não consegui confirmar o estado do WireSock." })).toEqual([]);
+        const app = fixture();
+        let finish!: (value: unknown) => void;
+        app.Native.prepareStreamTunnel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+        const send = vi.fn();
+        app.requestStreamWithTunnel(key, send);
+        app.requestStreamWithTunnel(key, send);
+        await flush();
+        finish({ success: false, direct: true, state: "active", tunnelStarted: true, tunnelKept: true, error: warning });
+        await flush();
+        expect(send).toHaveBeenCalledOnce();
+        expect(failures(app)).toEqual([]);
+    });
+
+    // A live que segue sem o AST, com outro WireSock ativo ou a opção desmarcada durante a preparação,
+    // não tem aviso. Ela só espera a retomada do gateway quando o túnel do plugin iniciou.
+    it("a live que segue sem o AST espera a retomada do gateway só depois de o túnel iniciar, sem aviso", async () => {
+        const app = fixture();
+        app.Native.prepareStreamTunnel
+            .mockResolvedValueOnce({ success: true, suppressed: true, state: "active", tunnelStarted: true } as never)
+            .mockResolvedValueOnce({ success: true, suppressed: true, state: "inactive", tunnelStarted: false } as never);
+        const send = vi.fn();
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledOnce();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledWith(expect.anything(), app.FluxDispatcher, true);
+        expect(send).toHaveBeenCalledOnce();
+        app.requestStreamWithTunnel("guild:1:2:4", send);
+        await flush();
+        expect(app.streamTunnelGateway.prepare).toHaveBeenCalledOnce();
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(app.showToast.mock.calls.map(([, kind]) => kind)).toEqual(["message", "message"]);
     });
 
     it.each([false, true])("anuncia retorno à rede direta somente após uma pausa real; suprimida: %s", async suppressed => {

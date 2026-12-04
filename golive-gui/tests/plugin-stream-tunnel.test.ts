@@ -223,6 +223,20 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         expect(send).toHaveBeenCalledOnce();
     });
 
+    // Sem o AST pronto, a live sai pela conexão atual, e o pedido conta como enviado, com os envios que
+    // esperavam por ele.
+    it("resultado direto ainda envia o pedido, que conta como enviado no encerramento", async () => {
+        const sessions = new StreamTunnelSessions();
+        const sent: string[] = [];
+        let finish!: (result: { success: boolean; direct: boolean; error: string }) => void;
+        const creating = sessions.start("own", () => new Promise(resolve => { finish = resolve; }), () => sent.push("create"));
+        sessions.follow("own", () => sent.push("watch-own"), vi.fn());
+        finish({ success: false, direct: true, error: "fixture" });
+        expect(await creating).toEqual({ success: false, direct: true, error: "fixture" });
+        expect(sent).toEqual(["create", "watch-own"]);
+        expect(sessions.stop("own")).toBe("sent");
+    });
+
     it("desativar o plugin cancela pedidos que ainda aguardam o túnel", async () => {
         const sessions = new StreamTunnelSessions();
         let finish!: (result: { success: boolean }) => void;
@@ -255,6 +269,26 @@ describe("coordenação de lives transmitidas e assistidas", () => {
         expect(await first).toMatchObject({ suppressed: true });
         expect(firstSend).not.toHaveBeenCalled();
         expect(secondSend).toHaveBeenCalledOnce();
+    });
+
+    // O pedido que sai antes do envio diz se foi cancelado, para o aviso do túnel que a preparação
+    // deixou ligado. O substituído por um repetido não conta como cancelado.
+    it("o pedido parado durante a preparação volta como cancelado, e o substituído por um repetido não", async () => {
+        const sessions = new StreamTunnelSessions();
+        let finish!: (result: { success: boolean; direct?: boolean }) => void;
+        const stopped = sessions.start(FRIEND, () => new Promise(resolve => { finish = resolve; }), vi.fn());
+        sessions.stop(FRIEND);
+        finish({ success: false, direct: true });
+        expect(await stopped).toEqual({ success: false, suppressed: true, cancelled: true });
+        let fail!: (error: Error) => void;
+        const rejected = sessions.start(OTHER, () => new Promise((_resolve, reject) => { fail = reject; }), vi.fn());
+        sessions.stop(OTHER);
+        fail(new Error("fixture"));
+        expect(await rejected).toEqual({ success: false, suppressed: true, cancelled: true });
+        const replaced = sessions.start(FRIEND, () => new Promise(resolve => { finish = resolve; }), vi.fn());
+        await sessions.start(FRIEND, async () => ({ success: true }), vi.fn());
+        finish({ success: false, direct: true });
+        expect(await replaced).toEqual({ success: false, suppressed: true });
     });
 
     // A guarda do encerramento e o STREAM_STOP chamam o stop da mesma live, em qualquer ordem, e só a
@@ -957,16 +991,45 @@ describe("ciclo automático do túnel Windows", () => {
         expect(log).not.toHaveBeenCalledWith("warn", expect.stringContaining("o túnel anterior continua ativo"), expect.anything());
     });
 
-    // O UAC recusado ("declined") não conta como permissão concedida: como a falha, deixa o
-    // controle por preparar e a próxima live pede de novo.
-    it.each(["declined", "failed"] as const)("pede a retomada do gateway na nova tentativa depois de iniciar o túnel e a permissão voltar %s", async permission => {
+    // Sem a permissão do AST, recusada no UAC ou com falha, o túnel iniciado não pausa depois da live.
+    // A live sai por ele, com a retomada do gateway que o início deixou pendente e o aviso de que a call
+    // fica na VPN.
+    it.each([
+        ["declined", "A autorização do Windows para pausar o túnel foi recusada. A call fica na VPN até você usar Restaurar rede."],
+        ["failed", "Não consegui a autorização do Windows para pausar o túnel. A call fica na VPN até você usar Restaurar rede."],
+    ] as const)("a permissão que volta %s deixa a live sair pelo túnel iniciado, com a retomada do gateway e o aviso", async (permission, warning) => {
         await instance.shutdown(false);
         vi.mocked(windows.startWireSockService).mockClear();
+        vi.mocked(windows.stopOwnedWireSock).mockClear();
         vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockResolvedValueOnce(permission);
-        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, state: "active", error: expect.stringContaining("Autorize o controle") });
-        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: true });
-        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active", tunnelStarted: false });
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, direct: true, state: "active", tunnelStarted: true, tunnelKept: true, error: warning });
         expect(windows.startWireSockService).toHaveBeenCalledOnce();
+        // A call fica na VPN: sem a permissão, a pausa não acontece.
+        expect(await instance.pauseStreamTunnel(KEY)).toMatchObject({ success: true, suppressed: true });
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+    });
+
+    it("a falha da permissão não fica guardada: a live seguinte pede a permissão de novo", async () => {
+        await instance.shutdown(false);
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockResolvedValueOnce("failed");
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, direct: true, tunnelStarted: true });
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, state: "active", tunnelStarted: false });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
+    });
+
+    // A opção desmarcada com o UAC da permissão aberto deixa a live seguir como sem o AST, com a
+    // retomada do gateway que o início deixou pendente, e a recusa dada nesse UAC não fica guardada.
+    it("desmarcar a opção com o UAC da permissão aberto e a resposta declined deixa a live sair sem o AST", async () => {
+        await instance.shutdown(false);
+        let answerUac!: (result: windows.WireSockElevationResult) => void;
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockImplementationOnce(() => new Promise(resolve => { answerUac = resolve; }));
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(answerUac).toBeTypeOf("function"));
+        automaticStreamTunnel = false;
+        answerUac("declined");
+        expect(await prepare).toEqual({ success: true, suppressed: true, state: "active", tunnelStarted: true });
+        automaticStreamTunnel = true;
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, state: "active", tunnelStarted: false });
         expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
     });
 
@@ -1023,6 +1086,22 @@ describe("ciclo automático do túnel Windows", () => {
         expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
     });
 
+    // A recusa fica guardada, e cada live não abre outro UAC da permissão. Só as ações do usuário que
+    // revogam a permissão a esquecem. Ativar pelo painel não está entre elas.
+    it.each(releases)("a permissão recusada não é pedida de novo a cada live, até %s", async (_name, release) => {
+        await instance.shutdown(false);
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockResolvedValueOnce("declined");
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, direct: true, tunnelStarted: true });
+        const declined = { success: false, direct: true, state: "active", tunnelStarted: false, tunnelKept: true, error: expect.stringContaining("foi recusada") };
+        expect(await instance.prepareStreamTunnel()).toEqual(declined);
+        await instance.enable();
+        expect(await instance.prepareStreamTunnel()).toEqual(declined);
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
+        await release(instance);
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, state: "active" });
+        expect(windows.ensureStreamTunnelControl).toHaveBeenCalledTimes(2);
+    });
+
     it("Ativar pelo painel não faz esquecer a permissão dada antes, e desmarcar a opção depois a revoga", async () => {
         await instance.enable();
         vi.mocked(windows.revokeStreamTunnelControl).mockClear();
@@ -1063,7 +1142,7 @@ describe("ciclo automático do túnel Windows", () => {
         expect(await instance.releaseStreamTunnelControl()).toBe(true);
         expect(windows.revokeStreamTunnelControl).toHaveBeenCalledOnce();
         vi.mocked(windows.ensureStreamTunnelControl).mockClear().mockResolvedValueOnce("declined");
-        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, error: expect.stringContaining("Autorize o controle") });
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, direct: true, error: expect.stringContaining("foi recusada") });
         expect(windows.ensureStreamTunnelControl).toHaveBeenCalledOnce();
         expect(await instance.releaseStreamTunnelControl()).toBe(true);
         expect(windows.revokeStreamTunnelControl).toHaveBeenCalledTimes(2);
@@ -1213,6 +1292,81 @@ describe("ciclo automático do túnel Windows", () => {
         await cancelled;
     });
 
+    // As outras etapas demoradas: a primeira leitura do WireSock e a ativação que dá certo, também com a
+    // recusa da permissão guardada. O cancelamento nelas descarta a live sem pedir a permissão.
+    const startPending = () => {
+        let finishStart!: () => void;
+        vi.mocked(windows.startWireSockService).mockImplementationOnce((configPath, _raw, apps) => new Promise(resolve => {
+            finishStart = () => {
+                inspection = { ...inspection, active: true, owned: true };
+                resolve({ configPath, executable: "fixture.exe", allowedApps: apps.join(", "), serviceReused: true });
+            };
+        }));
+        return () => finishStart;
+    };
+
+    it.each(cancels)("%s durante a primeira leitura do WireSock descarta a live sem pedir a permissão", async (_name, cancel) => {
+        let answerRead!: () => void;
+        vi.mocked(windows.inspectWireSockUntilReliableAsync).mockImplementationOnce(() => new Promise(resolve => { answerRead = () => resolve(inspection); }));
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(answerRead).toBeTypeOf("function"));
+        const cancelled = cancel(instance);
+        answerRead();
+        expect(await prepare).toMatchObject({ success: false, suppressed: true });
+        await cancelled;
+        pluginEnabled = true;
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    it.each(cancels)("%s durante a ativação que dá certo descarta a live sem pedir a permissão", async (_name, cancel) => {
+        await instance.shutdown(false);
+        const finish = startPending();
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(finish()).toBeTypeOf("function"));
+        const cancelled = cancel(instance);
+        finish()();
+        expect(await prepare).toMatchObject({ success: false, suppressed: true });
+        await cancelled;
+        pluginEnabled = true;
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    it.each(cancels)("%s durante a ativação que dá certo, com a recusa guardada, descarta a live em vez de deixá-la sair", async (_name, cancel) => {
+        await instance.shutdown(false);
+        vi.mocked(windows.ensureStreamTunnelControl).mockResolvedValueOnce("declined");
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, direct: true });
+        await instance.shutdown(false);
+        const finish = startPending();
+        const prepare = instance.prepareStreamTunnel();
+        await vi.waitFor(() => expect(finish()).toBeTypeOf("function"));
+        const cancelled = cancel(instance);
+        finish()();
+        expect(await prepare).toMatchObject({ success: false, suppressed: true });
+        await cancelled;
+        pluginEnabled = true;
+    });
+
+    // Outra instância do GoLiveBypass, de outro Discord aberto como o PTB, ligou a VPN do plugin: o túnel
+    // é do plugin, mas o lock é dela, que está viva. A adoção recusada conta como a ativação que falha,
+    // e a live sai pela conexão atual com o motivo, sem mexer no túnel nem no lock.
+    it("outra instância no controle da VPN deixa a live sair pela conexão atual, com o motivo", async () => {
+        await instance.shutdown(false);
+        fs.writeFileSync(instance.paths.ownerPath, JSON.stringify({ kind: VPN_OWNER_KIND, pid: process.ppid, generation: 7, profilePath: instance.paths.profilePath, configPath: instance.paths.serviceConfigPath, restarting: false, createdAt: Date.now() + 1 }));
+        inspection = { ...inspection, active: true, owned: true, services: ["wiresock-client-service"], processIds: [4242] };
+        vi.mocked(windows.startWireSockService).mockClear();
+        vi.mocked(windows.stopOwnedWireSock).mockClear();
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        // O aviso leva só a primeira frase do erro, como na ativação que falha.
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, direct: true, error: "Outra instância do GoLiveBypass já controla a VPN" });
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+        expect(JSON.parse(fs.readFileSync(instance.paths.ownerPath, "utf8"))).toMatchObject({ pid: process.ppid });
+        fs.rmSync(instance.paths.ownerPath);
+    });
+
     it("mantém a ativação automática desligada quando a opção foi desmarcada", async () => {
         await instance.shutdown(false);
         automaticStreamTunnel = false;
@@ -1230,7 +1384,7 @@ describe("ciclo automático do túnel Windows", () => {
 
     it("preserva VPN externa, inspeção desconhecida e configuração desligada", async () => {
         inspection = { ...inspection, owned: false, origin: "external" };
-        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false });
+        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: true, suppressed: true });
         await instance.pauseStreamTunnel(KEY);
         inspection = { ...inspection, reliable: false };
         await instance.pauseStreamTunnel(KEY);
@@ -1367,19 +1521,20 @@ describe("ciclo automático do túnel Windows", () => {
     };
 
     // O serviço do plugin ligado ao lado de outro WireSock: a parada própria recusa essa leitura, e
-    // soltar o lock deixaria o serviço sem dono.
+    // soltar o lock deixaria o serviço sem dono. A live sai pela conexão atual, com a retomada do
+    // gateway e o aviso, que pede Restaurar rede quando a leitura de depois mostra os dois.
     it.each([
         ["erro comum e a releitura com o serviço próprio ao lado de outro WireSock", () => ({
             ...inspection, active: true, owned: false, origin: "mixed" as const, reason: "fixture: WireSock próprio e externo",
             services: ["wiresock-client-service"], processIds: [4242, 5151], ownServices: ["wiresock-client-service"], ownProcessIds: [4242],
-        }), () => new Error("fixture: a ativação falhou")],
+        }), () => new Error("fixture: a ativação falhou"), "Outro WireSock está ativo, e o serviço do plugin ficou ligado ao lado dele. Desative o outro WireSock e use Restaurar rede."],
         ["o erro residual do início e a releitura desconhecida", unknownRead,
-            () => Object.assign(new Error("fixture: serviço ao lado de outro WireSock"), { serviceStarted: true, residual: true })],
-    ])("ativação automática que falha com %s fica na recuperação manual, com o lock e sem watchdog", async (_name, read, error) => {
+            () => Object.assign(new Error("fixture: serviço ao lado de outro WireSock"), { serviceStarted: true, residual: true }), null],
+    ])("ativação automática que falha com %s fica na recuperação manual, com o lock e sem watchdog", async (_name, read, error, warning) => {
         await pauseCleanly();
         const failure = error();
         startFails(read, failure);
-        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, state: "recovery_required", error: failure.message });
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, direct: true, state: "recovery_required", tunnelStarted: true, error: warning ?? failure.message });
         expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
         expect(JSON.parse(fs.readFileSync(instance.paths.ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
         const log = (instance as unknown as { options: { log: ReturnType<typeof vi.fn> } }).options.log;
@@ -1393,22 +1548,105 @@ describe("ciclo automático do túnel Windows", () => {
         await pauseCleanly();
         vi.mocked(windows.stopOwnedWireSock).mockResolvedValueOnce({ stopped: false, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false, error: "fixture: estado desconhecido" });
         startFails(unknownRead, Object.assign(new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação."), { serviceStarted: true }));
-        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, state: "recovery_required", error: "A ativação falhou e a rede não foi restaurada: fixture: estado desconhecido." });
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, direct: true, state: "recovery_required", tunnelStarted: true, error: "A ativação falhou e a rede não foi restaurada: fixture: estado desconhecido." });
         expect(windows.stopOwnedWireSock).toHaveBeenCalledOnce();
         expect(JSON.parse(fs.readFileSync(instance.paths.ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
     });
 
-    // Só a ativação pelo painel retoma a GUI. O início automático que encontra o túnel dela falha sem pará-lo.
-    it("início automático que encontra a GUI ativa durante a ativação falha sem parar o túnel dela", async () => {
+    // Só a ativação pelo painel retoma a GUI. O início automático que encontra o túnel dela falha sem
+    // pará-lo, e a live sai sem aviso pelo túnel da GUI, com a retomada do gateway.
+    it("início automático que encontra a GUI ativa durante a ativação deixa a live sair sem parar o túnel dela", async () => {
         await pauseCleanly();
         const takeover = vi.spyOn(windows, "stopManagedWireSock").mockResolvedValue({ stopped: true, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false });
         startFails(() => ({
             ...inspection, active: true, owned: false, origin: "gui" as const, reason: "fixture: GUI ativa",
             services: [], processIds: [5151], managedServices: [], managedProcessIds: [5151],
         }), new Error("Outro WireSock está ativo. Desative-o antes de usar a VPN do plugin."));
-        expect(await instance.prepareStreamTunnel()).toMatchObject({ success: false, state: "inactive", error: "Outro WireSock está ativo. Desative-o antes de usar a VPN do plugin." });
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, suppressed: true, state: "inactive", tunnelStarted: true });
         expect(takeover).not.toHaveBeenCalled();
         expect(windows.startWireSockService).toHaveBeenCalledOnce();
         expect(relaunch).not.toHaveBeenCalled();
+    });
+
+    // O AST nunca piora a live: quando não prepara o túnel próprio, ela sai como sem ele. O aviso leva só
+    // a primeira frase do erro da ativação, porque a live já saiu, e o erro inteiro vai ao log.
+    it.each([
+        ["Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.", "Não foi possível configurar/iniciar o serviço WireSock"],
+        ["Não consegui conferir o WireSock instalado porque o Windows demorou a responder. Nada foi reinstalado. Tente de novo.", "Não consegui conferir o WireSock instalado porque o Windows demorou a responder"],
+    ])("a ativação que falha deixa a live sair pela conexão atual, com a primeira frase do erro no aviso: %s", async (error, reason) => {
+        await pauseCleanly();
+        startFails(() => inspection, new Error(error));
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, direct: true, state: "inactive", tunnelStarted: true, error: reason });
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+        const log = (instance as unknown as { options: { log: ReturnType<typeof vi.fn> } }).options.log;
+        expect(log).toHaveBeenCalledWith("warn", "AST não ficou pronto, e a live segue pela conexão atual", { motivo: error });
+    });
+
+    it("sem confirmar o estado do WireSock, a live sai pela conexão atual com a retomada do gateway", async () => {
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        inspection = unknownRead();
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: false, direct: true, state: "active", tunnelStarted: true, error: "Não consegui confirmar o estado do WireSock." });
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    // Outro WireSock sozinho, da GUI ou do usuário, já cuida do Discord, e a live sai sem aviso. Ao lado
+    // do serviço do plugin, ela sai com o aviso para usar Restaurar rede. Nenhum túnel é parado.
+    const besideWarning = "Outro WireSock está ativo, e o serviço do plugin ficou ligado ao lado dele. Desative o outro WireSock e use Restaurar rede.";
+    const own = { ownServices: ["wiresock-client-service"], ownProcessIds: [4242] };
+    it.each([
+        ["da GUI", { origin: "gui" as const, services: [], processIds: [5151], managedProcessIds: [5151] }, null],
+        ["do usuário", { origin: "external" as const, services: ["wiresock-externo"], processIds: [5151] }, null],
+        ["do usuário ao lado da GUI", { origin: "mixed" as const, services: ["wiresock-externo"], processIds: [5151, 6161], managedProcessIds: [6161] }, null],
+        ["da GUI ao lado do serviço do plugin", { origin: "managed" as const, services: ["wiresock-client-service"], processIds: [4242, 6161], managedProcessIds: [6161], ...own }, besideWarning],
+        ["do usuário ao lado do serviço do plugin", { origin: "mixed" as const, services: ["wiresock-client-service", "wiresock-externo"], processIds: [4242, 5151], ...own }, besideWarning],
+    ])("outro WireSock ativo %s deixa a live sair sem iniciar nem parar túnel", async (_name, read, warning) => {
+        await instance.shutdown(false);
+        vi.mocked(windows.stopOwnedWireSock).mockClear();
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        inspection = { ...inspection, active: true, owned: false, reason: "fixture: outro WireSock", managedServices: [], ...read };
+        expect(await instance.prepareStreamTunnel()).toEqual(warning
+            ? { success: false, direct: true, state: "inactive", tunnelStarted: false, error: warning }
+            : { success: true, suppressed: true, state: "inactive", tunnelStarted: false });
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(windows.stopOwnedWireSock).not.toHaveBeenCalled();
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    // Sem a conta Proton ou o arquivo .conf, o AST não tem túnel para preparar: a live sai como sem ele,
+    // sem ler o WireSock nem pedir UAC.
+    it.each([
+        ["o arquivo WireGuard no modo personalizado", { mode: "custom", customConfigPath: "" }],
+        ["a conta Proton no modo Proton", { mode: "proton", protonUsername: "" }],
+    ])("sem %s, a live sai sem o AST e sem ler o WireSock", async (_name, vpn) => {
+        await instance.shutdown(false);
+        instance = new PluginVpnController({
+            dataDir: root,
+            guiDataDir: path.join(root, "gui"),
+            readSettings: () => ({ ...vpn, automaticStreamTunnel }),
+            isEnabled: () => pluginEnabled,
+            log: vi.fn(),
+            requestRelaunch: relaunch,
+        });
+        await instance.initialize();
+        vi.mocked(windows.inspectWireSockUntilReliableAsync).mockClear();
+        vi.mocked(windows.ensureStreamTunnelControl).mockClear();
+        expect(await instance.prepareStreamTunnel()).toEqual({ success: true, state: "inactive", suppressed: true });
+        expect(windows.inspectWireSockUntilReliableAsync).not.toHaveBeenCalled();
+        expect(windows.startWireSockService).not.toHaveBeenCalled();
+        expect(windows.ensureStreamTunnelControl).not.toHaveBeenCalled();
+    });
+
+    // A otimização, a troca de rota e o login Proton mexem no perfil: a live pedida durante elas é
+    // descartada de propósito, com o aviso para aguardar.
+    it("a live pedida durante outra operação VPN é descartada, com o aviso para aguardar que vale também para assistir", async () => {
+        const busy = instance as unknown as { optimization: { id: string; controller: AbortController } | null };
+        busy.optimization = { id: "fixture", controller: new AbortController() };
+        try {
+            expect(await instance.prepareStreamTunnel()).toEqual({ success: false, state: "active", error: "Aguarde a operação VPN atual terminar antes de transmitir ou assistir." });
+        } finally {
+            busy.optimization = null;
+        }
     });
 });

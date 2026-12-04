@@ -65,6 +65,25 @@ Os toasts do AST avisam quando a VPN está sendo preparada para transmitir ou
 assistir, quando a conexão da live é solicitada e quando o túnel foi desligado
 para retornar à rede direta. Falhas aparecem como avisos de erro.
 
+Quando o AST não fica pronto, a live segue mesmo assim. Sem a conta Proton ou o
+arquivo WireGuard, ou com outro WireSock ativo, como o da GUI ou um WireSock seu,
+a live sai como sem o AST, sem aviso de erro. Sem a conta Proton ou o arquivo
+WireGuard, nem o aviso de preparação aparece. Quando o AST não consegue preparar o
+túnel, com uma leitura do WireSock incompleta, uma ativação que falha ou o serviço
+do plugin ligado ao lado de outro WireSock, a live sai pela conexão atual, e um
+aviso de erro diz o motivo. Se o túnel pode ter iniciado, a sessão de conexão do
+Discord é retomada antes do pedido da live. Se o Discord não confirma essa sessão
+em 30 segundos, ou se o plugin não responde, a live não sai, e o aviso pede para
+conferir o painel VPN. Com a VPN do plugin configurada, durante a otimização, a
+troca de rota ou o login Proton, a live não sai, e o aviso pede para aguardar essa
+operação. No primeiro login Proton, ainda sem a conta, ela sai como sem o AST.
+
+Sem a autorização do Windows para controlar o serviço WireSock, recusada no UAC ou
+com falha, o túnel não pausa depois da live. A live sai pelo túnel já ligado, e o
+aviso diz que a call fica na VPN até você usar **Restaurar rede**. A recusa fica
+guardada, e as lives seguintes não pedem a autorização de novo até você desmarcar
+a opção, desativar o plugin, usar **Restaurar rede** ou reabrir o Discord.
+
 Ao encerrar uma live, o plugin aguarda o gateway e a confirmação do Discord. Se a
 conexão cair durante o pedido, reenvia o encerramento após retomar a sessão, sem
 reativar a VPN. Quando o pedido da live nem chegou a sair, encerrada ou cancelada

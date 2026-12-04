@@ -188,7 +188,9 @@ export class StreamTunnelObserver {
     }
 }
 
-type StreamTunnelResult = Pick<VpnOperationResult, "success" | "suppressed" | "error">;
+// `cancelled`: o pedido saiu durante a preparação e não sobrou outro para a live, como no cancelamento.
+// Com um pedido repetido no lugar dele, o resultado vem sem a marca.
+type StreamTunnelResult = Pick<VpnOperationResult, "success" | "suppressed" | "error" | "direct"> & { cancelled?: boolean };
 
 // O que o stop encontrou: o pedido da live enviado, removido antes do envio ou nenhum pedido.
 export type StreamTunnelStopStatus = "sent" | "unsent" | "none";
@@ -224,21 +226,32 @@ export class StreamTunnelSessions {
         let result: StreamTunnelResult;
         try {
             result = await prepare();
-            if (this.requests.get(key) !== request) return { success: false, suppressed: true };
-            if (!result.success) {
+            if (this.requests.get(key) !== request) return this.dropped(key);
+            // A falha com `direct` não descarta o pedido: sem o AST pronto, ele sai pela conexão atual.
+            if (!result.success && !result.direct) {
                 this.stop(key);
                 return result;
             }
             request.sent = true;
             send();
         } catch (error) {
-            if (this.requests.get(key) !== request) return { success: false, suppressed: true };
+            if (this.requests.get(key) !== request) return this.dropped(key);
+            // A rejeição, da preparação ou do gateway sem confirmação, descarta o pedido: o estado do
+            // túnel e do gateway fica desconhecido (veja requestStreamWithTunnel no index.tsx).
             this.stop(key);
             throw error;
         }
         // Fora do try: o pedido já saiu. Cada envio que o acompanha trata a própria falha, que não o desfaz.
         for (const follow of request.followers.splice(0)) follow();
         return result;
+    }
+
+    /**
+     * O pedido que saiu do mapa antes do resultado não é enviado. Quando não sobra nenhum pedido para a
+     * live, o resultado diz que ela foi cancelada. Com um pedido repetido no lugar, quem segue é o novo.
+     */
+    private dropped(key: string): StreamTunnelResult {
+        return this.requests.has(key) ? { success: false, suppressed: true } : { success: false, suppressed: true, cancelled: true };
     }
 
     /**
