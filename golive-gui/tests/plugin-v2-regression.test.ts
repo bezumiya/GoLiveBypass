@@ -10,7 +10,7 @@ import * as windows from "../../goLiveBypass/vpn-windows";
 import { PluginVpnController } from "../../goLiveBypass/vpn-controller";
 import { VPN_OWNER_KIND } from "../../goLiveBypass/vpn-types";
 import { forcePluginHost } from "./helpers/plugin-host";
-import { inspectWireSock, stopManagedWireSock, stopOwnedWireSock } from "../../goLiveBypass/vpn-windows";
+import { inspectWireSock, ownWireSockBesideOther, stopManagedWireSock, stopOwnedWireSock } from "../../goLiveBypass/vpn-windows";
 
 const windowsSource = fs.readFileSync(
     path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts"),
@@ -231,6 +231,29 @@ describe("atribuição do WireSock pelo PID do serviço próprio", () => {
         });
     });
 
+    // A parada própria recusa a leitura com WireSock alheio. Quem ativou precisa saber se o serviço
+    // do plugin está entre os recursos ativos, para não soltar o lock dele.
+    it("expõe o serviço e o PID do plugin ativos ao lado de outro WireSock", () => {
+        const externalCommand = `"C:\\WireSock\\wiresock-client.exe" -config "D:\\VPN\\pessoal.conf"`;
+        windows(snapshot([{ pid: 4242, commandLine: SERVICE_COMMAND }, { pid: 9999, commandLine: externalCommand }], 4242));
+        const mixed = inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG);
+        expect(mixed).toMatchObject({ reliable: true, active: true, owned: false, origin: "mixed", ownServices: ["wiresock-client-service"], ownProcessIds: [4242] });
+        expect(ownWireSockBesideOther(mixed)).toBe(true);
+
+        windows(snapshot([{ pid: 4242, commandLine: SERVICE_COMMAND }, { pid: 5151, commandLine: GUI_SERVICE_COMMAND }], 4242));
+        const managed = inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG);
+        expect(managed).toMatchObject({ origin: "managed", ownServices: ["wiresock-client-service"], ownProcessIds: [4242], managedProcessIds: [5151] });
+        expect(ownWireSockBesideOther(managed)).toBe(true);
+
+        // Só a GUI ou só o plugin: nada do plugin ao lado de outro.
+        windows(customSnapshot(GUI_SERVICE_COMMAND, [{ pid: 4242, commandLine: GUI_SERVICE_COMMAND }], 4242));
+        const gui = inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG);
+        expect(gui).toMatchObject({ origin: "gui", ownServices: [], ownProcessIds: [] });
+        expect(ownWireSockBesideOther(gui)).toBe(false);
+        windows(snapshot([{ pid: 4242, commandLine: SERVICE_COMMAND }], 4242));
+        expect(ownWireSockBesideOther(inspectWireSock(PLUGIN_CONFIG, GUI_CONFIG))).toBe(false);
+    });
+
     it("preserva WireSock externo sem tentar sc.exe ou taskkill.exe", async () => {
         const externalCommand = `"C:\\WireSock\\wiresock-client.exe" -config "D:\\VPN\\pessoal.conf"`;
         windows(customSnapshot(externalCommand, [{ pid: 9999, commandLine: externalCommand }], 9999));
@@ -274,6 +297,29 @@ describe("atribuição do WireSock pelo PID do serviço próprio", () => {
         expect(cleanup).toMatchObject({ networkLockReset: false, dnsCleared: false });
         expect(vi.mocked(execFileSync).mock.calls.some(([, args]) => (args ?? []).some(arg => /reset-network-lock|Set-DnsClientServerAddress|Get-NetAdapter/.test(String(arg))))).toBe(false);
     });
+
+    it("UAC recusado ao parar a instância da GUI vai ao log como recusa e não segue para o taskkill", async () => {
+        vi.mocked(execFileSync).mockImplementation(((file: string, args?: readonly string[]) => {
+            const script = args?.[3] ?? "";
+            if (file === "powershell.exe" && script.includes("-Verb RunAs")) throw Object.assign(new Error("fixture: UAC recusado"), { status: 1223 });
+            if (file === "powershell.exe" && script.includes("ConvertTo-Json"))
+                return customSnapshot(GUI_SERVICE_COMMAND, [{ pid: 4242, commandLine: GUI_SERVICE_COMMAND }], 4242);
+            // Sem elevação, o usuário não para o serviço da GUI.
+            if (file === "sc.exe" && args?.[0] === "stop") throw Object.assign(new Error("fixture: acesso negado"), { status: 5 });
+            return "";
+        }) as never);
+        const log = vi.fn();
+
+        const cleanup = await stopManagedWireSock(PLUGIN_CONFIG, GUI_CONFIG, log);
+
+        expect(cleanup).toMatchObject({ stopped: false, error: "O Windows não autorizou encerrar a instância anterior do GoLiveBypass." });
+        expect(log).toHaveBeenCalledWith("warn", "elevação do WireSock recusada no UAC", { codigo: 1223 });
+        expect(log).not.toHaveBeenCalledWith("warn", "operação elevada do WireSock falhou", expect.anything());
+        const elevated = vi.mocked(execFileSync).mock.calls.filter(([file, args]) => file === "powershell.exe" && String(args?.[3]).includes("-Verb RunAs"));
+        expect(elevated).toHaveLength(1);
+        expect(String(elevated[0][1]?.[3])).toMatch(/^try \{ \$p=Start-Process -FilePath 'sc\.exe' -ArgumentList @\('stop','wiresock-client-service'\) -Verb RunAs .* -ErrorAction Stop; /);
+        expect(vi.mocked(execFileSync).mock.calls.some(([file]) => file === "taskkill.exe")).toBe(false);
+    });
 });
 
 describe("recuperação segura para inspeção WireSock desconhecida", () => {
@@ -282,6 +328,8 @@ describe("recuperação segura para inspeção WireSock desconhecida", () => {
     beforeEach(() => {
         restoreHost = forcePluginHost("win32");
         vi.mocked(execFileSync).mockReset();
+        // Restaurar rede também revoga a permissão do AST, que pode vir de uma sessão anterior.
+        vi.spyOn(windows, "revokeStreamTunnelControl").mockResolvedValue(true);
     });
 
     afterEach(() => {

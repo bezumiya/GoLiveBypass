@@ -83,6 +83,8 @@ describe("restauração manual e recuperação do WireSock (#306/#281/#309/#331)
     beforeEach(() => {
         restoreHost = forcePluginHost("win32");
         vi.restoreAllMocks();
+        // Restaurar rede também revoga a permissão do AST, que pode vir de uma sessão anterior.
+        vi.spyOn(windows, "revokeStreamTunnelControl").mockResolvedValue(true);
     });
 
     afterEach(() => {

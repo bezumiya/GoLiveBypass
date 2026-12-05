@@ -213,6 +213,18 @@ function unknownWireSockMessage(inspection: windows.WireSockInspection): string 
     return `${reason} Use Restaurar rede: a limpeza manual segue mesmo sem ownership comprovado; nenhuma ação automática interrompe uma VPN sem prova de ownership.`;
 }
 
+/** A conta Proton ou o arquivo .conf que a ativação exige logo no começo. */
+function pluginVpnConfigured(settings: VpnSettings): boolean {
+    return settings.mode === "custom" ? Boolean(settings.customConfigPath) : Boolean(settings.protonUsername);
+}
+
+/** A primeira frase de uma mensagem, sem o ponto final. */
+function firstSentence(message: string): string {
+    const text = message.trim();
+    const end = text.search(/[.!?](?:\s|$)/);
+    return end === -1 ? text : text.slice(0, end);
+}
+
 function processAlive(pid: number): boolean {
     if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
     try {
@@ -394,8 +406,20 @@ export class PluginVpnController {
     private streamTunnelStartId = 0;
     private streamTunnelControlReady = false;
     /**
-     * O túnel pode ter sido (re)iniciado depois da última preparação bem-sucedida do AST: o gateway
-     * do Discord ainda está na conexão aberta antes dele e precisa ser retomado antes do pedido da live.
+     * A permissão do AST pode estar no serviço WireSock, dada nesta sessão ou numa anterior, que este
+     * processo não vê. Começa marcada, volta a ser marcada a cada pedido da permissão e só sai com uma
+     * revogação feita.
+     */
+    private streamTunnelControlMayExist = true;
+    /**
+     * O UAC da permissão do AST foi recusado. Até o usuário desmarcar a opção, desativar o plugin ou
+     * usar Restaurar rede, as lives não pedem a permissão de novo e saem pelo túnel, com o aviso de
+     * que a call fica na VPN.
+     */
+    private streamTunnelControlDeclined = false;
+    /**
+     * O túnel pode ter sido (re)iniciado depois da última live que a preparação do AST deixou sair: o
+     * gateway do Discord ainda está na conexão aberta antes dele e precisa ser retomado antes do pedido.
      */
     private streamTunnelGatewayPending = false;
     private optimization: { id: string; controller: AbortController } | null = null;
@@ -824,55 +848,228 @@ export class PluginVpnController {
         return this.serial(() => this.startInternal(true));
     }
 
+    /**
+     * Prepara o túnel do AST antes do pedido da live. O AST nunca piora a live: quando ele não fica
+     * pronto, ela sai pela conexão atual, como sem ele. Só o cancelamento e a espera por outra operação
+     * da VPN descartam o pedido.
+     */
     public prepareStreamTunnel(): Promise<VpnOperationResult> {
         if (!isSupportedWindowsArchitecture(process.platform, process.arch))
             return Promise.resolve({ success: true, state: this.state, suppressed: true });
-        if (!this.settings().automaticStreamTunnel)
-            return this.releaseStreamTunnelControl().then(() => ({ success: true, state: this.state, suppressed: true }));
+        const settings = this.settings();
+        // Com a opção desmarcada, a live segue sem o AST. A revogação não vem daqui, só de ação do
+        // usuário: desmarcar a opção, desativar o plugin ou Restaurar rede.
+        if (!settings.automaticStreamTunnel)
+            return Promise.resolve({ success: true, state: this.state, suppressed: true });
+        // Sem a conta Proton ou o arquivo .conf, o AST não tem túnel para preparar, e a live segue sem
+        // ele, antes de qualquer leitura do WireSock.
+        if (!pluginVpnConfigured(settings))
+            return Promise.resolve({ success: true, state: this.state, suppressed: true });
+        // A otimização, a troca de rota e o login Proton mexem no perfil: a live pedida durante elas é
+        // descartada de propósito, com o aviso para aguardar.
         if (this.optimization || this.routeSelection || this.protonLogin)
-            return Promise.resolve({ success: false, state: this.state, error: "Aguarde a operação VPN atual terminar antes de iniciar a live." });
+            return Promise.resolve({ success: false, state: this.state, error: "Aguarde a operação VPN atual terminar antes de transmitir ou assistir." });
         const revision = this.streamTunnelRevision;
         this.streamTunnelStartId++;
         return this.serial(async () => {
-            if (!isSupportedWindowsArchitecture(process.platform, process.arch)
-                || !this.settings().automaticStreamTunnel) return { success: true, state: this.state, suppressed: true };
+            if (!isSupportedWindowsArchitecture(process.platform, process.arch)) return { success: true, state: this.state, suppressed: true };
+            // A opção desmarcada ou a VPN sem configuração enquanto o pedido esperava na fila.
+            const current = this.settings();
+            if (!current.automaticStreamTunnel || !pluginVpnConfigured(current)) return this.streamTunnelSend({ success: true, suppressed: true });
             if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
                 return { success: false, state: this.state, suppressed: true };
+            // Depois de cada etapa demorada, a preparação cancelada descarta a live em silêncio, e a opção
+            // desmarcada nesse meio, com o UAC aberto por exemplo, deixa a live seguir sem o AST.
+            const interrupted = (): VpnOperationResult | null => {
+                if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
+                    return { success: false, state: this.state, suppressed: true };
+                return this.automaticStreamTunnelEnabled() ? null : this.streamTunnelSend({ success: true, suppressed: true });
+            };
             const inspection = await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
-            if (revision !== this.streamTunnelRevision) return { success: false, state: this.state, suppressed: true };
-            if (!inspection.reliable || (inspection.active && !inspection.owned))
-                return { success: false, state: this.state, error: "Não consegui confirmar o túnel próprio para iniciar a live. Confira o painel VPN." };
+            const afterInspection = interrupted();
+            if (afterInspection) return afterInspection;
+            // Sem a leitura, o túnel pode estar em qualquer estado, e o gateway é retomado de qualquer forma.
+            if (!inspection.reliable) return this.streamTunnelDirect("Não consegui confirmar o estado do WireSock.", true);
+            const other = this.streamTunnelOtherWireSock(inspection);
+            if (other) return other;
             // Instalações anteriores apontavam o serviço para o perfil do usuário. Antes de
             // conceder o controle do serviço, ele é reconfigurado para o perfil protegido.
             const runtimeConfig = windows.streamTunnelServiceConfigPath();
             const runtimeKey = runtimeConfig.trim().replace(/^"|"$/g, "").replace(/[\\/]+/g, "\\").toLowerCase();
             const activeKey = inspection.configPath?.trim().replace(/^"|"$/g, "").replace(/[\\/]+/g, "\\").toLowerCase();
             const needsMigration = inspection.active && inspection.owned && activeKey !== undefined && activeKey !== runtimeKey;
+            // Pede a permissão do AST. Recusado ou sem resposta, o pedido ainda pode ter gravado a
+            // permissão. O UAC dela pode ficar aberto por muito tempo: se a preparação foi cancelada
+            // nesse meio, a resposta dele não envia a live, não marca o controle como pronto nem guarda
+            // a recusa, e a próxima live confere a permissão de novo. Só "ok" prepara o controle. A
+            // recusa fica guardada até a próxima ação do usuário que revoga a permissão, para cada live
+            // não abrir outro UAC. A falha não fica.
+            const requestControl = async (): Promise<VpnOperationResult | null> => {
+                this.streamTunnelControlMayExist = true;
+                const control = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
+                const afterControl = interrupted();
+                if (afterControl) return afterControl;
+                this.streamTunnelControlReady = control === "ok";
+                this.streamTunnelControlDeclined = control === "declined";
+                return null;
+            };
             if (!inspection.active || this.state !== "active" || needsMigration) {
-                const result = await this.startInternal(false, { automatic: true, inspection, forceReconfigure: needsMigration });
-                if (!result.success) return result;
-                if (revision !== this.streamTunnelRevision || !this.options.isEnabled())
-                    return { success: false, state: this.state, suppressed: true };
-                this.streamTunnelPaused = false;
+                // Sem a permissão, depois de uma revogação por exemplo, o Windows nega a retomada sem
+                // elevação: a ativação publica o perfil com um UAC, e a permissão vem depois, com outro.
+                // Quando a ativação retomaria o serviço do plugin parado, sem migração e com o perfil
+                // publicado por último, a permissão vem antes dela, e a retomada sai com um UAC só.
+                // Recusada nesse UAC, a live sai pela conexão atual, sem ligar o túnel nem pedir o UAC
+                // da publicação, também nas lives seguintes enquanto a recusa estiver guardada. Com
+                // falha, a ativação segue como antes, e a permissão é pedida de novo depois dela.
+                if (!inspection.active && !this.streamTunnelControlReady) {
+                    const resumable = await this.streamTunnelResumable();
+                    const afterCheck = interrupted();
+                    if (afterCheck) return afterCheck;
+                    if (resumable && !this.streamTunnelControlDeclined) {
+                        this.options.log("info", "permissão do AST pedida antes de retomar o serviço WireSock");
+                        const afterControl = await requestControl();
+                        if (afterControl) return afterControl;
+                    }
+                    if (resumable && this.streamTunnelControlDeclined)
+                        return this.streamTunnelDirect("A autorização do Windows para ligar e pausar o túnel foi recusada.");
+                }
+                // A ativação que lança erro, como a adoção do túnel com outra instância do GoLiveBypass no
+                // controle da VPN, conta como a que falha.
+                let result: VpnOperationResult;
+                try {
+                    result = await this.startInternal(false, { automatic: true, inspection, forceReconfigure: needsMigration });
+                } catch (error) {
+                    result = { success: false, state: this.state, error: errorMessage(error) };
+                }
+                if (result.success) this.streamTunnelPaused = false;
+                // O cancelamento vale antes do resultado: a ativação que falha depois de Restaurar rede,
+                // de outra ação do painel ou do plugin desligado não leva o erro dela ao aviso da live.
+                const afterStart = interrupted();
+                if (afterStart) return afterStart;
+                if (!result.success) {
+                    // A leitura de agora diz o que a ativação deixou. Outro WireSock que subiu durante
+                    // ela, visto pela retomada ou pela conferência antes da publicação, é tratado como
+                    // na leitura de antes. A recuperação manual nunca deixa a live sair em silêncio, e
+                    // o gateway é retomado de qualquer forma.
+                    const after = await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
+                    const afterRead = interrupted();
+                    if (afterRead) return afterRead;
+                    const recovery = result.state === "recovery_required";
+                    const other = (!recovery || windows.ownWireSockBesideOther(after)) ? this.streamTunnelOtherWireSock(after, recovery) : null;
+                    // O aviso leva só a primeira frase do erro da ativação, que vai inteiro ao log: a live
+                    // já saiu, e o resto dele fala da ativação, como "Tente de novo". Na recuperação
+                    // manual, o erro inteiro diz o que fazer.
+                    const error = result.error || "A ativação falhou.";
+                    return other ?? this.streamTunnelDirect(recovery ? error : firstSentence(error), recovery || !after.reliable, error);
+                }
             }
-            if (!this.streamTunnelControlReady) this.streamTunnelControlReady = await windows.ensureStreamTunnelControl(runtimeConfig, this.options.log);
-            if (!this.streamTunnelControlReady)
-                return { success: false, state: this.state, error: "Autorize o controle do serviço WireSock para usar o túnel automático." };
-            // A retomada do gateway vale para todo (re)início do túnel desde a última preparação
-            // bem-sucedida, não só para o desta chamada: a migração reinicia um serviço que já
-            // estava ativo, e uma tentativa anterior pode ter iniciado o túnel e falhado depois (na
-            // permissão, por exemplo). Falhas e resultados suprimidos mantêm a pendência.
-            const tunnelStarted = this.streamTunnelGatewayPending;
-            this.streamTunnelGatewayPending = false;
-            return { success: true, state: this.state, tunnelStarted };
+            if (!this.streamTunnelControlReady && !this.streamTunnelControlDeclined) {
+                const afterControl = await requestControl();
+                if (afterControl) return afterControl;
+            }
+            // Sem a permissão, a pausa depois da live não acontece: a live sai pelo túnel já ligado, com o
+            // aviso de que a call fica nele. A marca `tunnelKept` leva o aviso também à live cancelada
+            // durante a preparação, que não sai.
+            if (!this.streamTunnelControlReady) {
+                const direct = this.streamTunnelDirect(this.streamTunnelControlDeclined
+                    ? "A autorização do Windows para pausar o túnel foi recusada. A call fica na VPN até você usar Restaurar rede."
+                    : "Não consegui a autorização do Windows para pausar o túnel. A call fica na VPN até você usar Restaurar rede.");
+                return { ...direct, tunnelKept: true };
+            }
+            return this.streamTunnelSend({ success: true });
         });
     }
 
-    /** Remove o start/stop persistente do AST do serviço WireSock. */
-    public async releaseStreamTunnelControl(): Promise<boolean> {
-        if (!this.streamTunnelControlReady) return true;
-        this.streamTunnelControlReady = false;
-        return windows.revokeStreamTunnelControl(this.options.log, windows.streamTunnelServiceConfigPath());
+    /**
+     * Resultado da preparação do AST que deixa a live sair. A retomada do gateway pendente vai junto,
+     * porque o renderer a faz antes do pedido, e sai da pendência: a migração reinicia um serviço que
+     * já estava ativo, e uma tentativa anterior pode ter iniciado o túnel sem deixar a live sair. Com
+     * o estado do túnel desconhecido (`stateUnknown`), a retomada vai de qualquer forma. Os descartes,
+     * do cancelamento ou da espera por outra operação, mantêm a pendência.
+     */
+    private streamTunnelSend(result: Omit<VpnOperationResult, "state" | "tunnelStarted">, stateUnknown = false): VpnOperationResult {
+        const tunnelStarted = this.streamTunnelGatewayPending || stateUnknown;
+        this.streamTunnelGatewayPending = false;
+        return { ...result, state: this.state, tunnelStarted };
+    }
+
+    /**
+     * O AST não ficou pronto: a live sai pela conexão atual, e `error` é o motivo do aviso. O log leva
+     * `detail`, o erro inteiro quando o aviso leva só parte dele.
+     */
+    private streamTunnelDirect(error: string, stateUnknown = false, detail = error): VpnOperationResult {
+        this.options.log("warn", "AST não ficou pronto, e a live segue pela conexão atual", { motivo: detail });
+        return this.streamTunnelSend({ success: false, direct: true, error }, stateUnknown);
+    }
+
+    /**
+     * Outro WireSock ativo na leitura. Sozinho, da GUI ou do usuário, ele fica como está, e a live sai
+     * sem aviso, como sem o AST. Ao lado do serviço do plugin, ela sai com o aviso para usar Restaurar
+     * rede. Sem outro WireSock, null.
+     */
+    private streamTunnelOtherWireSock(inspection: windows.WireSockInspection, stateUnknown = false): VpnOperationResult | null {
+        if (!inspection.reliable || !inspection.active || inspection.owned) return null;
+        if (windows.ownWireSockBesideOther(inspection))
+            return this.streamTunnelDirect("Outro WireSock está ativo, e o serviço do plugin ficou ligado ao lado dele. Desative o outro WireSock e use Restaurar rede.", stateUnknown);
+        this.options.log("info", "outro WireSock ativo, e a live segue sem o AST", { origem: inspection.origin });
+        return this.streamTunnelSend({ success: true, suppressed: true });
+    }
+
+    /** A opção do AST, sem a leitura da sessão Proton que `settings()` faz quando falta o usuário. */
+    private automaticStreamTunnelEnabled(): boolean {
+        return normalizeVpnSettings(this.options.readSettings()).automaticStreamTunnel === true;
+    }
+
+    /**
+     * A ativação automática retomaria o serviço do plugin sem elevação, com o perfil que ela vai
+     * publicar: o arquivo WireGuard escolhido, que ela importa como está, ou o perfil Proton salvo,
+     * quando ele ainda serve à conta e à rota. Quando ela vai gerar outro perfil, ou sem ler o arquivo,
+     * a resposta é não.
+     */
+    private async streamTunnelResumable(): Promise<boolean> {
+        let raw: string;
+        try {
+            const settings = this.settings();
+            if (settings.mode === "custom") {
+                raw = fs.readFileSync(this.resolveCustomConfigSource(settings.customConfigPath), "utf8");
+            } else {
+                if (!settings.protonUsername || !this.protonProfileReusable(settings.protonUsername, this.protonProfileSelection(settings))) return false;
+                raw = fs.readFileSync(this.profilePath, "utf8");
+            }
+        } catch {
+            return false;
+        }
+        return windows.streamTunnelServiceResumable(this.serviceConfigPath, raw, this.discordAllowedApps()).catch(() => false);
+    }
+
+    /**
+     * Remove o start/stop persistente do AST do serviço WireSock. O renderer chama quando o usuário
+     * desmarca a opção ou desativa o plugin nas configurações, sem parar a VPN: com ela ativa, a parada
+     * seguinte, no reinício do Discord ou em Restaurar rede, volta a pedir o UAC. Roda na fila, depois
+     * de um pedido da permissão em curso, e revoga também a permissão de uma sessão anterior.
+     */
+    public releaseStreamTunnelControl(): Promise<boolean> {
+        if (!isSupportedWindowsArchitecture(process.platform, process.arch)) return Promise.resolve(true);
+        return this.serial(async () => {
+            this.streamTunnelControlReady = false;
+            return this.revokeStreamTunnelControlIfGranted();
+        });
+    }
+
+    /**
+     * Revoga a permissão do AST quando ela pode estar no serviço. Só uma revogação feita limpa a
+     * marca. A recusada no UAC ou que falha fica no log, e quem tenta de novo é a próxima ação do
+     * usuário, nunca o plugin sozinho.
+     */
+    private async revokeStreamTunnelControlIfGranted(): Promise<boolean> {
+        // Só ações do usuário chegam aqui, e elas também esquecem a recusa do UAC da permissão: a
+        // próxima live pede a permissão de novo.
+        this.streamTunnelControlDeclined = false;
+        if (!this.streamTunnelControlMayExist || !isSupportedWindowsArchitecture(process.platform, process.arch)) return true;
+        const revoked = await windows.revokeStreamTunnelControl(this.options.log, windows.streamTunnelServiceConfigPath());
+        if (revoked) this.streamTunnelControlMayExist = false;
+        else this.options.log("warn", "a permissão do AST pode continuar no serviço WireSock; a próxima ação do usuário tenta revogar de novo");
+        return revoked;
     }
 
     public pauseStreamTunnel(streamKey: unknown): Promise<VpnOperationResult> {
@@ -948,8 +1145,13 @@ export class PluginVpnController {
         return this.startInternal(false);
     }
 
-    public shutdown(relaunch = true): Promise<VpnOperationResult> {
-        const controlReady = this.streamTunnelControlReady;
+    /**
+     * Para a VPN. `releaseControl` vem só do stop do plugin e revoga também a permissão do AST, depois
+     * da parada. O Vencord e o Equicord não chamam esse stop ao desativar um plugin com patches, e a
+     * desativação nas configurações revoga pelo renderer, sem parar a VPN. O fechamento do Discord não
+     * revoga.
+     */
+    public shutdown(relaunch = true, options: { releaseControl?: boolean } = {}): Promise<VpnOperationResult> {
         this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
@@ -964,13 +1166,12 @@ export class PluginVpnController {
             try {
                 return await this.stopInternal(relaunch);
             } finally {
-                if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+                if (options.releaseControl) await this.revokeStreamTunnelControlIfGranted();
             }
         });
     }
 
     public restoreNetwork(): Promise<VpnOperationResult> {
-        const controlReady = this.streamTunnelControlReady;
         this.cancelStreamTunnel();
         this.cancelProtonLogin();
         this.optimization?.controller.abort();
@@ -984,7 +1185,7 @@ export class PluginVpnController {
             try {
                 return await this.stopInternal(isLinux(), { manual: true });
             } finally {
-                if (controlReady) await windows.revokeStreamTunnelControl(this.options.log);
+                await this.revokeStreamTunnelControlIfGranted();
             }
         });
     }
@@ -1954,6 +2155,8 @@ export class PluginVpnController {
         this.diagnosticGeneration++;
         let owner: VpnOwnerRecord | null = null;
         let started = false;
+        // A ativação chegou ao início do serviço, que pode ter rodado mesmo quando falha.
+        let serviceAttempted = false;
         try {
             await this.migrateGuiState();
             owner = await this.acquireOwnership(existing);
@@ -1962,7 +2165,7 @@ export class PluginVpnController {
             if (settings.mode === "proton") {
                 if (!settings.protonUsername) throw new Error("Faça login com sua conta Proton antes de ativar.");
                 const selection = this.protonProfileSelection(settings);
-                if (!fs.existsSync(this.profilePath) || !this.protonProfileMatches(settings.protonUsername, selection) || this.protonProfileOnExcludedRoute(selection)) {
+                if (!this.protonProfileReusable(settings.protonUsername, selection)) {
                     const generated = await proton.generateOptimalProtonConfig(this.dataDir, {
                         username: settings.protonUsername,
                         country: selection.country,
@@ -1995,7 +2198,7 @@ export class PluginVpnController {
             await this.writeOwner(owner);
             this.state = "starting";
             // Daqui em diante o serviço pode ser (re)iniciado e o gateway aberto antes dele não serve
-            // ao pedido da live; a próxima preparação bem-sucedida do AST pede a retomada.
+            // ao pedido da live. A próxima live que a preparação do AST deixa sair pede a retomada.
             this.streamTunnelGatewayPending = true;
             let startedResult: windows.WireSockStartResult | null = null;
             for (let attempt = 0; attempt < 2 && startedResult === null; attempt++) {
@@ -2003,6 +2206,7 @@ export class PluginVpnController {
                     const takeover = await windows.stopManagedWireSock(this.serviceConfigPath, this.guiConfigPath, this.options.log);
                     if (!takeover.stopped) throw new Error(takeover.error || "A retomada da instância GoLiveBypass falhou.");
                 }
+                serviceAttempted = true;
                 try {
                     startedResult = options.automatic
                         ? await windows.startWireSockService(this.serviceConfigPath, raw, apps, this.options.log, { preferExisting: true, confirmedInspection: attempt === 0 ? existing : undefined })
@@ -2010,13 +2214,17 @@ export class PluginVpnController {
                 } catch (startError) {
                     // Uma instância gerenciada pode reaparecer entre o preflight e a
                     // instalação do serviço (a GUI reativa sozinha). Um único retry com
-                    // nova retomada; nada de loop.
-                    const reinspect = this.inspectWindows();
-                    const managedAgain = reinspect.reliable && reinspect.active && !reinspect.owned
-                        && (reinspect.origin === "gui" || reinspect.origin === "managed");
-                    if (attempt === 0 && managedAgain) {
-                        this.options.log("warn", "instância gerenciada reapareceu durante a ativação; retomando de novo", { mode: "diagnostic-only" });
-                        continue;
+                    // nova retomada; nada de loop. Como no preflight, só a ativação
+                    // explícita (`relaunch`) retoma a GUI: o início automático do AST e as
+                    // restaurações internas falham sem parar o túnel dela.
+                    if (attempt === 0 && relaunch) {
+                        const reinspect = this.inspectWindows();
+                        const managedAgain = reinspect.reliable && reinspect.active && !reinspect.owned
+                            && (reinspect.origin === "gui" || reinspect.origin === "managed");
+                        if (managedAgain) {
+                            this.options.log("warn", "instância gerenciada reapareceu durante a ativação; retomando de novo", { mode: "diagnostic-only" });
+                            continue;
+                        }
                     }
                     throw startError;
                 }
@@ -2059,12 +2267,31 @@ export class PluginVpnController {
                 this.options.log("warn", "migração do serviço do AST falhou; o túnel anterior continua ativo", { erro: message });
                 return { success: false, state: this.state, error: message };
             }
+            // O serviço do plugin ficou ligado ao lado de outro WireSock: o script que o iniciou não
+            // conseguiu pará-lo (`residual`), ou, depois do início, a leitura de agora mostra os
+            // dois. A parada daqui recusa uma leitura com WireSock alheio, e soltar o lock deixaria
+            // o serviço ligado sem dono. Fica a recuperação manual, com o lock.
+            const failure = error as { residual?: unknown; serviceStarted?: unknown } | null;
+            if (failure?.residual === true || (serviceAttempted && ownsCurrentTunnel && windows.ownWireSockBesideOther(currentInspection))) {
+                const message = errorMessage(error);
+                await this.removeProbe({ sweep: false });
+                this.state = "recovery_required";
+                this.setDiagnostic("wireguard", false, message);
+                this.options.log("error", "ativação deixou o serviço WireSock próprio ao lado de outro WireSock; lock mantido para recuperação manual", {
+                    erro: message,
+                    origem: currentInspection.reliable ? currentInspection.origin : "unknown",
+                });
+                return { success: false, state: this.state, error: message };
+            }
             // Só derruba o túnel que ESTA tentativa criou. Quando o erro é o conflito com
             // outra instância viva (claimActiveOwnership recusa o lock alheio), o WireSock
             // ativo é dela: derrubá-lo aqui destruía uma VPN que estava funcionando e ainda
             // alimentava o ciclo de reinício -- o boot seguinte via a rede caída, reativava
-            // com relaunch e o Discord reiniciava de novo.
-            if (started || (currentInspection.reliable && currentInspection.active && currentInspection.owned && ownsCurrentTunnel)) {
+            // com relaunch e o Discord reiniciava de novo. O serviço que a retomada ou a
+            // publicação iniciaram sem se confirmar (`serviceStarted`) também é desta tentativa:
+            // com a leitura desconhecida, a parada recusa e o lock fica, em vez de soltar um
+            // serviço que pode estar ligado. Uma leitura confiável já diz se ele está ligado.
+            if (started || (failure?.serviceStarted === true && !currentInspection.reliable) || (currentInspection.reliable && currentInspection.active && currentInspection.owned && ownsCurrentTunnel)) {
                 const cleanup = await windows.stopOwnedWireSock(this.serviceConfigPath, this.options.log);
                 if (!cleanup.stopped) {
                     await this.removeProbe({ sweep: false });
@@ -2330,7 +2557,26 @@ export class PluginVpnController {
         }
         this.state = "stopping";
         const cleanup = await windows.stopOwnedWireSock(this.serviceConfigPath, this.options.log, inspection, { manual, ...(options.serviceOnly ? { serviceOnly: true } : {}) });
-        if (!cleanup.stopped) {
+        let stopped = cleanup.stopped;
+        // A pausa do AST que falha relê o estado antes de decidir. Com o túnel próprio ainda ativo e o
+        // lock deste processo, nada parou: a VPN segue ativa, com o lock, o probe e o watchdog, sem
+        // pedir recuperação manual. Se a parada terminar depois, o watchdog vê. Com o serviço parado na
+        // releitura, a pausa aconteceu e segue o caminho normal, mesmo sem a confirmação da limpeza.
+        // Qualquer outra leitura fica na recuperação manual, como antes.
+        if (!stopped && options.serviceOnly) {
+            const current = await windows.inspectWireSockUntilReliableAsync(this.serviceConfigPath, this.guiConfigPath);
+            if (current.reliable && current.active && current.owned && sameOwnership(this.ownershipToken, this.readOwner())) {
+                const detail = errorMessage(cleanup.error || "pausa não confirmada");
+                this.state = "active";
+                this.startWatchdog();
+                this.setDiagnostic("wireguard", false, detail);
+                this.options.log("warn", "pausa do túnel automático falhou; a VPN própria segue ativa", { erro: detail });
+                return { success: false, state: this.state, error: "Não consegui desligar o túnel automático. A call continua na VPN. Use Restaurar rede para voltar à conexão direta." };
+            }
+            stopped = current.reliable && !current.active;
+            if (stopped) this.options.log("info", "pausa do túnel automático confirmada só na releitura do WireSock");
+        }
+        if (!stopped) {
             await this.removeProbe({ sweep: false });
             this.state = "recovery_required";
             const error = errorMessage(cleanup.error || "limpeza incompleta");
@@ -3171,6 +3417,11 @@ export class PluginVpnController {
         } catch {
             return false;
         }
+    }
+
+    /** O perfil Proton salvo serve à conta e à rota escolhidas, e a ativação no Windows não gera outro. */
+    private protonProfileReusable(username: string, selection: ProtonProfileSelection): boolean {
+        return fs.existsSync(this.profilePath) && this.protonProfileMatches(username, selection) && !this.protonProfileOnExcludedRoute(selection);
     }
 
     // Um perfil automático salvo antes da exclusão não pode manter o usuário numa rota excluída.

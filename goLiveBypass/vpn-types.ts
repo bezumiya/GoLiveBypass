@@ -134,6 +134,16 @@ export interface VpnOperationResult {
     error?: string;
     /** Ativação automática do boot recusada de propósito: não é falha para o usuário. */
     suppressed?: boolean;
+    /**
+     * Só na preparação do AST: o AST não ficou pronto, e a live sai mesmo assim pela conexão atual,
+     * com `error` como motivo do aviso. Quem lê é o renderer.
+     */
+    direct?: boolean;
+    /**
+     * Com `direct`: o túnel do plugin ficou ligado sem a permissão da pausa, e a call segue na VPN até
+     * Restaurar rede. O renderer avisa disso também quando a live foi cancelada durante a preparação.
+     */
+    tunnelKept?: boolean;
 }
 
 export interface WireGuardConfigValidation {
