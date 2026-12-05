@@ -133,6 +133,17 @@ describe("checagem da pasta do SDK do WireSock no script do serviço", () => {
         expect(script).not.toMatch(/FileSystemRights\]::(?:FullControl|Modify|Write)\b/);
     });
 
+    it("cria as regras de acesso do perfil do WireSock com SIDs explícitos", () => {
+        const rules = script.split("\n").map(line => line.trim()).filter(line => line.includes("FileSystemAccessRule"));
+        expect(rules).toEqual([
+            ["$acl", "$sid", "'FullControl',$inherit,$none"],
+            ["$acl", "'S-1-5-32-545'", "'Traverse',$none,$none"],
+            ["$acl", "'S-1-5-32-545'", "'ReadAttributes',$inherit,$none"],
+            ["$fileAcl", "$sid", "'FullControl','None','None'"],
+            ["$fileAcl", "'S-1-5-32-545'", "'ReadAttributes','None','None'"],
+        ].map(([acl, sid, flags]) => `${acl}.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new(${sid}),${flags},'Allow'))`));
+    });
+
     it.runIf(process.platform === "win32")("no PowerShell, aceita a pasta de Program Files e recusa a que dá escrita ao usuário", () => {
         const outcomes = folders.map(([name, sddl]) => {
             const result = runFolderCheck(sddl);
