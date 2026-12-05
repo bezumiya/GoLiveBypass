@@ -6,6 +6,16 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.22-beta-4] - 2026-12-05
+
+Beta de correção da 2.0.22-beta-3. Corrige a ativação da VPN no Windows
+PowerShell 5.1, que falhava ao criar as regras de acesso do perfil do serviço, e
+os achados da revisão do AST. Com o AST ligado, a live segue pela conexão atual
+quando o túnel não fica pronto, o UAC recusado não conta mais como permissão dada
+e a pausa do túnel acontece quando a própria live termina. Desativar o plugin nas
+configurações deixa de depender do reinício do Discord, e a revogação da
+permissão alcança a de uma sessão anterior.
+
 ### Corrigido
 
 - **Plugin no Windows: prazo da worker do AST adiado pelo painel.** As leituras do WireSock e os comandos do AST rodam numa worker à parte, que é encerrada se passar do prazo. Desde a 2.0.22-beta-1, cada pedido novo somava os tempos da fila a esse prazo. Com o painel aberto, que pede o status a cada 5 segundos, ele nunca vencia. Se a worker travasse, num `powershell.exe` que não termina por exemplo, o status parava de atualizar, e ativar ou desativar a VPN e preparar a live ficavam esperando sem fim. Agora o prazo é o do pedido em execução mais 2 segundos, e só uma resposta o renova, para o pedido seguinte. A worker travada é encerrada nesse tempo. As leituras que esperavam por ela rodam no processo do Discord, como antes da worker, e as seguintes vão para uma worker nova. Uma resposta que chega enquanto o Discord está ocupado não é mais dada como interrompida. Leituras iguais que esperam no fim da fila passam a ser atendidas juntas, para o status do painel não se acumular na frente dos comandos do AST. A GUI e o Linux não usam essa worker.
