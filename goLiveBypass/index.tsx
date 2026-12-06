@@ -2305,10 +2305,12 @@ function VpnPanel() {
         if (busy) return;
         setBusy(true);
         try {
-            const result = await operation() as { success?: boolean; error?: string; message?: string };
+            const result = await operation() as { success?: boolean; error?: string; message?: string; warning?: string };
             if (!mountedRef.current) return;
             if (result.success === false) throw new Error(result.error || result.message || "Operação VPN recusada.");
-            if (successMessage) showToast(successMessage, "success");
+            // O aviso acompanha uma operação que deu certo, como o logout da Proton que não apagou a
+            // cópia do perfil no ProgramData: vai junto da mensagem de sucesso, no mesmo toast.
+            if (successMessage) showToast(result.warning ? `${successMessage} ${result.warning}` : successMessage, "success");
             await refresh();
         } catch (error) {
             if (mountedRef.current) showToast(`GoLiveBypass: ${error instanceof Error ? error.message : String(error)}`, "failure");

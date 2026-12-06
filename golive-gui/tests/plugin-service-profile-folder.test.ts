@@ -4,15 +4,15 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { VPN_SERVICE_NAMES } from "../../goLiveBypass/vpn-types";
-import { streamTunnelServiceConfigPath, WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT } from "../../goLiveBypass/vpn-windows";
+import { SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, streamTunnelServiceConfigPath, WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT } from "../../goLiveBypass/vpn-windows";
 
 // As funções não são exportadas: o teste as compila a partir da fonte, como os outros testes do AST.
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["quotePowerShell", "otherWireSockGuard", "serviceFolderScript", "serviceScript"];
+const names = ["quotePowerShell", "otherWireSockGuard", "serviceFolderScript", "serviceScript", "serviceProfileRemovalFunction", "serviceProfileRemovalScript"];
 const javascript = ts.transpileModule(source.statements
     .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
     .map(node => node.getText(source))
@@ -22,13 +22,16 @@ const sandbox = {
     VPN_SERVICE_NAMES,
     WIRESOCK_FOLDER_WRITE_RIGHTS,
     WIRESOCK_SLOT_EXIT,
+    SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT,
     plugin: null as unknown as {
         serviceFolderScript(): string;
         serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string;
+        serviceProfileRemovalFunction(): string;
+        serviceProfileRemovalScript(configPath: string): string;
     },
 };
 vm.runInNewContext(`${javascript}
-plugin = { serviceFolderScript, serviceScript };`, sandbox);
+plugin = { serviceFolderScript, serviceScript, serviceProfileRemovalFunction, serviceProfileRemovalScript };`, sandbox);
 const { plugin } = sandbox;
 
 const executable = String.raw`C:\Program Files\WireSock Secure Connect\sdk\wiresock-client.exe`;
@@ -36,6 +39,7 @@ const serviceConfig = streamTunnelServiceConfigPath({ ProgramData: "C:\\ProgramD
 const pluginProfile = String.raw`C:\fixture\plugin-vpn\wiresock-discord.conf`;
 const digest = "0123456789abcdef".repeat(4);
 const publication = plugin.serviceScript(executable, serviceConfig, pluginProfile, digest);
+const removal = plugin.serviceProfileRemovalScript(serviceConfig);
 const rootCheck = [
     "$dir=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GoLiveBypass'",
     "if(-not [string]::Equals($target,(Join-Path $dir 'wiresock-discord.conf'),[StringComparison]::Ordinal)){ throw 'O perfil do serviço precisa ficar no ProgramData do sistema' }",
@@ -50,13 +54,15 @@ function order(script: string, parts: string[]): number[] {
 }
 
 describe("pasta e perfil do serviço do AST no ProgramData", () => {
-    it("o perfil do serviço fica na pasta que o script confere, no ProgramData do sistema", () => {
+    it("o perfil do serviço fica na pasta que os scripts conferem, no ProgramData do sistema", () => {
         expect(serviceConfig).toBe(String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`);
-        const lines = publication.split("\n").map(line => line.trim());
-        for (const line of rootCheck) expect(lines).toContain(line);
-        // O script pede a pasta ao Windows e compara o caminho caractere por caractere.
-        expect(publication).not.toMatch(/\$env:/i);
-        expect(publication).not.toMatch(/\$target\s+-[ic]?(?:eq|ne)\b/i);
+        for (const [name, script] of [["publicação", publication], ["logout", removal]] as const) {
+            const lines = script.split("\n").map(line => line.trim());
+            for (const line of rootCheck) expect(lines, name).toContain(line);
+            // Os dois scripts pedem a pasta ao Windows e comparam o caminho caractere por caractere.
+            expect(script, name).not.toMatch(/\$env:/i);
+            expect(script, name).not.toMatch(/\$target\s+-[ic]?(?:eq|ne)\b/i);
+        }
     });
 
     it("a publicação confere o perfil antes de mexer na pasta e só reativa o serviço depois de gravar o perfil", () => {
@@ -80,17 +86,48 @@ describe("pasta e perfil do serviço do AST no ProgramData", () => {
         expect(publication.match(/StartupType|StartMode/g)).toEqual(["StartupType", "StartMode"]);
     });
 
-    // A publicação desativa o serviço por uma função que só o desativa quando ele lê a cópia.
-    it("a publicação só desativa o serviço que lê a cópia", () => {
+    // Os dois scripts desativam o serviço pela mesma função, que só o desativa quando ele lê a cópia.
+    it("a publicação e o logout só desativam o serviço que lê a cópia", () => {
         const folder = plugin.serviceFolderScript();
         expect(folder).toContain("if($info -and ([string]$info.PathName).IndexOf($target,[StringComparison]::OrdinalIgnoreCase) -ge 0){ Set-Service -Name $info.Name -StartupType Disabled }");
-        expect(publication).toContain(folder);
-        expect(publication.match(/Set-Service/g)).toHaveLength(1);
+        for (const [name, script] of [["publicação", publication], ["logout", removal]] as const) {
+            expect(script, name).toContain(folder);
+            expect(script.match(/Set-Service/g), name).toHaveLength(1);
+        }
+    });
+
+    it("o logout confere o caminho e, com elevação, desativa o serviço antes da remoção", () => {
+        const body = removal.slice(removal.indexOf("\ntry {"));
+        const elevated = "$elevated=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+        const disable = "if($elevated){ Disable-ServiceProfileService $target }";
+        const call = "exit (Remove-ServiceProfile $dir @('S-1-5-18','S-1-5-32-544') $elevated)";
+        const positions = order(body, [...rootCheck, elevated, disable, call]);
+        expect(positions).toEqual([...positions].sort((a, b) => a - b));
+        const lines = body.split("\n").map(line => line.trim());
+        for (const line of [elevated, disable, call]) expect(lines).toContain(line);
+        expect(removal).toContain(plugin.serviceProfileRemovalFunction());
+        // O corpo do script não cria, não renomeia nem apaga nada: isso fica com a Remove-ServiceProfile.
+        expect(body).not.toMatch(/Initialize-ServiceFolder|Write-ServiceProfile|Move\(|Delete\(/);
+        // O código que leva ao UAC não é o da falha nem o da cópia que não existe.
+        expect([0, 1]).not.toContain(SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT);
+    });
+
+    it("a remoção só apaga o perfil, com elevação e com a pasta no estado da publicação", () => {
+        const removalFunction = plugin.serviceProfileRemovalFunction();
+        const positions = order(removalFunction, [
+            "if(-not [IO.File]::Exists($file)){ return 0 }",
+            `if(-not $elevated){ return ${SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT} }`,
+            "if(-not (Test-ServiceFolder $dir $owners $true)){ throw",
+            "[IO.File]::Delete($file)",
+        ]);
+        expect(positions).toEqual([...positions].sort((a, b) => a - b));
+        expect(removalFunction).not.toMatch(/Initialize-ServiceFolder|Write-ServiceProfile|Move\(/);
+        expect(removalFunction.split("Delete(")).toHaveLength(2);
     });
 
     // Os testes abaixo, que executam essas funções numa pasta temporária, só rodam no Windows e à mão.
     // O texto das funções do PowerShell fica fixo aqui, e uma mudança nele pede rodar esses testes.
-    it("as funções da pasta são as que os testes no Windows executam", () => {
+    it("as funções da pasta e da remoção são as que os testes no Windows executam", () => {
         expect(plugin.serviceFolderScript().split("\n")).toEqual([
             "function Test-ServiceItem($item,[string[]]$owners,[bool]$protected){",
             "  if(-not $item.Exists -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)){ return $false }",
@@ -149,12 +186,70 @@ describe("pasta e perfil do serviço do AST no ProgramData", () => {
             "  if($info -and ([string]$info.PathName).IndexOf($target,[StringComparison]::OrdinalIgnoreCase) -ge 0){ Set-Service -Name $info.Name -StartupType Disabled }",
             "}",
         ]);
+        expect(plugin.serviceProfileRemovalFunction().split("\n")).toEqual([
+            "function Remove-ServiceProfile([string]$dir,[string[]]$owners,[bool]$elevated){",
+            "  $file=Join-Path $dir 'wiresock-discord.conf'",
+            "  if(-not [IO.File]::Exists($file)){ return 0 }",
+            `  if(-not $elevated){ return ${SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT} }`,
+            "  if(-not (Test-ServiceFolder $dir $owners $true)){ throw 'A pasta do perfil do serviço não está no estado da publicação' }",
+            "  [IO.File]::Delete($file)",
+            "  return 0",
+            "}",
+        ]);
+    });
+});
+
+describe("pedido da remoção da cópia do ProgramData no logout", () => {
+    /** Compila removeServiceProfileCopy com a elevação simulada. */
+    function harness(options: { windows?: boolean; elevation?: () => Promise<string> } = {}) {
+        const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "removeServiceProfileCopy")!;
+        const elevate = vi.fn(async (_file: string, _args: string[], _log: unknown, _options: { elevateOnExit?: number; elevatedTimeoutMs?: number }) => (options.elevation ?? (async () => "ok"))());
+        const box = {
+            exports: {} as { removeServiceProfileCopy: (log: (...args: unknown[]) => void, configPath?: string) => Promise<string> },
+            Buffer,
+            isWindows: () => options.windows ?? true,
+            streamTunnelServiceConfigPath: () => serviceConfig,
+            serviceProfileRemovalScript: plugin.serviceProfileRemovalScript,
+            runAsAdministratorAsync: elevate,
+            SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT,
+            logError: (error: Error) => error.message,
+        };
+        vm.runInNewContext(ts.transpileModule(declaration.getText(source), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText, box);
+        const log = vi.fn();
+        return { elevate, log, remove: () => box.exports.removeServiceProfileCopy(log) };
+    }
+
+    it("pede a elevação com o script do logout e com a saída que leva ao UAC", async () => {
+        const run = harness({ elevation: async () => "declined" });
+        await expect(run.remove()).resolves.toBe("declined");
+        expect(run.elevate).toHaveBeenCalledOnce();
+        const [file, args, log, options] = run.elevate.mock.calls[0];
+        expect(file).toBe("powershell.exe");
+        expect(args.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+        expect(Buffer.from(args[3], "base64").toString("utf16le")).toBe(removal);
+        expect(log).toBe(run.log);
+        // O prazo da tentativa elevada inclui a resposta ao UAC: é o mesmo da publicação.
+        expect(options).toEqual({ elevateOnExit: SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, elevatedTimeoutMs: 120_000 });
+    });
+
+    it("uma falha sem resposta vai para o log e conta como cópia não apagada", async () => {
+        const run = harness({ elevation: async () => { throw new Error("fixture: a worker parou"); } });
+        await expect(run.remove()).resolves.toBe("failed");
+        expect(run.log).toHaveBeenCalledWith("warn", "não consegui apagar a cópia do perfil do serviço WireSock", { erro: "fixture: a worker parou" });
+    });
+
+    it("fora do Windows não roda nada", async () => {
+        const run = harness({ windows: false });
+        await expect(run.remove()).resolves.toBe("ok");
+        expect(run.elevate).not.toHaveBeenCalled();
     });
 });
 
 /**
- * Roda as funções da pasta e do perfil numa pasta nova dentro do TEMP do usuário, apagada no fim,
- * e devolve o `$result` do trecho como JSON. Sem elevação, o dono das pastas e arquivos
+ * Roda as funções da pasta, do perfil e da remoção numa pasta nova dentro do TEMP do usuário, apagada
+ * no fim, e devolve o `$result` do trecho como JSON. Sem elevação, o dono das pastas e arquivos
  * criados é o próprio usuário ($me), que também é o dono aceito. O serviço usa os Administradores nos
  * dois. Na limpeza, as junções saem antes, só o link, porque o Delete recursivo do .NET Framework
  * falha nelas. Uma pasta que não dá para listar, como a de regras ilegíveis quando o teste para no
@@ -164,6 +259,7 @@ function scenario(body: string): Record<string, unknown> & { me: string } {
     const script = `$ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new()
 ${plugin.serviceFolderScript()}
+${plugin.serviceProfileRemovalFunction()}
 function Get-State([string]$path){
   $info=[IO.DirectoryInfo]::new($path)
   $item=[IO.FileInfo]::new($path)
@@ -235,6 +331,7 @@ function expectPublishedFolder(state: unknown, owner: string) {
 }
 
 const oldName = /^GoLiveBypass\.[0-9a-f]{32}\.old$/;
+const notPublished = "A pasta do perfil do serviço não está no estado da publicação";
 
 describe.runIf(process.platform === "win32")("no PowerShell, a pasta e o perfil do serviço numa pasta temporária", () => {
     it("cria a pasta com o dono e as regras", () => {
@@ -361,7 +458,7 @@ $result.oldContent=[IO.File]::ReadAllText((Join-Path $old[0] 'wiresock-discord.c
         expect(result.oldContent).toBe("antigo");
     }, 60_000);
 
-    it("recria a pasta vazia no estado da publicação e apaga a antiga", () => {
+    it("recria a pasta vazia, como a que fica depois do logout, e apaga a antiga", () => {
         const result = scenario(`Initialize-ServiceFolder $dir $me @($me.Value)
 [IO.Directory]::SetCreationTimeUtc($dir,[datetime]::new(2000,1,1,0,0,0,[DateTimeKind]::Utc))
 $result.before=Test-ServiceFolder $dir @($me.Value) $false
@@ -673,5 +770,153 @@ $result.queries=@($global:queries | Select-Object -Unique)
             vazio: [],
         });
         expect(result.queries).toEqual(["Win32_Service -Filter Name='wiresock-client-service'"]);
+    }, 60_000);
+
+    it("a remoção sem a cópia devolve 0, com ou sem elevação, sem conferir a pasta", () => {
+        const result = scenario(`$result.code=Remove-ServiceProfile $dir @($me.Value) $false
+$result.elevated=Remove-ServiceProfile $dir @($me.Value) $true`);
+        expect(result.error).toBeUndefined();
+        expect(result.code).toBe(0);
+        expect(result.elevated).toBe(0);
+    }, 60_000);
+
+    it("a remoção sem elevação devolve a saída que leva ao UAC e não apaga a cópia", () => {
+        const result = scenario(`Initialize-ServiceFolder $dir $me @($me.Value)
+$file=Join-Path $dir 'wiresock-discord.conf'
+Write-ServiceProfile $file ([byte[]](1,2,3)) $me
+$result.code=Remove-ServiceProfile $dir @($me.Value) $false
+$result.exists=[IO.File]::Exists($file)`);
+        expect(result.error).toBeUndefined();
+        expect(result.code).toBe(SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT);
+        expect(result.exists).toBe(true);
+    }, 60_000);
+
+    it("a remoção com elevação apaga só a cópia, na pasta no estado da publicação", () => {
+        const result = scenario(`Initialize-ServiceFolder $dir $me @($me.Value)
+Write-ServiceProfile (Join-Path $dir 'wiresock-discord.conf') ([byte[]](1,2,3)) $me
+[IO.File]::WriteAllText((Join-Path $dir 'marca.txt'),'x')
+$result.code=Remove-ServiceProfile $dir @($me.Value) $true
+$result.inside=@(Get-Names $dir)
+$result.state=Get-State $dir`);
+        expect(result.error).toBeUndefined();
+        expect(result.code).toBe(0);
+        expect(result.inside).toEqual(["marca.txt"]);
+        expectPublishedFolder(result.state, result.me);
+    }, 60_000);
+
+    it("a remoção com elevação recusa a pasta fora do estado da publicação e não apaga a cópia", () => {
+        const result = scenario(`$null=[IO.Directory]::CreateDirectory($dir)
+[IO.File]::WriteAllText((Join-Path $dir 'wiresock-discord.conf'),'herdada')
+try { $result.code=Remove-ServiceProfile $dir @($me.Value) $true } catch { $result.refused=$_.Exception.Message }
+$result.content=[IO.File]::ReadAllText((Join-Path $dir 'wiresock-discord.conf'))
+$other=Join-Path $root 'outra'
+Initialize-ServiceFolder $other $me @($me.Value)
+Write-ServiceProfile (Join-Path $other 'wiresock-discord.conf') ([Text.Encoding]::UTF8.GetBytes('outro dono')) $me
+try { $result.otherCode=Remove-ServiceProfile $other @('S-1-5-18','S-1-5-32-544') $true } catch { $result.otherRefused=$_.Exception.Message }
+$result.otherContent=[IO.File]::ReadAllText((Join-Path $other 'wiresock-discord.conf'))`);
+        expect(result.error).toBeUndefined();
+        expect(result.code).toBeUndefined();
+        expect(result.refused).toBe(notPublished);
+        expect(result.content).toBe("herdada");
+        expect(result.otherCode).toBeUndefined();
+        expect(result.otherRefused).toBe(notPublished);
+        expect(result.otherContent).toBe("outro dono");
+    }, 60_000);
+
+    // Sem elevação, o usuário só tem a travessia e a leitura de atributos na pasta e a leitura de
+    // atributos no perfil. OWNER RIGHTS faz o mesmo com o dono, que guarda só a leitura e a troca das
+    // regras para a limpeza.
+    it("a remoção sem elevação acha a cópia que o usuário não consegue listar nem ler", () => {
+        const result = scenario(`$null=[IO.Directory]::CreateDirectory($dir)
+$file=Join-Path $dir 'wiresock-discord.conf'
+[IO.File]::WriteAllText($file,'perfil')
+$ownerRights=[Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+$fileOnly=[Security.AccessControl.FileSecurity]::new()
+$fileOnly.SetAccessRuleProtection($true,$false)
+$fileOnly.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ownerRights,'ReadAttributes,ReadPermissions,ChangePermissions','Allow'))
+[IO.File]::SetAccessControl($file,$fileOnly)
+$folderOnly=[Security.AccessControl.DirectorySecurity]::new()
+$folderOnly.SetAccessRuleProtection($true,$false)
+$folderOnly.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ownerRights,'Traverse,ReadAttributes,ReadPermissions,ChangePermissions','Allow'))
+[IO.Directory]::SetAccessControl($dir,$folderOnly)
+try {
+  try { $null=[IO.Directory]::GetFileSystemEntries($dir); $result.listed=$true } catch { $result.listed=$false }
+  try { $null=[IO.File]::ReadAllText($file); $result.read=$true } catch { $result.read=$false }
+  $result.code=Remove-ServiceProfile $dir @($me.Value) $false
+} finally {
+  $full=[Security.AccessControl.DirectorySecurity]::new()
+  $full.SetAccessRuleProtection($true,$false)
+  $full.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+  [IO.Directory]::SetAccessControl($dir,$full)
+  $fileFull=[Security.AccessControl.FileSecurity]::new()
+  $fileFull.SetAccessRuleProtection($true,$false)
+  $fileFull.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me,'FullControl','Allow'))
+  [IO.File]::SetAccessControl($file,$fileFull)
+}
+$result.content=[IO.File]::ReadAllText($file)`);
+        expect(result.error).toBeUndefined();
+        expect(result.listed).toBe(false);
+        expect(result.read).toBe(false);
+        expect(result.code).toBe(SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT);
+        expect(result.content).toBe("perfil");
+    }, 60_000);
+
+    it("a remoção com elevação recusa o caminho que não é uma pasta comum e não apaga nada", () => {
+        const result = scenario(`$target=Join-Path $root 'destino'
+Initialize-ServiceFolder $target $me @($me.Value)
+Write-ServiceProfile (Join-Path $target 'wiresock-discord.conf') ([Text.Encoding]::UTF8.GetBytes('destino')) $me
+$null=New-Item -ItemType Junction -Path $dir -Target $target
+$own=[Security.AccessControl.DirectorySecurity]::new()
+$own.SetOwner($me)
+$own.SetAccessRuleProtection($true,$false)
+$own.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me,'FullControl','Allow'))
+[IO.Directory]::SetAccessControl($dir,$own)
+try { $result.code=Remove-ServiceProfile $dir @($me.Value) $true } catch { $result.refused=$_.Exception.Message }
+$result.targetContent=[IO.File]::ReadAllText((Join-Path $target 'wiresock-discord.conf'))`);
+        expect(result.error).toBeUndefined();
+        expect(result.code).toBeUndefined();
+        expect(result.refused).toBe(notPublished);
+        expect(result.targetContent).toBe("destino");
+    }, 60_000);
+
+    // Com elevação, uma falha na conferência do caminho desativaria o serviço e apagaria a cópia de
+    // verdade antes de o teste falhar, e o teste não roda.
+    it("o logout recusa um caminho que não é o do perfil no ProgramData do sistema, escrito igual", context => {
+        const probe = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from("[Console]::Out.Write(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))", "utf16le").toString("base64")], {
+            encoding: "utf8", windowsHide: true, timeout: 30_000,
+        });
+        expect(probe.status, probe.stderr).toBe(0);
+        if (String(probe.stdout).trim() !== "False") context.skip();
+        const variants = [
+            String.raw`C:\fixture\GoLiveBypass\wiresock-discord.conf`,
+            serviceConfig.toUpperCase(),
+            serviceConfig.replace("GoLiveBypass", "GoLive\u00ADBypass"),
+        ];
+        for (const outside of variants) {
+            const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(plugin.serviceProfileRemovalScript(outside), "utf16le").toString("base64")], {
+                encoding: "utf8", windowsHide: true, timeout: 30_000,
+            });
+            expect(run.error).toBeUndefined();
+            expect(run.status, outside).toBe(1);
+            expect(String(run.stderr), outside).toContain("ProgramData do sistema");
+        }
+    }, 120_000);
+
+    // Só leitura: sem elevação, o script volta antes de mexer no serviço ou na cópia. Com elevação, ele
+    // desativaria o serviço e apagaria a cópia, e o teste não roda.
+    it("o logout, sem elevação e no caminho que o plugin passa, só pede o UAC quando a cópia existe", context => {
+        const target = streamTunnelServiceConfigPath();
+        const probe = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(`$elevated=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+[Console]::Out.Write((@{ elevated=$elevated; exists=[IO.File]::Exists('${target.replace(/'/g, "''")}') } | ConvertTo-Json -Compress))`, "utf16le").toString("base64")], {
+            encoding: "utf8", windowsHide: true, timeout: 30_000,
+        });
+        expect(probe.status, probe.stderr).toBe(0);
+        const state = JSON.parse(String(probe.stdout)) as { elevated: boolean; exists: boolean };
+        if (state.elevated) context.skip();
+        const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(plugin.serviceProfileRemovalScript(target), "utf16le").toString("base64")], {
+            encoding: "utf8", windowsHide: true, timeout: 30_000,
+        });
+        expect(run.error).toBeUndefined();
+        expect(run.status, run.stderr).toBe(state.exists ? SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT : 0);
     }, 60_000);
 });

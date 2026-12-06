@@ -1358,15 +1358,15 @@ function otherWireSockGuard(allowed: readonly string[], elevated: boolean): { de
 
 /**
  * Funções do PowerShell para a pasta e o perfil do serviço no ProgramData, usadas pelo script elevado
- * da publicação.
+ * e pelo que apaga a cópia no logout da Proton.
  *
  * A pasta só é reaproveitada no estado em que a publicação a deixa: uma pasta comum, com as regras
  * protegidas e com o SYSTEM ou os Administradores como dono, e com o perfil dentro, como arquivo comum
  * de um desses donos. Fora desse estado, o que estiver no caminho é renomeado, e a pasta nova é criada
  * com o dono e as regras, numa operação só, num nome temporário, e só depois recebe o nome
- * GoLiveBypass. Isso vale, por exemplo, para a pasta vazia e para a que tem as permissões herdadas do
- * ProgramData, que ficava quando o script falhava antes de aplicar as regras, como no #506. O nome
- * antigo só é apagado se já estiver vazio, e nada dentro dele é apagado.
+ * GoLiveBypass. Isso vale, por exemplo, para a pasta vazia que fica depois do logout e para a que tem
+ * as permissões herdadas do ProgramData, que ficava quando o script falhava antes de aplicar as
+ * regras, como no #506. O nome antigo só é apagado se já estiver vazio, e nada dentro dele é apagado.
  *
  * O perfil é sempre um arquivo novo, criado com o dono e as regras dele num nome temporário e depois
  * renomeado para o nome do perfil. Uma falha antes dessa troca deixa o perfil anterior no lugar.
@@ -1591,6 +1591,65 @@ try {
     } catch (error) {
         log("warn", "não consegui revogar o controle automático do túnel", { erro: logError(error) });
         return false;
+    }
+}
+
+/**
+ * Saída do script que apaga a cópia do perfil do serviço quando ele acha a cópia e roda sem elevação.
+ * Só ela leva ao UAC: sem a cópia, o script sai com 0.
+ */
+export const SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT = 6;
+
+/**
+ * A remoção da cópia do perfil numa pasta, fora do corpo do script para o teste no Windows rodá-la numa
+ * pasta temporária. Sem a cópia, devolve 0. Com ela e sem elevação, devolve a saída que leva ao UAC.
+ * Com elevação, só apaga com a pasta no estado em que a publicação a deixa, como descrito no
+ * serviceFolderScript, e fora dele lança erro sem apagar nada.
+ */
+function serviceProfileRemovalFunction(): string {
+    return `function Remove-ServiceProfile([string]$dir,[string[]]$owners,[bool]$elevated){
+  $file=Join-Path $dir 'wiresock-discord.conf'
+  if(-not [IO.File]::Exists($file)){ return 0 }
+  if(-not $elevated){ return ${SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT} }
+  if(-not (Test-ServiceFolder $dir $owners $true)){ throw 'A pasta do perfil do serviço não está no estado da publicação' }
+  [IO.File]::Delete($file)
+  return 0
+}`;
+}
+
+/**
+ * Apaga a cópia do perfil que o serviço do plugin lê no ProgramData, com a Remove-ServiceProfile. O
+ * caminho que o plugin passa precisa ser o da pasta ProgramData do sistema, como na publicação. Com
+ * elevação, o serviço que lê a cópia é desativado antes de ela ser apagada.
+ */
+function serviceProfileRemovalScript(configPath: string): string {
+    return `$ErrorActionPreference='Stop'
+${serviceFolderScript()}
+${serviceProfileRemovalFunction()}
+try {
+  $target=${quotePowerShell(configPath)}
+  $dir=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GoLiveBypass'
+  if(-not [string]::Equals($target,(Join-Path $dir 'wiresock-discord.conf'),[StringComparison]::Ordinal)){ throw 'O perfil do serviço precisa ficar no ProgramData do sistema' }
+  $elevated=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if($elevated){ Disable-ServiceProfileService $target }
+  exit (Remove-ServiceProfile $dir @('S-1-5-18','S-1-5-32-544') $elevated)
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+}
+
+/**
+ * Apaga, no logout da Proton, a cópia do perfil no ProgramData e, quando o serviço está registrado para
+ * ler essa cópia, o desativa até a próxima publicação. Sem a cópia, nada muda e não há UAC. Com ela, o
+ * UAC vem uma vez, com o mesmo prazo da publicação para a resposta. Recusado ou com falha, a cópia fica
+ * no ProgramData.
+ */
+export async function removeServiceProfileCopy(log: WireSockLogger, configPath = streamTunnelServiceConfigPath()): Promise<WireSockElevationResult> {
+    if (!isWindows()) return "ok";
+    try {
+        const script = serviceProfileRemovalScript(configPath);
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log, { elevateOnExit: SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, elevatedTimeoutMs: 120_000 });
+    } catch (error) {
+        log("warn", "não consegui apagar a cópia do perfil do serviço WireSock", { erro: logError(error) });
+        return "failed";
     }
 }
 
@@ -2054,7 +2113,11 @@ function elevationFailure(error: unknown, log: WireSockLogger): "declined" | "fa
     return "failed";
 }
 
-async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger, options: { elevateOnExit?: number } = {}): Promise<WireSockElevationResult> {
+/**
+ * Roda o comando sem elevação e, quando ele falha, de novo pelo UAC. O prazo da tentativa elevada
+ * inclui o tempo que o usuário leva para responder ao UAC: são 30 s, ou `elevatedTimeoutMs`.
+ */
+async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger, options: { elevateOnExit?: number; elevatedTimeoutMs?: number } = {}): Promise<WireSockElevationResult> {
     try {
         await runWindowsCommand(file, args, 30_000);
         return "ok";
@@ -2067,7 +2130,7 @@ async function runAsAdministratorAsync(file: string, args: string[], log: WireSo
         // volta a quem chama, também sem UAC.
         if (options.elevateOnExit !== undefined && code !== options.elevateOnExit) throw unelevated;
         try {
-            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], 30_000);
+            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], options.elevatedTimeoutMs ?? 30_000);
             return "ok";
         } catch (error) {
             return elevationFailure(error, log);

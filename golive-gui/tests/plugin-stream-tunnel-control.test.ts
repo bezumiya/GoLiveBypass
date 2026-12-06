@@ -27,7 +27,7 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
 import { parseWireSockSnapshot } from "../../goLiveBypass/vpn-snapshot";
 import { runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
 import { formatAllowedApps, sanitizeWireGuardConfig, validateWireGuardConfig } from "../../goLiveBypass/vpn-types";
-import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, PUBLISHED_SERVICE_PROFILE_VERSION, revokeStreamTunnelControl, STREAM_TUNNEL_REVOKE_DENIED_EXIT, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, PUBLISHED_SERVICE_PROFILE_VERSION, removeServiceProfileCopy, revokeStreamTunnelControl, SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, STREAM_TUNNEL_REVOKE_DENIED_EXIT, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
 const PROTECTED_CONFIG = String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`;
@@ -655,6 +655,8 @@ describe("permissão de controle do serviço da live", () => {
 
     it.each(controlOperations)("ao %s o controle, a elevação aceita dá certo com o mesmo script", async (_name, operation, results, denied) => {
         elevationExits(null, denied);
+        const worker = vi.mocked(runWireSockCommandOutsideMainThread);
+        worker.mockClear();
         const log = vi.fn();
         expect(await operation(log)).toBe(results.ok);
         const commands = elevatedCommands();
@@ -663,6 +665,8 @@ describe("permissão de controle do serviço da live", () => {
         const [, unelevated] = vi.mocked(execFileSync).mock.calls.find(([file, args]) => file === "powershell.exe" && args?.[2] === "-EncodedCommand")!;
         expect(commands[0]).toContain(`-FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${String(unelevated![3])}') `);
         expect(log).not.toHaveBeenCalled();
+        // O prazo da tentativa elevada, que inclui a resposta ao UAC, continua de 30 s aqui.
+        expect(worker.mock.calls.filter(([, args]) => args.includes("-Command")).map(([, , timeoutMs]) => timeoutMs)).toEqual([30_000]);
     });
 
     // A revogação sem elevação que falha por outro motivo não mostra que a permissão existe: vai para
@@ -681,6 +685,44 @@ describe("permissão de controle do serviço da live", () => {
         expect(await revokeStreamTunnelControl(log, PROTECTED_CONFIG)).toBe(false);
         expect(elevatedCommands()).toEqual([]);
         expect(log).toHaveBeenCalledWith("warn", "não consegui revogar o controle automático do túnel", { erro: expect.stringContaining("fixture: revogação sem elevação falhou") });
+    });
+
+    // A remoção da cópia do ProgramData no logout usa o mesmo pedido de elevação: só a saída de quem
+    // achou a cópia leva ao UAC, que roda o mesmo script.
+    it.each([
+        ["sem a cópia, não pede o UAC", 0, null, "ok", 0],
+        ["com uma falha sem elevação, não pede o UAC", 1, null, "failed", 0],
+        ["com o UAC recusado, a cópia fica", SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, 1223, "declined", 1],
+        ["com a elevação que falha, a cópia fica", SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, 1, "failed", 1],
+        ["com a elevação aceita, roda o mesmo script", SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, null, "ok", 1],
+    ] as const)("ao apagar a cópia do perfil no logout, %s", async (_name, unelevated, elevated, result, prompts) => {
+        vi.mocked(execFileSync).mockImplementation(((file: string, args: string[]) => {
+            if (file === "powershell.exe" && args[2] === "-EncodedCommand") {
+                if (unelevated === 0) return "";
+                throw Object.assign(new Error("fixture: remoção sem elevação"), { status: unelevated });
+            }
+            if (file === "powershell.exe" && args[2] === "-Command" && args[3].includes("-Verb RunAs")) {
+                if (elevated === null) return "";
+                throw Object.assign(new Error(`fixture: elevação saiu com ${elevated}`), { status: elevated });
+            }
+            throw new Error(`fixture: comando inesperado ${file}`);
+        }) as never);
+        const worker = vi.mocked(runWireSockCommandOutsideMainThread);
+        worker.mockClear();
+        const log = vi.fn();
+        expect(await removeServiceProfileCopy(log, PROTECTED_CONFIG)).toBe(result);
+        const commands = elevatedCommands();
+        expect(commands).toHaveLength(prompts);
+        // A tentativa elevada inclui a resposta ao UAC e tem o mesmo prazo da publicação.
+        expect(worker.mock.calls.map(([, args, timeoutMs]) => [args[2], timeoutMs])).toEqual(prompts
+            ? [["-EncodedCommand", 30_000], ["-Command", 120_000]]
+            : [["-EncodedCommand", 30_000]]);
+        const [, unelevatedArgs] = vi.mocked(execFileSync).mock.calls.find(([file, args]) => file === "powershell.exe" && args?.[2] === "-EncodedCommand")!;
+        expect(Buffer.from(String(unelevatedArgs![3]), "base64").toString("utf16le")).toContain("function Remove-ServiceProfile(");
+        if (prompts) {
+            expectDeclineHandled(commands[0]);
+            expect(commands[0]).toContain(`-FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','${String(unelevatedArgs![3])}') `);
+        }
     });
 
     it("revogação sem identidade do usuário não edita a DACL", async () => {
