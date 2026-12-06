@@ -1356,11 +1356,105 @@ function otherWireSockGuard(allowed: readonly string[], elevated: boolean): { de
     };
 }
 
+/**
+ * Funções do PowerShell para a pasta e o perfil do serviço no ProgramData, usadas pelo script elevado
+ * e pelo que apaga a cópia no logout da Proton.
+ *
+ * A pasta só é reaproveitada no estado em que a publicação a deixa: uma pasta comum, com as regras
+ * protegidas e com o SYSTEM ou os Administradores como dono, e com o perfil dentro, como arquivo comum
+ * de um desses donos. Fora desse estado, o que estiver no caminho é renomeado, e a pasta nova é criada
+ * com o dono e as regras, numa operação só, num nome temporário, e só depois recebe o nome
+ * GoLiveBypass. Isso vale, por exemplo, para a pasta vazia que fica depois do logout e para a que tem
+ * as permissões herdadas do ProgramData, que ficava quando o script falhava antes de aplicar as
+ * regras, como no #506. O nome antigo só é apagado se já estiver vazio, e nada dentro dele é apagado.
+ *
+ * O perfil é sempre um arquivo novo, criado com o dono e as regras dele num nome temporário e depois
+ * renomeado para o nome do perfil. Uma falha antes dessa troca deixa o perfil anterior no lugar.
+ *
+ * A Disable-ServiceProfileService desativa o serviço só quando ele lê a cópia.
+ *
+ * `$owner` é o dono do que o script cria e recebe o controle total junto com o SYSTEM. No serviço, são
+ * os Administradores. `$owners` são os donos aceitos no que já existe, e a conferência do fim aceita
+ * os dois. O teste no Windows usa o próprio usuário como `$owner`, porque sem elevação o dono não pode
+ * ser o grupo dos Administradores. `$required` pede o perfil dentro da pasta.
+ */
+function serviceFolderScript(): string {
+    return `function Test-ServiceItem($item,[string[]]$owners,[bool]$protected){
+  if(-not $item.Exists -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)){ return $false }
+  try { $acl=$item.GetAccessControl() } catch { return $false }
+  return ((-not $protected -or $acl.AreAccessRulesProtected) -and ($owners -contains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value))
+}
+function Test-ServiceFolder([string]$dir,[string[]]$owners,[bool]$required){
+  if(-not (Test-ServiceItem ([IO.DirectoryInfo]::new($dir)) $owners $true)){ return $false }
+  $file=Join-Path $dir 'wiresock-discord.conf'
+  if([IO.Directory]::Exists($file)){ return $false }
+  $item=[IO.FileInfo]::new($file)
+  if(-not $item.Exists){ return (-not $required) }
+  return (Test-ServiceItem $item $owners $false)
+}
+function Initialize-ServiceFolder([string]$dir,[Security.Principal.SecurityIdentifier]$owner,[string[]]$owners){
+  $all=[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+  $users=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+  $acl=[Security.AccessControl.DirectorySecurity]::new()
+  $acl.SetOwner($owner)
+  $acl.SetAccessRuleProtection($true,$false)
+  foreach($sid in [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),$owner){
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl',$all,'None','Allow'))
+  }
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users,'Traverse','None','None','Allow'))
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users,'ReadAttributes',$all,'None','Allow'))
+  if(Test-ServiceFolder $dir $owners $true){ [IO.Directory]::SetAccessControl($dir,$acl) } else {
+    if([IO.Directory]::Exists($dir) -or [IO.File]::Exists($dir)){
+      $old="$dir.$([guid]::NewGuid().ToString('N')).old"
+      [IO.Directory]::Move($dir,$old)
+      try { [IO.Directory]::Delete($old,$false) } catch {}
+    }
+    $new="$dir.$([guid]::NewGuid().ToString('N')).new"
+    $null=[IO.Directory]::CreateDirectory($new,$acl)
+    try { [IO.Directory]::Move($new,$dir) } catch { try { [IO.Directory]::Delete($new,$false) } catch {}; throw }
+  }
+  if(-not (Test-ServiceFolder $dir (@($owner.Value)+$owners) $false)){ throw 'A pasta do perfil do serviço não ficou protegida' }
+}
+function Write-ServiceProfile([string]$file,[byte[]]$data,[Security.Principal.SecurityIdentifier]$owner){
+  $acl=[Security.AccessControl.FileSecurity]::new()
+  $acl.SetOwner($owner)
+  $acl.SetAccessRuleProtection($true,$false)
+  foreach($sid in [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),$owner){
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+  }
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAttributes','Allow'))
+  $new="$file.$([guid]::NewGuid().ToString('N')).new"
+  try {
+    $stream=[IO.FileStream]::new($new,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$acl)
+    try { $stream.Write($data,0,$data.Length) } finally { $stream.Dispose() }
+    if([IO.File]::Exists($file)){ [IO.File]::Delete($file) }
+    [IO.File]::Move($new,$file)
+  } finally { try { if([IO.File]::Exists($new)){ [IO.File]::Delete($new) } } catch {} }
+}
+function Disable-ServiceProfileService([string]$target){
+  $info=Get-CimInstance Win32_Service -Filter "Name='wiresock-client-service'"
+  if($info -and ([string]$info.PathName).IndexOf($target,[StringComparison]::OrdinalIgnoreCase) -ge 0){ Set-Service -Name $info.Name -StartupType Disabled }
+}`;
+}
+
+/**
+ * O script elevado da publicação. A pasta e o perfil seguem o serviceFolderScript, na pasta ProgramData
+ * do sistema, que o script pede ao Windows, e o perfil que o plugin passa precisa ser o dessa pasta,
+ * caractere por caractere. O hash é conferido nos mesmos bytes que o script grava: se o perfil do
+ * plugin mudar depois de preparado, nada é publicado e o serviço não inicia com um perfil diferente do
+ * que o plugin preparou.
+ *
+ * O serviço que já lê a cópia fica desativado enquanto a pasta e o perfil são trocados, e um registro
+ * com outro perfil não é desativado. O serviço é parado antes da troca do perfil, e só depois de o
+ * perfil ser gravado volta ao início manual. Uma publicação que falha no meio deixa desativado o
+ * serviço que lê a cópia, e a próxima o reativa.
+ */
 function serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string {
     const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
     const guard = otherWireSockGuard([configPath, sourcePath], true);
     return `$ErrorActionPreference='Stop'
 ${guard.define}
+${serviceFolderScript()}
 try {
   $name='wiresock-client-service'
   $source=${quotePowerShell(sourcePath)}
@@ -1380,35 +1474,17 @@ try {
     if($aceSid -eq $current -or $aceSid.Value -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){ throw 'A pasta do WireSock é gravável pelo usuário; instale o SDK em Program Files' }
   }
   if(-not (Test-Path -LiteralPath $source -PathType Leaf)){ throw 'O perfil do serviço não está disponível' }
-  $dir=Split-Path -Parent $target
-  if(-not (Test-Path -LiteralPath $dir)){ New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-  $inherit=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-  $none=[System.Security.AccessControl.PropagationFlags]::None
-  $acl=New-Object System.Security.AccessControl.DirectorySecurity
-  $acl.SetAccessRuleProtection($true,$false)
-  foreach($sid in @('S-1-5-18','S-1-5-32-544')){
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new($sid),'FullControl',$inherit,$none,'Allow'))
-  }
-  $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'Traverse',$none,$none,'Allow'))
-  $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAttributes',$inherit,$none,'Allow'))
-  Set-Acl -LiteralPath $dir -AclObject $acl
-  Copy-Item -LiteralPath $source -Destination $target -Force
-  # O hash é conferido na cópia de admin: se o arquivo do usuário mudar durante a cópia,
-  # nada é publicado e o serviço não inicia com um perfil que o usuário controle.
-  if((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ine $sha){
-    Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
-    throw 'O perfil do serviço mudou durante a preparação'
-  }
-  $fileAcl=New-Object System.Security.AccessControl.FileSecurity
-  $fileAcl.SetAccessRuleProtection($true,$false)
-  foreach($sid in @('S-1-5-18','S-1-5-32-544')){
-    $fileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new($sid),'FullControl','None','None','Allow'))
-  }
-  $fileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAttributes','None','None','Allow'))
-  Set-Acl -LiteralPath $target -AclObject $fileAcl
+  $dir=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GoLiveBypass'
+  if(-not [string]::Equals($target,(Join-Path $dir 'wiresock-discord.conf'),[StringComparison]::Ordinal)){ throw 'O perfil do serviço precisa ficar no ProgramData do sistema' }
+  $data=[IO.File]::ReadAllBytes($source)
+  if(([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($data)) -replace '-') -ine $sha){ throw 'O perfil do serviço mudou durante a preparação' }
+  $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+  Disable-ServiceProfileService $target
+  Initialize-ServiceFolder $dir $admins @('S-1-5-18','S-1-5-32-544')
   $expected=${quotePowerShell(expected)}
   $service=Get-Service -Name $name -ErrorAction SilentlyContinue
   if($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force; $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20)) }
+  Write-ServiceProfile $target $data $admins
   if(-not $service) {
     & ${quotePowerShell(executable)} install -start-type 3 -config ${quotePowerShell(configPath)} -log-level info -network-lock disabled
     if($LASTEXITCODE -ne 0){ throw 'Falha ao instalar o serviço WireSock' }
@@ -1519,6 +1595,65 @@ try {
 }
 
 /**
+ * Saída do script que apaga a cópia do perfil do serviço quando ele acha a cópia e roda sem elevação.
+ * Só ela leva ao UAC: sem a cópia, o script sai com 0.
+ */
+export const SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT = 6;
+
+/**
+ * A remoção da cópia do perfil numa pasta, fora do corpo do script para o teste no Windows rodá-la numa
+ * pasta temporária. Sem a cópia, devolve 0. Com ela e sem elevação, devolve a saída que leva ao UAC.
+ * Com elevação, só apaga com a pasta no estado em que a publicação a deixa, como descrito no
+ * serviceFolderScript, e fora dele lança erro sem apagar nada.
+ */
+function serviceProfileRemovalFunction(): string {
+    return `function Remove-ServiceProfile([string]$dir,[string[]]$owners,[bool]$elevated){
+  $file=Join-Path $dir 'wiresock-discord.conf'
+  if(-not [IO.File]::Exists($file)){ return 0 }
+  if(-not $elevated){ return ${SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT} }
+  if(-not (Test-ServiceFolder $dir $owners $true)){ throw 'A pasta do perfil do serviço não está no estado da publicação' }
+  [IO.File]::Delete($file)
+  return 0
+}`;
+}
+
+/**
+ * Apaga a cópia do perfil que o serviço do plugin lê no ProgramData, com a Remove-ServiceProfile. O
+ * caminho que o plugin passa precisa ser o da pasta ProgramData do sistema, como na publicação. Com
+ * elevação, o serviço que lê a cópia é desativado antes de ela ser apagada.
+ */
+function serviceProfileRemovalScript(configPath: string): string {
+    return `$ErrorActionPreference='Stop'
+${serviceFolderScript()}
+${serviceProfileRemovalFunction()}
+try {
+  $target=${quotePowerShell(configPath)}
+  $dir=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GoLiveBypass'
+  if(-not [string]::Equals($target,(Join-Path $dir 'wiresock-discord.conf'),[StringComparison]::Ordinal)){ throw 'O perfil do serviço precisa ficar no ProgramData do sistema' }
+  $elevated=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if($elevated){ Disable-ServiceProfileService $target }
+  exit (Remove-ServiceProfile $dir @('S-1-5-18','S-1-5-32-544') $elevated)
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+}
+
+/**
+ * Apaga, no logout da Proton, a cópia do perfil no ProgramData e, quando o serviço está registrado para
+ * ler essa cópia, o desativa até a próxima publicação. Sem a cópia, nada muda e não há UAC. Com ela, o
+ * UAC vem uma vez, com o mesmo prazo da publicação para a resposta. Recusado ou com falha, a cópia fica
+ * no ProgramData.
+ */
+export async function removeServiceProfileCopy(log: WireSockLogger, configPath = streamTunnelServiceConfigPath()): Promise<WireSockElevationResult> {
+    if (!isWindows()) return "ok";
+    try {
+        const script = serviceProfileRemovalScript(configPath);
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log, { elevateOnExit: SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, elevatedTimeoutMs: 120_000 });
+    } catch (error) {
+        log("warn", "não consegui apagar a cópia do perfil do serviço WireSock", { erro: logError(error) });
+        return "failed";
+    }
+}
+
+/**
  * O comando do serviço do plugin que a retomada sem elevação confere antes de iniciá-lo, o mesmo que o
  * script elevado grava no serviço.
  */
@@ -1611,10 +1746,19 @@ exit $child.ExitCode`;
  */
 export const PUBLISHED_SERVICE_PROFILE_FILE = "wiresock-service-published.sha256";
 
+/**
+ * Versão do script elevado que publicou o perfil, gravada no registro antes do SHA-256. A 2 é a que
+ * confere a pasta do ProgramData e grava o perfil como arquivo novo, como descrito no
+ * serviceFolderScript. Um registro de outra versão, ou sem ela, como os das versões anteriores, não
+ * vale para a retomada: a próxima ativação publica de novo, com um UAC, e a pasta passa pela
+ * conferência.
+ */
+export const PUBLISHED_SERVICE_PROFILE_VERSION = 2;
+
 function readPublishedServiceProfile(recordPath: string): string | null {
     try {
-        const digest = fs.readFileSync(recordPath, "utf8").trim();
-        return /^[0-9a-f]{64}$/.test(digest) ? digest : null;
+        const match = /^(\d+):([0-9a-f]{64})$/.exec(fs.readFileSync(recordPath, "utf8").trim());
+        return match && Number(match[1]) === PUBLISHED_SERVICE_PROFILE_VERSION ? match[2] : null;
     } catch {
         return null;
     }
@@ -1631,7 +1775,7 @@ function writePublishedServiceProfile(recordPath: string, digest: string | null,
             fs.rmSync(recordPath, { force: true });
             return;
         }
-        fs.writeFileSync(staging, digest, "utf8");
+        fs.writeFileSync(staging, `${PUBLISHED_SERVICE_PROFILE_VERSION}:${digest}`, "utf8");
         fs.renameSync(staging, recordPath);
     } catch (error) {
         try { fs.rmSync(staging, { force: true }); } catch {}
@@ -1658,8 +1802,9 @@ function serviceProfilePublication(configPath: string, rawConfig: string, allowe
  * A ativação automática deste perfil retomaria o serviço do plugin sem elevação, como em
  * startWireSockService: o perfil é o último que o script elevado publicou, e o serviço está
  * registrado com o comando que a retomada confere, para o SDK numa das pastas aceitas. A leitura do
- * serviço, sem elevação, só roda com o registro certo. Sem o registro, com outro perfil, sem o
- * serviço, com outro comando ou sem a leitura, a resposta é false, e nada muda no Windows.
+ * serviço, sem elevação, só roda com o registro certo e com a cópia do serviço no ProgramData. Sem o
+ * registro, com outro perfil, sem a cópia, sem o serviço, com outro comando ou sem a leitura, a
+ * resposta é false, e nada muda no Windows.
  */
 export async function streamTunnelServiceResumable(configPath: string, rawConfig: string, allowedAppPaths: string[]): Promise<boolean> {
     if (!isWindows() || process.arch !== "x64") return false;
@@ -1668,6 +1813,7 @@ export async function streamTunnelServiceResumable(configPath: string, rawConfig
         const { digest, record } = serviceProfilePublication(configPath, rawConfig, formatAllowedApps(allowedAppPaths));
         if (readPublishedServiceProfile(record) !== digest) return false;
         const serviceTarget = streamTunnelServiceConfigPath();
+        if (!fs.existsSync(serviceTarget)) return false;
         const expected = candidatePairs().map(pair => pluginServiceCommand(pair.executable, serviceTarget));
         if (expected.length === 0) return false;
         const names = ["wiresock-client-service"];
@@ -1747,10 +1893,11 @@ export async function startWireSockService(
     try {
         if (options.resumeExisting || options.preferExisting) {
             // A retomada não vê a cópia protegida: só vale para o perfil que o script elevado
-            // publicou por último. Outro perfil é publicado de novo, com elevação; na retomada
-            // estrita, é erro.
+            // publicou por último, e com a cópia ainda no ProgramData, que pode ter sido apagada por
+            // fora. Fora disso, o perfil é publicado de novo, com elevação, e na retomada estrita é erro.
             const published = readPublishedServiceProfile(publishedRecord);
-            if (published === digest) {
+            const copied = published === digest && fs.existsSync(serviceTarget);
+            if (copied) {
                 try {
                     const script = resumeServiceScript(executable, serviceTarget, target);
                     const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
@@ -1767,7 +1914,9 @@ export async function startWireSockService(
             } else {
                 if (options.resumeExisting) throw new Error("O perfil do serviço WireSock mudou; ative a VPN novamente pelo painel");
                 log("info", "perfil do serviço WireSock não é o último publicado; publicando com elevação", {
-                    motivo: published === null ? "sem registro de publicação" : "perfil mudou",
+                    motivo: published === digest ? "cópia do serviço ausente"
+                        : published !== null ? "perfil mudou"
+                            : fs.existsSync(publishedRecord) ? "registro inválido ou de outra versão" : "sem registro de publicação",
                 });
             }
         }
@@ -1964,7 +2113,11 @@ function elevationFailure(error: unknown, log: WireSockLogger): "declined" | "fa
     return "failed";
 }
 
-async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger, options: { elevateOnExit?: number } = {}): Promise<WireSockElevationResult> {
+/**
+ * Roda o comando sem elevação e, quando ele falha, de novo pelo UAC. O prazo da tentativa elevada
+ * inclui o tempo que o usuário leva para responder ao UAC: são 30 s, ou `elevatedTimeoutMs`.
+ */
+async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger, options: { elevateOnExit?: number; elevatedTimeoutMs?: number } = {}): Promise<WireSockElevationResult> {
     try {
         await runWindowsCommand(file, args, 30_000);
         return "ok";
@@ -1977,7 +2130,7 @@ async function runAsAdministratorAsync(file: string, args: string[], log: WireSo
         // volta a quem chama, também sem UAC.
         if (options.elevateOnExit !== undefined && code !== options.elevateOnExit) throw unelevated;
         try {
-            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], 30_000);
+            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], options.elevatedTimeoutMs ?? 30_000);
             return "ok";
         } catch (error) {
             return elevationFailure(error, log);

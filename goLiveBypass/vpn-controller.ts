@@ -1331,7 +1331,7 @@ export class PluginVpnController {
         return proton.getProtonPlan(this.dataDir, normalizeUsername(username), this.options.log);
     }
 
-    public logoutProton(): Promise<{ success: boolean; error?: string }> {
+    public logoutProton(): Promise<{ success: boolean; error?: string; warning?: string }> {
         this.cancelStreamTunnel();
         this.cancelProtonRouteSelection();
         return this.serial(async () => {
@@ -1360,6 +1360,12 @@ export class PluginVpnController {
                 if (settings.mode === "proton") this.clearProtonArtifacts();
                 // Sem conta não há catálogo válido: medição e seleção pendente somem juntas.
                 this.invalidateRouteMeasurement();
+                // No Windows, o serviço do plugin lê uma cópia do perfil no ProgramData, e só o
+                // administrador a apaga: o UAC vem quando a cópia existe. Com ele, o serviço que lê a
+                // cópia fica desativado até a próxima publicação. Com o UAC recusado ou com falha, o
+                // logout já terminou, e o aviso diz que a cópia não foi apagada.
+                if (settings.mode === "proton" && isWindows() && await windows.removeServiceProfileCopy(this.options.log) !== "ok")
+                    return { success: true, warning: "A cópia do perfil no ProgramData não foi apagada." };
                 return { success: true };
             } catch (error) {
                 this.options.log("warn", "não consegui concluir o logout Proton", { erro: errorMessage(error) });
@@ -3459,6 +3465,9 @@ export class PluginVpnController {
     private clearProtonArtifacts(): void {
         for (const target of [this.profilePath, this.serviceConfigPath, this.profileAccountPath])
             fs.rmSync(target, { force: true });
+        // Sem o registro, a próxima ativação publica de novo em vez de retomar uma cópia que o logout
+        // apagou do ProgramData.
+        fs.rmSync(path.join(this.dataDir, windows.PUBLISHED_SERVICE_PROFILE_FILE), { force: true });
         this.clearActiveRoute();
         this.probePath = undefined;
     }

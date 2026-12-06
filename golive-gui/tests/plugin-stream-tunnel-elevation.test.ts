@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { disposeWireSockSnapshotWorker, runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
 import { safeDiagnosticDetail, VPN_SERVICE_NAMES } from "../../goLiveBypass/vpn-types";
-import { describeWireSockInstallerExit, WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT, wireSockInstallerArguments, wireSockNetworkRestoreScript } from "../../goLiveBypass/vpn-windows";
+import { describeWireSockInstallerExit, SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT, wireSockInstallerArguments, wireSockNetworkRestoreScript } from "../../goLiveBypass/vpn-windows";
 
 // CreateProcess aceita até 32.767 caracteres na linha de comando, contando o NUL final. Na
 // 2.0.22-beta-2 o comando elevado do serviço do AST passava de 70 mil e o Windows recusava o
@@ -26,6 +26,7 @@ const digest = "0123456789abcdef".repeat(4);
 interface PluginFunctions {
     quotePowerShell(value: string): string;
     serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string;
+    serviceProfileRemovalScript(configPath: string): string;
     elevatedPowerShellArgs(script: string): string[];
     elevatedStartCommand(file: string, args: string[]): string;
     logError(error: unknown): string;
@@ -36,7 +37,7 @@ interface PluginFunctions {
 // As funções não são exportadas: o teste as compila a partir da fonte, como os outros testes do AST.
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["quotePowerShell", "otherWireSockGuard", "serviceScript", "elevatedPowerShellArgs", "elevatedStartCommand", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
+const names = ["quotePowerShell", "otherWireSockGuard", "serviceFolderScript", "serviceScript", "serviceProfileRemovalFunction", "serviceProfileRemovalScript", "elevatedPowerShellArgs", "elevatedStartCommand", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
 const javascript = ts.transpileModule(source.statements
     .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
     .map(node => node.getText(source))
@@ -48,6 +49,7 @@ const sandbox = {
     wireSockInstallerArguments,
     WIRESOCK_FOLDER_WRITE_RIGHTS,
     WIRESOCK_SLOT_EXIT,
+    SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT,
     VPN_SERVICE_NAMES,
     WIRESOCK_INSTALLER_TIMEOUT_MS: 5 * 60_000,
     runWireSockCommandOutsideMainThread: vi.fn(),
@@ -56,7 +58,7 @@ const sandbox = {
     plugin: null as unknown as PluginFunctions,
 };
 vm.runInNewContext(`${javascript}
-plugin = { quotePowerShell, serviceScript, elevatedPowerShellArgs, elevatedStartCommand, logError, runWindowsCommand, runElevatedInstaller };`, sandbox);
+plugin = { quotePowerShell, serviceScript, serviceProfileRemovalScript, elevatedPowerShellArgs, elevatedStartCommand, logError, runWindowsCommand, runElevatedInstaller };`, sandbox);
 const plugin = sandbox.plugin;
 
 const scripts: Record<string, () => string> = {
@@ -114,6 +116,18 @@ describe("comando elevado do serviço WireSock no limite do Windows", () => {
         expect(elevated.length).toBeLessThan(WINDOWS_COMMAND_LINE_LIMIT);
         // UTF-16 em base64 rende 8/3 caracteres por caractere do script; o resto é o wrapper fixo.
         expect(outer.length).toBeLessThan(3 * script.length + 2_000);
+    });
+
+    // O logout roda o script sem elevação e, com a saída de quem achou a cópia, de novo pelo UAC, com o
+    // mesmo base64 dentro do Start-Process.
+    it("remoção da cópia no logout: os dois comandos cabem na linha de comando e levam o script uma vez", () => {
+        const script = plugin.serviceProfileRemovalScript(serviceConfig);
+        const args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+        const unelevated = commandLine("powershell.exe", args);
+        const elevated = commandLine("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", plugin.elevatedStartCommand("powershell.exe", args)]);
+        expect(unelevated.length).toBeLessThan(WINDOWS_COMMAND_LINE_LIMIT);
+        expect(elevated.length).toBeLessThan(WINDOWS_COMMAND_LINE_LIMIT);
+        expect(elevated.split(args[3])).toHaveLength(2);
     });
 
     it.each(Object.entries(scripts))("%s: o wrapper entrega o script idêntico aos dois caminhos de elevação", (_name, build) => {
