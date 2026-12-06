@@ -6,6 +6,15 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.22-beta-5] - 2026-12-06
+
+Beta de correção do plugin no Windows. A pasta do perfil do serviço WireSock no
+`%ProgramData%` passa a ser criada já com as regras de acesso, em vez de herdar
+as do ProgramData quando a publicação falhava no meio, e o perfil é publicado
+como arquivo novo. Sair da conta Proton apaga também a cópia do perfil no
+ProgramData e o serviço que lê essa cópia, com aviso no painel quando o UAC é
+recusado.
+
 ### Alterado
 
 - **Plugin no Windows: sair da conta Proton apaga também a cópia do perfil no ProgramData.** No Windows, o serviço WireSock do plugin lê uma cópia do perfil em `%ProgramData%\GoLiveBypass`, gravada na ativação pelo painel e pelo AST. Agora sair da conta Proton apaga essa cópia junto com o perfil do plugin e o registro da publicação e desativa o serviço que lê essa cópia até a próxima ativação da VPN. Apagar a cópia pede um UAC, só quando ela existe, e o script confere a pasta antes. Para responder a esse UAC, o prazo é o mesmo da publicação. Se o UAC for recusado, o logout termina mesmo assim, com o aviso de que a cópia não foi apagada, e o serviço fica como estava. Com um arquivo WireGuard próprio, o logout continua sem mexer nos perfis, e no Linux nada muda.
