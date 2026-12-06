@@ -36,7 +36,7 @@ interface PluginFunctions {
 // As funções não são exportadas: o teste as compila a partir da fonte, como os outros testes do AST.
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-const names = ["quotePowerShell", "otherWireSockGuard", "serviceScript", "elevatedPowerShellArgs", "elevatedStartCommand", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
+const names = ["quotePowerShell", "otherWireSockGuard", "serviceFolderScript", "serviceScript", "elevatedPowerShellArgs", "elevatedStartCommand", "withoutCommandEcho", "logError", "unwrapPowerShellErrorStream", "windowsCommandError", "runWindowsCommand", "runElevatedInstaller"];
 const javascript = ts.transpileModule(source.statements
     .filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
     .map(node => node.getText(source))

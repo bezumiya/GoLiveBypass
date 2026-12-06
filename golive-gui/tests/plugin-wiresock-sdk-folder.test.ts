@@ -20,7 +20,7 @@ const digest = "0123456789abcdef".repeat(4);
 const file = path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts");
 const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
 const javascript = ts.transpileModule(source.statements
-    .filter(node => ts.isFunctionDeclaration(node) && ["quotePowerShell", "otherWireSockGuard", "serviceScript"].includes(node.name?.text ?? ""))
+    .filter(node => ts.isFunctionDeclaration(node) && ["quotePowerShell", "otherWireSockGuard", "serviceFolderScript", "serviceScript"].includes(node.name?.text ?? ""))
     .map(node => node.getText(source))
     .join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const sandbox = {
@@ -95,9 +95,9 @@ const folders: Array<[string, string, boolean]> = [
 
 /**
  * Roda o script do serviço com o Get-Acl devolvendo a ACL do SDDL ({eu} vira o SID de quem roda o
- * teste). O Test-Path falso encerra o script logo depois da checagem da pasta; os comandos que
- * gravam, copiam ou mexem no serviço viram funções que falham, e nada é alterado. As saídas são
- * conferidas só em trechos ASCII, que não dependem da página de código do console.
+ * teste). O Test-Path falso encerra o script logo depois da checagem da pasta, antes da pasta do
+ * ProgramData e do perfil, e nada é alterado. Os comandos do serviço também viram funções que falham.
+ * As saídas são conferidas só em trechos ASCII, que não dependem da página de código do console.
  */
 function runFolderCheck(sddl: string) {
     const fixture = `$ErrorActionPreference='Stop'
@@ -130,18 +130,38 @@ describe("checagem da pasta do SDK do WireSock no script do serviço", () => {
         expect(loop).toContain("if((($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) -and (($ace.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -eq 0)){ continue }");
         expect(loop).toContain("if((([int]$ace.FileSystemRights) -band $writeMask) -eq 0){ continue }");
         expect(loop).toContain("if($aceSid -eq $current -or $aceSid.Value -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){");
-        expect(script).not.toMatch(/FileSystemRights\]::(?:FullControl|Modify|Write)\b/);
+        // A máscara é um número, e não a soma de nomes de direitos. Na 2.0.22-beta-2, com FullControl na
+        // soma, o RX de Users contava como escrita. O nome Write só aparece no acesso com que o script abre
+        // o perfil novo que ele mesmo cria.
+        expect(loop).not.toMatch(/FileSystemRights\]::/);
+        expect(script.match(/FileSystemRights\]::\w+/g)).toEqual(["FileSystemRights]::Write"]);
+        expect(script).toContain("[IO.FileStream]::new($new,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,");
     });
 
-    it("cria as regras de acesso do perfil do WireSock com SIDs explícitos", () => {
-        const rules = script.split("\n").map(line => line.trim()).filter(line => line.includes("FileSystemAccessRule"));
-        expect(rules).toEqual([
-            ["$acl", "$sid", "'FullControl',$inherit,$none"],
-            ["$acl", "'S-1-5-32-545'", "'Traverse',$none,$none"],
-            ["$acl", "'S-1-5-32-545'", "'ReadAttributes',$inherit,$none"],
-            ["$fileAcl", "$sid", "'FullControl','None','None'"],
-            ["$fileAcl", "'S-1-5-32-545'", "'ReadAttributes','None','None'"],
-        ].map(([acl, sid, flags]) => `${acl}.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new(${sid}),${flags},'Allow'))`));
+    // Com o SID como texto, o PowerShell 5.1 o trata como nome de conta e a regra falha (#506). Toda
+    // regra recebe um SecurityIdentifier: o SYSTEM e o grupo Usuários criados do SID, e o dono, que a
+    // função recebe já como SecurityIdentifier. O teste no Windows das funções roda essas regras.
+    it("cria as regras de acesso da pasta e do perfil do serviço com SIDs explícitos", () => {
+        const lines = script.split("\n").map(line => line.trim());
+        const rule = (identity: string, rest: string) => `$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(${identity},${rest}))`;
+        expect(lines.filter(line => line.includes("FileSystemAccessRule"))).toEqual([
+            rule("$sid", "'FullControl',$all,'None','Allow'"),
+            rule("$users", "'Traverse','None','None','Allow'"),
+            rule("$users", "'ReadAttributes',$all,'None','Allow'"),
+            rule("$sid", "'FullControl','Allow'"),
+            rule("[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')", "'ReadAttributes','Allow'"),
+        ]);
+        expect(lines.filter(line => line.startsWith("foreach($sid in "))).toEqual([
+            "foreach($sid in [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),$owner){",
+            "foreach($sid in [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),$owner){",
+        ]);
+        expect(lines).toContain("$users=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')");
+        expect(lines.filter(line => line.startsWith("function ") && line.includes("[Security.Principal.SecurityIdentifier]$owner"))).toEqual([
+            "function Initialize-ServiceFolder([string]$dir,[Security.Principal.SecurityIdentifier]$owner,[string[]]$owners){",
+            "function Write-ServiceProfile([string]$file,[byte[]]$data,[Security.Principal.SecurityIdentifier]$owner){",
+        ]);
+        // No serviço, o dono é o grupo dos Administradores, também como SecurityIdentifier.
+        expect(lines).toContain("$admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')");
     });
 
     it.runIf(process.platform === "win32")("no PowerShell, aceita a pasta de Program Files e recusa a que dá escrita ao usuário", () => {

@@ -27,7 +27,7 @@ vi.mock("../../goLiveBypass/vpn-snapshot-worker", async () => {
 import { parseWireSockSnapshot } from "../../goLiveBypass/vpn-snapshot";
 import { runWireSockCommandOutsideMainThread } from "../../goLiveBypass/vpn-snapshot-worker";
 import { formatAllowedApps, sanitizeWireGuardConfig, validateWireGuardConfig } from "../../goLiveBypass/vpn-types";
-import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, revokeStreamTunnelControl, STREAM_TUNNEL_REVOKE_DENIED_EXIT, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
+import { ensureStreamTunnelControl, PUBLISHED_SERVICE_PROFILE_FILE, PUBLISHED_SERVICE_PROFILE_VERSION, revokeStreamTunnelControl, STREAM_TUNNEL_REVOKE_DENIED_EXIT, streamTunnelServiceConfigPath, stopOwnedWireSock, WINDOWS_COMMAND_INTERRUPTED, WIRESOCK_SLOT_EXIT, wireSockSearchRoots, type WireSockInspection } from "../../goLiveBypass/vpn-windows";
 import { forcePluginHost } from "./helpers/plugin-host";
 
 const PROTECTED_CONFIG = String.raw`C:\ProgramData\GoLiveBypass\wiresock-discord.conf`;
@@ -91,7 +91,12 @@ describe("início automático com serviço existente ou ainda não preparado", (
         const profile = "[Peer]\r\n#@ws:AllowedApps = Discord.exe";
         const digest = crypto.createHash("sha256").update(profile, "utf8").digest("hex");
         // "outro" é o perfil publicado antes de o Discord atualizar, de a rota mudar ou de um perfil novo.
-        const records = { mesmo: digest, outro: "f".repeat(64) };
+        // "antigo" é o registro do mesmo perfil sem a versão, como as versões anteriores gravavam.
+        const records = {
+            mesmo: `${PUBLISHED_SERVICE_PROFILE_VERSION}:${digest}`,
+            outro: `${PUBLISHED_SERVICE_PROFILE_VERSION}:${"f".repeat(64)}`,
+            antigo: digest,
+        };
         type Registro = keyof typeof records | "nenhum";
 
         interface Caso {
@@ -101,6 +106,8 @@ describe("início automático com serviço existente ou ainda não preparado", (
             resumeFails?: boolean;
             // A worker recebeu a retomada e parou sem responder: ela pode ter rodado.
             resumeInterrupted?: boolean;
+            // A cópia do serviço no ProgramData não existe mais, apesar do registro.
+            copyMissing?: boolean;
             publishFails?: boolean;
             resume: boolean;
             publish: boolean;
@@ -120,10 +127,11 @@ describe("início automático com serviço existente ou ainda não preparado", (
          * As inspeções seguintes dão `inspections` na ordem, e a última se repete. A checagem do slot
          * antes da publicação só roda de verdade com `slotCheck`, e então usa a primeira inspeção.
          * `resumeExit` e `publishExit` são o código de saída do script que falha, e `resumeInspection`,
-         * a leitura completa que a retomada devolve.
+         * a leitura completa que a retomada devolve. Com `copyMissing`, a cópia do serviço no
+         * ProgramData não existe.
          */
         function harness(fixture: {
-            record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean;
+            record: Registro; resumeFails?: boolean; resumeInterrupted?: boolean; publishInterrupted?: boolean; publishFails?: boolean; recordFails?: boolean; copyMissing?: boolean;
             resumeRead?: "vazia" | "incompleta"; inspections?: WireSockInspection[]; slotCheck?: boolean;
             resumeExit?: number; publishExit?: number; resumeInspection?: WireSockInspection;
         }) {
@@ -145,6 +153,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
             const missing = (file: string) => Object.assign(new Error(`fixture: ${path.basename(file)} não existe`), { code: "ENOENT" });
             const disk = {
                 mkdirSync: vi.fn(),
+                existsSync: vi.fn((file: string) => file === PROTECTED_CONFIG ? !fixture.copyMissing : files.has(file)),
                 readFileSync: vi.fn((file: string) => {
                     const data = files.get(file);
                     if (data === undefined) throw missing(file);
@@ -176,6 +185,7 @@ describe("início automático com serviço existente ou ainda não preparado", (
                 Buffer, crypto, path, Date,
                 process: { arch: "x64", pid: 1 },
                 PUBLISHED_SERVICE_PROFILE_FILE,
+                PUBLISHED_SERVICE_PROFILE_VERSION,
                 isWindows: () => true,
                 formatAllowedApps: () => "Discord.exe",
                 validateWireGuardProfile: () => ({ valid: true }),
@@ -227,15 +237,22 @@ describe("início automático com serviço existente ou ainda não preparado", (
             // Perfil diferente do publicado ou sem registro: publica com elevação, sem tentar retomar.
             { name: "publica de novo um perfil diferente do publicado", options: { preferExisting: true }, record: "outro", resume: false, publish: true, after: "mesmo" },
             { name: "publica e registra o perfil quando não há registro (primeiro uso ou migração)", options: { preferExisting: true }, record: "nenhum", resume: false, publish: true, after: "mesmo" },
+            // O registro de uma versão anterior não vale para a retomada, nem com o mesmo perfil: a
+            // publicação passa uma vez pela conferência da pasta do ProgramData.
+            { name: "publica de novo com o registro de uma versão anterior, ainda que o perfil seja o mesmo", options: { preferExisting: true }, record: "antigo", resume: false, publish: true, after: "mesmo" },
+            { name: "retomada estrita recusa o registro de uma versão anterior sem elevar", options: { resumeExisting: true }, record: "antigo", resume: false, publish: false, rejects: true, after: "antigo" },
             { name: "retomada estrita recusa um perfil diferente do publicado sem elevar", options: { resumeExisting: true }, record: "outro", resume: false, publish: false, rejects: true, after: "outro" },
+            // Sem a cópia do serviço não há retomada, ainda que o registro seja do perfil atual.
+            { name: "publica de novo sem a cópia do serviço, ainda que o registro seja do perfil atual", options: { preferExisting: true }, record: "mesmo", copyMissing: true, resume: false, publish: true, after: "mesmo" },
+            { name: "retomada estrita recusa sem a cópia do serviço, sem elevar", options: { resumeExisting: true }, record: "mesmo", copyMissing: true, resume: false, publish: false, rejects: true, after: "mesmo" },
             { name: "ativação pelo painel publica e registra o perfil", options: {}, record: "outro", resume: false, publish: true, after: "mesmo" },
             // A publicação que falha pode já ter trocado a cópia protegida: nenhum registro sobra.
             { name: "publicação que falha descarta o registro anterior", options: { preferExisting: true }, record: "outro", publishFails: true, resume: false, publish: true, rejects: true, after: "nenhum" },
             { name: "publicação que falha não registra o perfil que tentou publicar", options: {}, record: "mesmo", publishFails: true, resume: false, publish: true, rejects: true, after: "nenhum" },
         ];
 
-        it.each(casos.map(caso => [caso.name, caso] as const))("%s", async (_name, { options, record: before, resumeFails, resumeInterrupted, publishFails, resume, publish, rejects, after }) => {
-            const run = harness({ record: before, resumeFails, resumeInterrupted, publishFails });
+        it.each(casos.map(caso => [caso.name, caso] as const))("%s", async (_name, { options, record: before, resumeFails, resumeInterrupted, copyMissing, publishFails, resume, publish, rejects, after }) => {
+            const run = harness({ record: before, resumeFails, resumeInterrupted, copyMissing, publishFails });
             const operation = run.start(options);
             if (rejects) await expect(operation).rejects.toThrow("Não foi possível configurar/iniciar");
             else await expect(operation).resolves.toMatchObject({ executable: "fixture.exe", serviceReused: !publish });
@@ -249,6 +266,17 @@ describe("início automático com serviço existente ou ainda não preparado", (
             expect(run.files.get(record)).toBe(after === "nenhum" ? undefined : records[after]);
             expect(run.staging()).toEqual([]);
             expect(run.inspectAsync).toHaveBeenCalledTimes(publish && !rejects ? 1 : 0);
+        });
+
+        it.each([
+            ["sem o registro", "nenhum", false, "sem registro de publicação"],
+            ["com o registro de uma versão anterior", "antigo", false, "registro inválido ou de outra versão"],
+            ["com outro perfil publicado", "outro", false, "perfil mudou"],
+            ["sem a cópia do serviço", "mesmo", true, "cópia do serviço ausente"],
+        ] as const)("a publicação %s leva o motivo ao log", async (_name, before, copyMissing, motivo) => {
+            const run = harness({ record: before, copyMissing });
+            await expect(run.start({ preferExisting: true })).resolves.toMatchObject({ serviceReused: false });
+            expect(run.log).toHaveBeenCalledWith("info", "perfil do serviço WireSock não é o último publicado; publicando com elevação", { motivo });
         });
 
         it("falha ao gravar o registro não interrompe a ativação; a próxima retomada só publica de novo", async () => {
@@ -801,17 +829,20 @@ Endpoint = test.invalid:51820
     const rootSdk = String.raw`C:\Program Files\WireSock Secure Connect\wiresock-client.exe`;
     const sdk = String.raw`C:\Program Files\WireSock Secure Connect\sdk\wiresock-client.exe`;
     const command = (executable = sdk, configPath = PROTECTED_CONFIG, flags = "-log-level info -network-lock disabled") => `"${executable}" service -config "${configPath}" ${flags}`;
-    /** O registro que a publicação de `raw` para `apps` grava: o SHA-256 do perfil como o serviço o lê. */
-    const published = (raw: string, apps: string[]) => crypto.createHash("sha256").update(sanitizeWireGuardConfig(raw, formatAllowedApps(apps)), "utf8").digest("hex");
+    /** O SHA-256 do perfil `raw` para `apps` como o serviço o lê. */
+    const digestOf = (raw: string, apps: string[]) => crypto.createHash("sha256").update(sanitizeWireGuardConfig(raw, formatAllowedApps(apps)), "utf8").digest("hex");
+    /** O registro que a publicação de `raw` para `apps` grava: a versão da publicação e o SHA-256. */
+    const published = (raw: string, apps: string[]) => `${PUBLISHED_SERVICE_PROFILE_VERSION}:${digestOf(raw, apps)}`;
     /** A leitura do serviço do plugin como o script de snapshot a devolve. */
     const snapshot = (service: { state: string; command: string | null }) => JSON.stringify({ services: [{ name: "wiresock-client-service", processId: 0, ...service }], processes: [] });
 
     /**
      * Compila a conferência com o disco e o PowerShell simulados. O registro tem a publicação de
      * `profile` para `discord`, ou `record`, e null é sem registro. `sdks` são os executáveis do SDK
-     * nas pastas aceitas, e `read`, a resposta da leitura do serviço.
+     * nas pastas aceitas, e `read`, a resposta da leitura do serviço. Com `copyMissing`, a cópia do
+     * serviço no ProgramData não existe.
      */
-    function harness(fixture: { record?: string | null; sdks?: string[]; read?: () => string; windows?: boolean } = {}) {
+    function harness(fixture: { record?: string | null; sdks?: string[]; read?: () => string; windows?: boolean; copyMissing?: boolean } = {}) {
         const files = new Map<string, string>();
         if (fixture.record !== null) files.set(record, fixture.record ?? published(profile, discord));
         const read = vi.fn(async (_file: string, _args: string[], _timeoutMs: number, _options?: { readOnly?: boolean }) =>
@@ -830,6 +861,7 @@ Endpoint = test.invalid:51820
             crypto, path,
             process: { arch: "x64" },
             PUBLISHED_SERVICE_PROFILE_FILE,
+            PUBLISHED_SERVICE_PROFILE_VERSION,
             isWindows: () => fixture.windows ?? true,
             validateWireGuardProfile: validateWireGuardConfig,
             formatAllowedApps,
@@ -838,6 +870,7 @@ Endpoint = test.invalid:51820
             streamTunnelServiceConfigPath: () => PROTECTED_CONFIG,
             candidatePairs: () => (fixture.sdks ?? [rootSdk, sdk]).map(executable => ({ executable, booster: path.win32.join(path.win32.dirname(executable), "wgbooster.dll") })),
             fs: {
+                existsSync: (name: string) => name === PROTECTED_CONFIG ? !fixture.copyMissing : files.has(name),
                 readFileSync: (name: string) => {
                     const data = files.get(name);
                     if (data === undefined) throw Object.assign(new Error(`fixture: ${path.basename(name)} não existe`), { code: "ENOENT" });
@@ -873,6 +906,9 @@ Endpoint = test.invalid:51820
         ["com o perfil mudado depois da última publicação", {}, changed, discord],
         ["com o AllowedApps mudado depois da última publicação", {}, profile, otherDiscord],
         ["com um registro ilegível", { record: "registro" }, profile, discord],
+        ["com o registro de uma versão anterior, só com o SHA-256", { record: digestOf(profile, discord) }, profile, discord],
+        ["com o registro de outra versão", { record: `${PUBLISHED_SERVICE_PROFILE_VERSION + 1}:${digestOf(profile, discord)}` }, profile, discord],
+        ["sem a cópia do serviço no ProgramData", { copyMissing: true }, profile, discord],
         ["sem o SDK numa das pastas aceitas", { sdks: [] }, profile, discord],
         // O registro é do mesmo texto: só a validação recusa.
         ["com um perfil inválido", { record: published("[Peer]", discord) }, "[Peer]", discord],

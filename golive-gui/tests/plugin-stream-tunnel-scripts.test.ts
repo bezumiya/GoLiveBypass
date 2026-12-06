@@ -14,7 +14,7 @@ const pluginConfig = "C:\\fixture user\\plugin-vpn\\wiresock-discord.conf";
 const executable = "C:\\fixture\\wiresock-client.exe";
 const source = ts.createSourceFile("vpn-windows.ts", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/vpn-windows.ts"), "utf8"), ts.ScriptTarget.Latest, true);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
-    && ["quotePowerShell", "wireSockSnapshotScript", "pauseServiceScript", "otherWireSockGuard", "serviceScript", "pluginServiceCommand", "resumeServiceScript"].includes(node.name?.text ?? ""));
+    && ["quotePowerShell", "wireSockSnapshotScript", "pauseServiceScript", "otherWireSockGuard", "serviceFolderScript", "serviceScript", "pluginServiceCommand", "resumeServiceScript"].includes(node.name?.text ?? ""));
 // O script da pausa também aceita o perfil que o serviço do AST usa, e sem ele nem é montado aqui.
 const sandbox = {
     path, VPN_SERVICE_NAMES: names, WIRESOCK_FOLDER_WRITE_RIGHTS, WIRESOCK_SLOT_EXIT,
@@ -26,6 +26,7 @@ const sandbox = {
     wireSockSnapshotScript: (names: string[]) => string;
     pauseServiceScript: (config: string, names: string[]) => string;
     otherWireSockGuard: (allowed: string[], elevated: boolean) => { define: string; before: string; after: string };
+    serviceFolderScript: () => string;
     serviceScript: (exe: string, config: string, source: string, sha256: string) => string;
     resumeServiceScript: (exe: string, config: string, pluginConfig: string) => string;
 };
@@ -223,13 +224,14 @@ describe("scripts de troca do AST no PowerShell com serviços simulados", () => 
     // A inspeção que decide iniciar o serviço do plugin pode ter segundos, e o UAC da publicação, bem
     // mais. Os dois scripts conferem outro WireSock logo antes do início e logo depois dele.
     it("confere outro WireSock logo antes e logo depois do início, na retomada e na publicação", () => {
+        // Na publicação, as funções da pasta e do perfil do serviço também vêm antes do try.
         const scripts = [
-            ["retomada", sandbox.resumeServiceScript(executable, config, pluginConfig), sandbox.otherWireSockGuard([config, pluginConfig], false)],
-            ["publicação", sandbox.serviceScript(executable, config, pluginConfig, "0".repeat(64)), sandbox.otherWireSockGuard([config, pluginConfig], true)],
+            ["retomada", sandbox.resumeServiceScript(executable, config, pluginConfig), sandbox.otherWireSockGuard([config, pluginConfig], false), ""],
+            ["publicação", sandbox.serviceScript(executable, config, pluginConfig, "0".repeat(64)), sandbox.otherWireSockGuard([config, pluginConfig], true), `${sandbox.serviceFolderScript()}\n`],
         ] as const;
-        for (const [name, script, guard] of scripts) {
+        for (const [name, script, guard, functions] of scripts) {
             // A função vem antes do try, e as duas conferências ficam no try, em volta do único início.
-            expect(script.startsWith(`$ErrorActionPreference='Stop'\n${guard.define}\ntry {`), name).toBe(true);
+            expect(script.startsWith(`$ErrorActionPreference='Stop'\n${guard.define}\n${functions}try {`), name).toBe(true);
             expect(script.split("Start-Service"), name).toHaveLength(2);
             expect(script, name).toContain(`  ${guard.before}\n  Start-Service -Name $name\n  (Get-Service -Name $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(20))\n  ${guard.after}\n} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`);
         }
