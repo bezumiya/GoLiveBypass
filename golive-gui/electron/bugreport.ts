@@ -219,6 +219,21 @@ function lerSettingsDoApp(): Record<string, unknown> {
   }
 }
 
+// Snapshot do tunel WireGuard pelo `wg` NO MOMENTO do report: handshake velho (>180s) com bypass
+// ativo = tunel morto ou endpoint inalcancavel; trafego parado indica saturacao ou queda. O
+// endpoint NUNCA sai daqui (seria a saida escolhida da pessoa), so numeros. No Windows o tunel e
+// o WireSock direto, sem `wg.exe`: esses campos saiam sempre "indisponivel" com
+// `wg_erro=spawn wg ENOENT` (ou uma mensagem do Linux), o que confundia a triagem; ficam de fora.
+export function metaWg(wgTunel?: WgTunnelStats, plataforma: NodeJS.Platform = process.platform): Record<string, string> {
+  if (plataforma === "win32") return {};
+  return {
+    wg_handshake_ha_s: wgTunel?.ok ? String(wgTunel.handshakeAgoS ?? "nunca") : "indisponivel",
+    wg_rx_kb: wgTunel?.ok && wgTunel.rxBytes !== null ? String(Math.round(wgTunel.rxBytes / 1024)) : "indisponivel",
+    wg_tx_kb: wgTunel?.ok && wgTunel.txBytes !== null ? String(Math.round(wgTunel.txBytes / 1024)) : "indisponivel",
+    wg_erro: !wgTunel?.ok ? (wgTunel?.error ?? "?") : "",
+  };
+}
+
 // Metadados tecnicos: diagnostico sem identificar a pessoa nem expor a saida escolhida.
 export function montarMeta(
   statusBypass: string,
@@ -237,18 +252,10 @@ export function montarMeta(
     // distinguir reports de builds anteriores sem induzir leitura de settings.
     autoRevive: "obrigatorio",
     bypass: statusBypass.toLowerCase(),
-    // Snapshot do tunel WireGuard NO MOMENTO do report — a causa mais provavel de "carregando
-    // infinito" pos-migracao e o tunel morto/saturado, nao mais o gateway zumbi do proxy legado.
-    // handshake_ha_s velho (>180s) com bypass ativo = tunel morto ou endpoint inalcancavel;
-    // trafego (rx/tx) parado tambem indica saturacao ou queda. Endpoint NUNCA sai daqui (seria
-    // a saida escolhida da pessoa) -- so o numero, igual ao resto deste objeto.
-    wg_handshake_ha_s: wgTunel?.ok ? String(wgTunel.handshakeAgoS ?? "nunca") : "indisponivel",
-    wg_rx_kb: wgTunel?.ok && wgTunel.rxBytes !== null ? String(Math.round(wgTunel.rxBytes / 1024)) : "indisponivel",
-    wg_tx_kb: wgTunel?.ok && wgTunel.txBytes !== null ? String(Math.round(wgTunel.txBytes / 1024)) : "indisponivel",
-    wg_erro: !wgTunel?.ok ? (wgTunel?.error ?? "?") : "",
-    // Sem `wg.exe` (o normal com o WireSock direto) os campos wg_* acima ficam "indisponivel";
-    // estes vem do log do proprio wiresock-client: tunel vivo, handshake respondido, perda e
-    // atraso de keepalive. Servidor lento mas respondendo parece saudavel aqui (ver wiresock-log.ts).
+    ...metaWg(wgTunel),
+    // No Windows o tunel e o WireSock direto: os dados vem do log do proprio wiresock-client
+    // (tunel vivo, handshake respondido, perda e atraso de keepalive). Servidor lento mas
+    // respondendo parece saudavel aqui (ver wiresock-log.ts).
     ...metaDoLogWireSock(caminhoLogWireSock(), process.platform === "win32"),
     ...(process.platform === "win32" ? { wiresock_perfil_ipv6: ipv6NoPerfil(lerPerfilWireSock()) } : {}),
     // Em que condicao o Discord foi aberto: "desativado_experimental" = com --disable-quic.

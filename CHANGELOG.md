@@ -6,6 +6,11 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Relatos de bug com o que precisa para investigar.** Das 10 issues abertas que vieram pela API de relatos (#485 a #511), 3 chegaram sem nenhuma descrição, só com o título (#499 "de novo", #502 "nao onsigo abrir" e #505) e a tabela técnica. O formulário da janela principal passa a exigir os **Detalhes** (pelo menos 10 letras) além do resumo, e a janela de diagnóstico não envia mais o texto de exemplo no lugar do relato.
+- **Windows: os campos `wg_*` saem do relato.** Com o WireSock direto não existe `wg.exe`, então `wg_handshake_ha_s`, `wg_rx_kb` e `wg_tx_kb` saíam sempre `indisponivel` e `wg_erro` dizia `spawn wg ENOENT` (no #510, até uma mensagem do Linux, "precisa root ou sudo sem senha"). Os dados reais do túnel no Windows continuam nos campos `wiresock_*`. No Linux nada muda. O app também deixa de tentar ler o `wg` no Windows ao montar o relato.
+
 ## [2.0.22-beta-5] - 2026-12-06
 
 Beta de correção do plugin no Windows. A pasta do perfil do serviço WireSock no

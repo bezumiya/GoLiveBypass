@@ -103,6 +103,12 @@ copyDiagBtn.addEventListener('click', async () => {
 });
 
 reportBugBtn.addEventListener('click', async () => {
+  // Sem descrição o processo principal mandava um texto de exemplo no lugar do relato.
+  if (bugNoteInput.value.trim().length < 10) {
+    devHint.textContent = 'Conte em uma frase o que aconteceu antes de reportar.';
+    bugNoteInput.focus();
+    return;
+  }
   reportBugBtn.disabled = true;
   devHint.textContent = 'Enviando relato...';
   try {
