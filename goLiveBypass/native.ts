@@ -1057,6 +1057,16 @@ export function restoreNetwork(_: IpcMainInvokeEvent) {
     return runLogOperation("vpn-restore", () => controller.restoreNetwork());
 }
 
+// O build do código que este processo carregou ao abrir o Discord. A janela lê o plugin do disco a cada
+// carregamento, e este processo não: depois de uma atualização, a janela recarregada sem reiniciar o
+// Discord roda o build novo sobre este código antigo, sem as funções novas dele. O renderer compara os
+// dois e pede o reinício. A marca é o BUILD_TIMESTAMP, que o Vencord e o Equicord gravam igual em todos
+// os arquivos de um mesmo build. A versão não serve: as duas constantes PLUGIN_VERSION são trocadas à
+// mão e já ficaram diferentes numa mesma release, o que pediria o reinício para sempre.
+export function getBridgeBuild(_: IpcMainInvokeEvent): number {
+    return BUILD_TIMESTAMP;
+}
+
 export function restartDiscord(_: IpcMainInvokeEvent) {
     return runLogOperation("vpn-restart", () => controller.restartDiscord());
 }

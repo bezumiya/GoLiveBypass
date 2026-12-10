@@ -8,14 +8,14 @@ import { StreamTunnelSessions, StreamTunnelStops } from "../../goLiveBypass/stre
 
 const source = ts.createSourceFile("index.tsx", fs.readFileSync(path.resolve(__dirname, "../../goLiveBypass/index.tsx"), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const functions = source.statements.filter(node => ts.isFunctionDeclaration(node)
-    && ["showStreamTunnelFeedback", "pluginEnabled", "customVpnFileMissing", "protonAccountCheck", "streamTunnelActive", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch",
+    && ["showStreamTunnelFeedback", "pluginEnabled", "customVpnFileMissing", "protonAccountCheck", "streamTunnelWanted", "streamTunnelActive", "warnStreamTunnelNeedsRestart", "requestStreamWithTunnel", "pollStreamTunnel", "startStreamClaimWatch",
         "streamTunnelSessionKey", "watchStreamWithTunnel", "stopStreamTunnelSession", "sendStreamDelete", "stopStreamWithTunnel"].includes(node.name?.text ?? ""));
 // O estado da revogação vem da fonte, com o valor inicial dela, e não do fixture.
 const state = source.statements.filter(node => ts.isVariableStatement(node)
     && node.declarationList.declarations.some(declaration => declaration.name.getText(source) === "streamTunnelControlReleased"));
 // O mesmo para o plugin desativado e a retomada pendente do gateway, com os envios sem o AST.
 const withoutTunnel = source.statements.filter(node => (ts.isVariableStatement(node)
-    && node.declarationList.declarations.some(declaration => ["streamTunnelPluginReleased", "streamTunnelReconnectOwed"].includes(declaration.name.getText(source))))
+    && node.declarationList.declarations.some(declaration => ["streamTunnelPluginReleased", "streamTunnelReconnectOwed", "streamTunnelRestartWarned"].includes(declaration.name.getText(source))))
     || (ts.isFunctionDeclaration(node) && ["awaitGatewayWithoutTunnel", "sendStreamWithoutTunnel"].includes(node.name?.text ?? "")));
 const javascript = ts.transpileModule([...state, ...withoutTunnel, ...functions].map(node => node.getText(source)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
@@ -127,6 +127,105 @@ describe("feedback das etapas do AST", () => {
         await flush();
         expect(send).toHaveBeenCalledOnce();
         expect(app.Native.prepareStreamTunnel).not.toHaveBeenCalled();
+        expect(app.showToast).not.toHaveBeenCalled();
+    });
+
+    // A janela recarregada depois de uma atualização, sem reiniciar o Discord, roda sobre a bridge anterior,
+    // sem o prepareStreamTunnel. No teste real, a live saiu direta sem aviso nenhum.
+    const restartWarning = "AST: desligado até reiniciar o Discord, pelo botão no painel do plugin ou por Sair do Discord na bandeja. A live seguiu pela conexão atual.";
+    function beforeAst(account: Record<string, unknown> = { mode: "proton", protonUsername: "fixture", sessionUsername: null }) {
+        const app = fixture();
+        Reflect.deleteProperty(app.Native, "prepareStreamTunnel");
+        (app.Native as Record<string, unknown>).getProtonSettings = vi.fn(async () => account);
+        return app;
+    }
+
+    it.each(["own", "guild:1:2:4"])("com a bridge sem o AST, a live sai na hora pela conexão atual, com o aviso do reinício uma vez; %s", async key => {
+        const app = beforeAst();
+        const send = vi.fn();
+        app.requestStreamWithTunnel(key, send);
+        app.requestStreamWithTunnel(key, send);
+        // A live não espera a resposta da conta.
+        expect(send).toHaveBeenCalledTimes(2);
+        await flush();
+        expect(app.showToast.mock.calls).toEqual([[restartWarning, "failure", { duration: 5_000 }]]);
+    });
+
+    it("a mesma live reenviada depois, numa reconexão, e a live seguinte não repetem o aviso; o início seguinte do plugin avisa de novo", async () => {
+        const app = beforeAst();
+        let now = 0;
+        Reflect.set(app, "Date", { now: () => now });
+        const send = vi.fn();
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        // Bem depois dos 3 s em que o mesmo texto não se repete.
+        now = 60_000;
+        app.requestStreamWithTunnel("own", send);
+        app.requestStreamWithTunnel("guild:1:2:4", send);
+        await flush();
+        expect(send).toHaveBeenCalledTimes(3);
+        expect(app.showToast).toHaveBeenCalledOnce();
+        // O plugin parado e iniciado de novo.
+        app.startStreamClaimWatch();
+        now = 120_000;
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(app.showToast.mock.calls).toEqual([
+            [restartWarning, "failure", { duration: 5_000 }],
+            [restartWarning, "failure", { duration: 5_000 }],
+        ]);
+    });
+
+    it("no modo Proton sem a conta, a live sai sem o aviso do reinício, como sairia com a bridge nova; com a conta depois, o aviso vem", async () => {
+        const app = beforeAst({ mode: "proton", protonUsername: "", sessionUsername: null });
+        const send = vi.fn();
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(send).toHaveBeenCalledOnce();
+        expect(app.showToast).not.toHaveBeenCalled();
+        (app.Native as Record<string, unknown>).getProtonSettings = vi.fn(async () => ({ mode: "proton", protonUsername: "", sessionUsername: "fixture" }));
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(app.showToast.mock.calls).toEqual([[restartWarning, "failure", { duration: 5_000 }]]);
+    });
+
+    it.each<[string, (app: ReturnType<typeof beforeAst>) => void]>([
+        ["de uma bridge sem o getProtonSettings", app => { Reflect.deleteProperty(app.Native, "getProtonSettings"); }],
+        ["que não lê a conta", app => { (app.Native as Record<string, unknown>).getProtonSettings = vi.fn(async () => { throw new Error("fixture"); }); }],
+        ["no modo WireGuard com o arquivo", app => { Object.assign(app.settings.store, { vpnMode: "custom", customConfigPath: "C:\\fixture.conf" }); }],
+    ])("sem como saber da conta Proton, o aviso do reinício vem; %s", async (_case, setup) => {
+        const app = beforeAst({ mode: "proton", protonUsername: "", sessionUsername: null });
+        setup(app);
+        const send = vi.fn();
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(send).toHaveBeenCalledOnce();
+        expect(app.showToast.mock.calls).toEqual([[restartWarning, "failure", { duration: 5_000 }]]);
+    });
+
+    it("o plugin parado antes da resposta da conta não mostra o aviso do reinício", async () => {
+        const app = beforeAst();
+        let answer!: (value: unknown) => void;
+        (app.Native as Record<string, unknown>).getProtonSettings = vi.fn(() => new Promise(resolve => { answer = resolve; }));
+        app.requestStreamWithTunnel("own", vi.fn());
+        app.pluginLifecycleGeneration = 2;
+        answer({ mode: "proton", protonUsername: "fixture", sessionUsername: null });
+        await flush();
+        expect(app.showToast).not.toHaveBeenCalled();
+    });
+
+    it.each(["disabled", "linux", "plugin-off", "no-bridge"])("sem o AST pedido, ou sem bridge nenhuma, a live sai sem o aviso do reinício; %s", async mode => {
+        const app = fixture();
+        Reflect.deleteProperty(app.Native, "prepareStreamTunnel");
+        if (mode === "disabled") app.settings.store.automaticStreamTunnel = false;
+        else if (mode === "linux") app.navigator.platform = "Linux x86_64";
+        else if (mode === "plugin-off") app.settings.store.enabled = false;
+        else Reflect.set(app, "Native", undefined);
+        const send = vi.fn();
+        app.requestStreamWithTunnel("own", send);
+        await flush();
+        expect(send).toHaveBeenCalledOnce();
         expect(app.showToast).not.toHaveBeenCalled();
     });
 

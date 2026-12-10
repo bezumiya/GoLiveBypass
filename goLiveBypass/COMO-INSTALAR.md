@@ -135,6 +135,14 @@ as releases do repositório do projeto e instala somente o asset
 - A atualização nunca reinicia o Discord silenciosamente. Depois de uma atualização
   preparada, o painel informa que é necessário fazer um **reload/recarregar manualmente o
   Discord** para executar a nova versão; faça isso fora de uma chamada quando for possível.
+- A abertura que aplica a atualização troca os arquivos com o processo principal do
+  Discord já carregado, e ele continua na versão anterior até o Discord reiniciar de novo,
+  por completo. A janela passa para a versão nova quando recarrega, mas fechar e abrir a
+  janela não muda o processo principal. Quando a janela roda uma versão nova sobre o
+  processo principal anterior, o plugin avisa e oferece o botão **Reiniciar Discord**, que
+  também fica no topo do painel do plugin. No Windows, sair pela opção **Sair do Discord**
+  na bandeja e abrir de novo também resolve. Até lá, o que depende do processo principal
+  novo fica desligado, como o AST para quem vem de uma versão sem ele.
 
 As preferências do plugin ficam no próprio checkout do Vencord/Equicord e não são
 compartilhadas com a GUI Electron ou com o standalone. Atualizar o plugin não atualiza a
