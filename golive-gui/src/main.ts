@@ -2529,6 +2529,12 @@ bugSubmit?.addEventListener('click', async () => {
     bugTitle?.focus();
     return;
   }
+  // Relato sem descrição não dá para investigar: alguns chegavam pela API só com o título e a tabela.
+  if ((bugDesc?.value ?? '').trim().length < 10) {
+    setBugStatus('Conte em uma frase o que aconteceu (o que você fez e o que apareceu).', false);
+    bugDesc?.focus();
+    return;
+  }
   if (!bugSubmit || !bugCancel) return;
   setBugLoading(true);
   setBugStatus('', null);
