@@ -22,6 +22,7 @@ import {
   type ManualRouteCandidate,
 } from './proton-manual-selection';
 import './style.css'
+import { problemaNaDescricao } from './relato-descricao';
 
 interface ProtonDiscoveredRoute {
   server?: string;
@@ -2529,9 +2530,10 @@ bugSubmit?.addEventListener('click', async () => {
     bugTitle?.focus();
     return;
   }
-  // Relato sem descrição não dá para investigar: alguns chegavam pela API só com o título e a tabela.
-  if ((bugDesc?.value ?? '').trim().length < 10) {
-    setBugStatus('Conte em uma frase o que aconteceu (o que você fez e o que apareceu).', false);
+  // Relato sem descrição não dá para investigar (ver relato-descricao.ts).
+  const faltaDescricao = problemaNaDescricao(bugDesc?.value, 'principal');
+  if (faltaDescricao) {
+    setBugStatus(faltaDescricao, false);
     bugDesc?.focus();
     return;
   }
