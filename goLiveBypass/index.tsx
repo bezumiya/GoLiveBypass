@@ -206,6 +206,9 @@ let streamTunnelPluginReleased = true;
 // Uma preparação que o processo principal descartou pode ter ligado o túnel, e ele guarda a retomada do
 // gateway para a próxima live do AST. A live que sai sem passar por ele faz essa retomada antes.
 let streamTunnelReconnectOwed = false;
+// O aviso do reinício numa live, com a opção do AST marcada e a bridge sem ele, já apareceu neste início
+// do plugin.
+let streamTunnelRestartWarned = false;
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let lastNotifiedPendingVersion: string | null = null;
 let lastNotifiedUpdateErrorKey: string | null = null;
@@ -436,12 +439,64 @@ function notifyPendingPluginUpdate(current: unknown, version: unknown, channel: 
     });
 }
 
+/**
+ * A janela lê o plugin do disco a cada carregamento, e o processo principal só ao abrir o Discord. A
+ * atualização aplicada na abertura do Discord troca o plugin no disco com o processo principal já
+ * carregado: a janela recarregada depois disso, sem reiniciar o Discord, roda o build novo sobre a
+ * bridge anterior, sem as funções novas dela. O AST, por exemplo, desliga sem aviso. Os dois lados
+ * comparam o BUILD_TIMESTAMP, igual em todos os arquivos de um mesmo build do Vencord e do Equicord. A
+ * bridge sem getBridgeBuild é de uma versão anterior a esta. Null quando não há como saber.
+ */
+function pluginBridgeOutdated(): Promise<boolean | null> {
+    const native = Native;
+    if (!native) return Promise.resolve(null);
+    if (typeof native.getBridgeBuild !== "function") return Promise.resolve(true);
+    return withTimeout(
+        () => native.getBridgeBuild(),
+        PLUGIN_UPDATE_STATUS_TIMEOUT_MS,
+        "A consulta do build do processo principal excedeu o tempo limite.",
+    ).then(build => build !== BUILD_TIMESTAMP, () => null);
+}
+
+/**
+ * O aviso do reinício, null sem ele. A bridge anterior pode já ter o AST, e no modo Proton sem a conta a
+ * live sai sem o AST de qualquer jeito: o aviso só fala do AST quando é a bridge que o deixa desligado.
+ */
+function pluginRestartState(): Promise<{ astOff: boolean } | null> {
+    return pluginBridgeOutdated().then(outdated => {
+        if (!outdated) return null;
+        if (!streamTunnelWanted() || streamTunnelActive()) return { astOff: false };
+        return Promise.resolve(protonAccountCheck()).then(account => ({ astOff: account !== false }));
+    });
+}
+
+// Uma vez por início do plugin: a bridge só muda com o Discord reiniciado, que recarrega a janela também.
+function notifyOutdatedPluginBridge(lifecycleGeneration: number): void {
+    void pluginRestartState().then(state => {
+        if (!state || lifecycleGeneration !== pluginLifecycleGeneration) return;
+        record(`plugin.bridge | janela v${PLUGIN_VERSION} sobre o processo principal de outro build; pedindo o reinício do Discord`);
+        showToast("Atualização do GoLiveBypass", "custom", {
+            position: 1 /* Discord ToastPosition.BOTTOM */,
+            duration: 15_000,
+            component: <PluginRestartToast lifecycleGeneration={lifecycleGeneration} astOff={state.astOff} />,
+            fallback: `GoLiveBypass: para concluir a atualização, reinicie o Discord pelo botão Reiniciar Discord no painel do plugin.${state.astOff ? " Até lá, o AST fica desligado." : ""}`,
+        });
+    }).catch(error => {
+        if (lifecycleGeneration === pluginLifecycleGeneration) recordRendererError("Falha ao conferir o build do processo principal", error);
+    });
+}
+
 function schedulePluginUpdateStatusObservation(lifecycleGeneration: number): void {
     if (updateCheckTimer !== null) clearTimeout(updateCheckTimer);
+    let bridgeChecked = false;
 
     const observe = () => {
         updateCheckTimer = null;
         if (lifecycleGeneration !== pluginLifecycleGeneration) return;
+        if (!bridgeChecked) {
+            bridgeChecked = true;
+            notifyOutdatedPluginBridge(lifecycleGeneration);
+        }
         const scheduleNext = () => {
             if (lifecycleGeneration !== pluginLifecycleGeneration) return;
             updateCheckTimer = setTimeout(observe, PLUGIN_UPDATE_STATUS_POLL_INTERVAL_MS);
@@ -1814,11 +1869,66 @@ function openPluginOnboarding() {
     }
 }
 
+function pluginRestartDetail(astOff: boolean): string {
+    return `O GoLiveBypass v${PLUGIN_VERSION} foi instalado, mas só termina de carregar com o Discord reiniciado por completo. Fechar e abrir a janela não basta.${astOff ? " Até lá, o AST fica desligado." : ""}`;
+}
+
+// O reinício só sai do clique no botão.
+function PluginRestartToast({ lifecycleGeneration, astOff }: { lifecycleGeneration: number; astOff: boolean }) {
+    const [dismissed, setDismissed] = useState(false);
+    const dismiss = React.useCallback(() => setDismissed(true), []);
+
+    useEffect(() => {
+        pluginUpdateOverlayDismissers.add(dismiss);
+        return () => { pluginUpdateOverlayDismissers.delete(dismiss); };
+    }, [dismiss]);
+
+    if (dismissed || lifecycleGeneration !== pluginLifecycleGeneration) return null;
+
+    return (
+        <div
+            role="status"
+            aria-live="polite"
+            onClick={event => event.stopPropagation()}
+            style={{
+                width: "min(360px, calc(100vw - 32px))",
+                padding: "16px",
+                borderRadius: "8px",
+                background: "var(--background-floating)",
+                border: "1px solid var(--background-modifier-accent)",
+                boxShadow: "var(--elevation-high)",
+            }}
+        >
+            <Paragraph><strong>Reinicie o Discord para concluir a atualização</strong></Paragraph>
+            <Paragraph>{pluginRestartDetail(astOff)}</Paragraph>
+            <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                <Button onClick={dismiss}>Depois</Button>
+                <Button onClick={() => { dismiss(); reloadForPreparedPluginUpdate(); }}>Reiniciar Discord</Button>
+            </div>
+        </div>
+    );
+}
+
+// O mesmo aviso no topo do painel, para quem dispensou o do início ou usa uma versão do Vencord que só
+// mostra o texto dele.
+function PluginRestartNotice() {
+    const [state] = useAwaiter(pluginRestartState, { fallbackValue: null });
+    if (!state) return null;
+    return (
+        <section>
+            <Paragraph><strong>Reinicie o Discord para concluir a atualização</strong></Paragraph>
+            <Paragraph>{pluginRestartDetail(state.astOff)}</Paragraph>
+            <Button onClick={reloadForPreparedPluginUpdate}>Reiniciar Discord</Button>
+        </section>
+    );
+}
+
 function AboutPlugin() {
     const { vpnMode } = settings.use(["vpnMode"]);
     const customMode = vpnMode === "custom";
     return (
         <>
+            <PluginRestartNotice />
             <section>
                 <Paragraph><strong>Assistente de configuração</strong> — {customMode ? "valide sua configuração WireGuard personalizada dentro do Discord." : "configure sua conta Proton e prepare a rota WireGuard dentro do Discord."}</Paragraph>
                 <Button onClick={openPluginOnboarding}>Abrir guia de configuração</Button>
@@ -2937,10 +3047,15 @@ function protonAccountCheck(): Promise<boolean> | null {
 
 // O AST só segura os pedidos de live no desktop Windows, com o plugin ativado, a opção marcada e a VPN
 // do plugin com o que iniciar.
-function streamTunnelActive(): boolean {
+function streamTunnelWanted(): boolean {
     return !IS_WEB && navigator.platform.startsWith("Win") && pluginEnabled()
-        && settings.store.automaticStreamTunnel !== false && !customVpnFileMissing()
-        && typeof Native?.prepareStreamTunnel === "function";
+        && settings.store.automaticStreamTunnel !== false && !customVpnFileMissing();
+}
+
+// E com o prepareStreamTunnel na bridge. A janela recarregada depois de uma atualização, sem reiniciar o
+// Discord, roda sobre a bridge da versão anterior, que pode não ter essa função.
+function streamTunnelActive(): boolean {
+    return streamTunnelWanted() && typeof Native?.prepareStreamTunnel === "function";
 }
 
 function pollStreamTunnel() {
@@ -3027,9 +3142,28 @@ function sendStreamWithoutTunnel(key: string, send: () => void) {
     });
 }
 
+/**
+ * A opção do AST marcada com a bridge sem ele: a live já saiu pela conexão atual, e o aviso diz como
+ * ligar o AST. Uma vez por início do plugin, porque o aviso do início e o do painel seguem valendo, e
+ * não a cada reenvio da mesma live. No modo Proton sem a conta, a live sairia sem o AST de qualquer
+ * jeito, em silêncio, e o aviso não vem.
+ */
+function warnStreamTunnelNeedsRestart(): void {
+    if (streamTunnelRestartWarned) return;
+    const generation = pluginLifecycleGeneration;
+    void Promise.resolve(protonAccountCheck()).then(account => {
+        if (account === false || streamTunnelRestartWarned || generation !== pluginLifecycleGeneration) return;
+        streamTunnelRestartWarned = true;
+        showStreamTunnelFeedback("AST: desligado até reiniciar o Discord, pelo botão no painel do plugin ou por Sair do Discord na bandeja. A live seguiu pela conexão atual.", "failure");
+    });
+}
+
 function requestStreamWithTunnel(key: string, send: () => void) {
     streamTunnelStops.confirm(key);
-    if (!streamTunnelActive()) return sendStreamWithoutTunnel(key, send);
+    if (!streamTunnelActive()) {
+        if (Native && streamTunnelWanted()) warnStreamTunnelNeedsRestart();
+        return sendStreamWithoutTunnel(key, send);
+    }
     const generation = pluginLifecycleGeneration;
     let prepared = false;
     // A resposta do processo principal, que a sessão troca pelo descarte quando a live é cancelada.
@@ -3144,6 +3278,7 @@ function startStreamClaimWatch() {
     if (streamClaimTimer !== null) return;
     streamTunnelControlReleased = true;
     streamTunnelPluginReleased = true;
+    streamTunnelRestartWarned = false;
     streamClaimState = initialStreamClaimState();
     streamClaimStatus = "idle";
     streamClaimProbeFailed = false;
