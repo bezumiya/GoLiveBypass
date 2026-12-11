@@ -30,7 +30,7 @@ import * as logger from "./logger";
 import * as discordscan from "./discordscan";
 import { descreverFalhaDaTela, resultadoDaOperacao } from "./relato-resumo";
 import * as logsDir from "./logsDir";
-import { submitBugReport } from "./bugreport";
+import { metaWg, submitBugReport } from "./bugreport";
 import { safeIssueNumber, safeIssueUrl } from "./issue-url";
 import { ensureWireSockInstalled, listRunningImageNamesAsync, getWireSockAdapterTrafficNetshAsync, pingHostAsync, trafficSample, type TunnelStats, type WireSockAdapterTraffic, getWireSockConnectionStatus, getWireSockConnectionStatusAsync, getWireSockAdapterTraffic, getWireSockAdapterTrafficAsync, hasWireSockAdapterTrafficIncrease, isWireSockActive, isWireSockActiveAsync, startWireSockService, switchWireSockService, recoverWireSockNetwork, verifyWindowsNetwork, type WireSockConnectionStatus, wireSockSelectionForReport } from "./wiresock";
 import { guiEnvironmentSnapshot } from "./env-snapshot";
@@ -4025,7 +4025,8 @@ async function postBugReportToApi(
   status: string,
 ): Promise<{ ok: true; issueUrl: string; issueNumber?: number } | { ok: false; error: string }> {
   const endpoint = `${cfg.baseUrl}/v1/reports`;
-  const wgTunel = !isMac && status === "ACTIVE" ? await wgStatsProvider() : undefined;
+  // No Windows nao ha `wg.exe`: a leitura so falharia (ver metaWg).
+  const wgTunel = !isMac && !IS_WINDOWS && status === "ACTIVE" ? await wgStatsProvider() : undefined;
   const body = {
     title,
     description,
@@ -4037,12 +4038,7 @@ async function postBugReportToApi(
       electron: process.versions.electron ?? "",
       status,
       routeMode: readNetMode(),
-      // Mesmo raciocinio do submitBugReport: handshake velho/trafego parado com bypass ativo
-      // e o sinal mais direto de tunel morto ou saturado (ver electron/wgstats.ts).
-      wg_handshake_ha_s: wgTunel?.ok ? String(wgTunel.handshakeAgoS ?? "nunca") : "indisponivel",
-      wg_rx_kb: wgTunel?.ok && wgTunel.rxBytes !== null ? String(Math.round(wgTunel.rxBytes / 1024)) : "indisponivel",
-      wg_tx_kb: wgTunel?.ok && wgTunel.txBytes !== null ? String(Math.round(wgTunel.txBytes / 1024)) : "indisponivel",
-      wg_erro: !wgTunel?.ok ? (wgTunel?.error ?? "?") : "",
+      ...metaWg(wgTunel),
     },
   };
 
@@ -4998,8 +4994,8 @@ ipcMain.handle("report-bug", async (_event, payload: unknown) => {
   try {
     statusBypass = IS_LINUX ? await linuxStatus() : await getStatusAsync();
   } catch {}
-  // Snapshot do tunel WireGuard no momento do report.
-  const wgTunel = !isMac && statusBypass === "ACTIVE" ? await wgStatsProvider() : undefined;
+  // Snapshot do tunel WireGuard no momento do report (no Windows nao ha `wg.exe`, ver metaWg).
+  const wgTunel = !isMac && !IS_WINDOWS && statusBypass === "ACTIVE" ? await wgStatsProvider() : undefined;
   return submitBugReport(
     { title: String(p.title ?? ""), description: String(p.description ?? ""), includeLogs: !!p.includeLogs },
     { statusBypass, installsFlavours: ultimosFlavoursLinux, graphics: ultimosGraficosLinux, wgTunel, wiresock: wireSockSelectionForReport() },
