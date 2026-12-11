@@ -26,9 +26,9 @@ O plugin roda **dentro** do Discord via Equicord/Vencord: clientes nativos sem E
 o Serein (`cz.viceverse.serein`) — não hospedam plugin nenhum. Para rotear esses clientes pelo
 túnel, use a GUI (Windows e Linux), que aplica o mesmo WireGuard por aplicativo.
 
-## Linha v2 beta
+## Linha v2
 
-A versão atual do plugin é **2.0.22-beta-5**. Nesta linha, a VPN WireGuard/WireSock é
+A versão atual do plugin é **2.0.22**. Nesta linha, a VPN WireGuard/WireSock é
 iniciada e controlada pelo próprio plugin, com estado privado em
 `%LOCALAPPDATA%\\GoLiveBypass\\plugin-vpn` no Windows ou
 `$XDG_DATA_HOME/GoLiveBypass/plugin-vpn` no Linux (por padrão `~/.local/share/GoLiveBypass/plugin-vpn`).
@@ -40,10 +40,9 @@ materializa, após conferir SHA-256, dentro da pasta privada do plugin com modo 
 checkout fonte continua preferindo os arquivos de `bin/`; nenhuma variável de ambiente é
 necessária para o build empacotado.
 
-O beta ainda não é um release estável. O updater ignora prereleases quando consulta o
-canal estável; para testar esta linha, instale o código-fonte do plugin e recompile o
-checkout do Equicord/Vencord. A release usa `2.0.22-beta-5`; a tag GitHub acrescenta
-apenas o prefixo `v`.
+Esta é a versão estável da linha v2. O updater consulta o canal estável e ignora
+prereleases; a linha beta continua disponível pelo opt-in de canal no plugin. A release
+usa `2.0.22`; a tag GitHub acrescenta apenas o prefixo `v`.
 
 ## Túnel automático para lives no Windows
 
