@@ -1,4 +1,5 @@
 import './style.css'
+import { problemaNaDescricao } from './relato-descricao'
 
 const api = (window as any).api as {
   getStatus: () => Promise<string>;
@@ -103,9 +104,10 @@ copyDiagBtn.addEventListener('click', async () => {
 });
 
 reportBugBtn.addEventListener('click', async () => {
-  // Sem descrição o processo principal mandava um texto de exemplo no lugar do relato.
-  if (bugNoteInput.value.trim().length < 10) {
-    devHint.textContent = 'Conte em uma frase o que aconteceu antes de reportar.';
+  // Sem descrição o processo principal mandava um texto de exemplo no lugar do relato (ver relato-descricao.ts).
+  const faltaDescricao = problemaNaDescricao(bugNoteInput.value, 'diagnostico');
+  if (faltaDescricao) {
+    devHint.textContent = faltaDescricao;
     bugNoteInput.focus();
     return;
   }
