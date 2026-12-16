@@ -9,7 +9,8 @@ export type WindowsDiscoveryFlavour =
   | "Vesktop"
   | "Equibop"
   | "Legcord"
-  | "Serein";
+  | "Serein"
+  | "RustCord";
 
 export const WINDOWS_DISCOVERY_FLAVOURS: readonly WindowsDiscoveryFlavour[] = [
   "Discord",
@@ -19,6 +20,7 @@ export const WINDOWS_DISCOVERY_FLAVOURS: readonly WindowsDiscoveryFlavour[] = [
   "Equibop",
   "Legcord",
   "Serein",
+  "RustCord",
 ];
 
 export type DiscoverySource = "root" | "process" | "registry" | "shortcut";
@@ -153,6 +155,7 @@ const FLAVOUR_BY_EXE = new Map<string, WindowsDiscoveryFlavour>(
 // nao tem essa marca — o exe plano e a instalacao. Entrada ausente = exige resources.
 const FLAVOUR_ELECTRON_REQUIREMENTS: Partial<Record<WindowsDiscoveryFlavour, false>> = {
   Serein: false,
+  RustCord: false,
 };
 
 const RAW_STATUSES = new Set<DiscoveryBlockStatus>(["ok", "empty", "partial", "error"]);
@@ -193,9 +196,9 @@ export function shortcutRootsForEnvironment(env: WindowsDiscoveryEnvironment): s
 export const WINDOWS_DISCOVERY_POWERSHELL_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$flavours = @('Discord','DiscordPTB','DiscordCanary','Vesktop','Equibop','Legcord','Serein')
-$schemes = @('discord','discordptb','discordcanary','vesktop','equibop','legcord','serein')
-$processQuery = "SELECT Name, ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'Discord.exe' OR Name = 'DiscordPTB.exe' OR Name = 'DiscordCanary.exe' OR Name = 'Vesktop.exe' OR Name = 'Equibop.exe' OR Name = 'Legcord.exe' OR Name = 'Serein.exe'"
+$flavours = @('Discord','DiscordPTB','DiscordCanary','Vesktop','Equibop','Legcord','Serein','RustCord')
+$schemes = @('discord','discordptb','discordcanary','vesktop','equibop','legcord','serein','rustcord')
+$processQuery = "SELECT Name, ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'Discord.exe' OR Name = 'DiscordPTB.exe' OR Name = 'DiscordCanary.exe' OR Name = 'Vesktop.exe' OR Name = 'Equibop.exe' OR Name = 'Legcord.exe' OR Name = 'Serein.exe' OR Name = 'RustCord.exe'"
 
 # The 65th matching process is a sentinel: emit at most 64 rows but report truncation.
 $processRows = @()
@@ -298,7 +301,7 @@ foreach ($spec in $uninstallSpecs) {
           if (!$sub) { continue }
           try {
             $displayName = [string]$sub.GetValue('DisplayName')
-            if (!$displayName -or $displayName -notmatch '(?i)(Discord|Vesktop|Equibop|Legcord|Serein)') { continue }
+            if (!$displayName -or $displayName -notmatch '(?i)(Discord|Vesktop|Equibop|Legcord|Serein|RustCord)') { continue }
             $defaultValue = [string]$sub.GetValue('')
             $displayIcon = [string]$sub.GetValue('DisplayIcon')
             $installLocation = [string]$sub.GetValue('InstallLocation')
@@ -311,6 +314,7 @@ foreach ($spec in $uninstallSpecs) {
           elseif ($displayName -match '(?i)Equibop') { $hint = 'Equibop' }
           elseif ($displayName -match '(?i)Legcord') { $hint = 'Legcord' }
           elseif ($displayName -match '(?i)Serein') { $hint = 'Serein' }
+          elseif ($displayName -match '(?i)RustCord') { $hint = 'RustCord' }
           $registryRows += [pscustomobject]@{
             hive = $spec.hive
             kind = 'uninstall'

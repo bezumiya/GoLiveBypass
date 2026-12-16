@@ -272,9 +272,9 @@ const FLAVOURS = ["Discord", "DiscordPTB", "DiscordCanary"];
 // Vencord/Equicord em si sao builds que usam o plugin.
 const PARALLEL_APPS = ["Vesktop", "Equibop", "Legcord"];
 // Clientes Discord nativos (sem Electron, sem app.asar): nunca recebem injecao, apenas o
-// tunel por aplicativo (AllowedApps no Windows). Serein instala serein.exe plano em
-// %LOCALAPPDATA%\Programs\Serein.
-const NATIVE_TUNNEL_APPS = ["Serein"];
+// tunel por aplicativo (AllowedApps no Windows). Serein e RustCord instalam executavel
+// plano em %LOCALAPPDATA%\Programs\<Nome>.
+const NATIVE_TUNNEL_APPS = ["Serein", "RustCord"];
 const ALL_APPS = [...FLAVOURS, ...PARALLEL_APPS, ...NATIVE_TUNNEL_APPS];
 const windowsDiscoveryCollectors: WindowsDiscoverySnapshotCollectors = {
   collectPowerShell: () => collectWindowsDiscoveryPowerShell(),
@@ -1258,8 +1258,9 @@ function startDiscord(install: DiscordInstall) {
       spawn("open", [install.bundlePath], { stdio: "ignore" }).unref();
     } else if (install.exePath) {
       // Vazio por padrao. Com `experimentalDesativarQuic: true` no settings.json entra o
-      // --disable-quic, para separar a hipotese de QUIC no envio de arquivo (ver discord-args.ts).
-      const args = argsExperimentaisDoDiscord(readSharedSettings());
+      // --disable-quic (flag Chromium) apenas para clientes Electron, nao para nativos.
+      const isNativeTunnelApp = NATIVE_TUNNEL_APPS.includes(install.flavour);
+      const args = isNativeTunnelApp ? [] : argsExperimentaisDoDiscord(readSharedSettings());
       if (args.length > 0) {
         logger.info("discord", "inicio.com_args_experimentais", { flavour: install.flavour, args: args.join(" ") });
       }

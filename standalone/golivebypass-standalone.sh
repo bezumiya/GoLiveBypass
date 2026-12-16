@@ -2469,7 +2469,28 @@ discord_dirs() {
 
     discord_nix_dirs
 
-    warn "trace: varridas 7 blocos de raizes, achei $count Discord(s)"
+    # Clientes nativos instalados fora de Flatpak (ex.: RustCord via install.sh ou AUR):
+    # sem Electron e sem app.asar, apenas o tunel por processo/namespace.
+    detect="nativo"
+    local rc_recorded="" rc_bin=""
+    if [ -r "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" ]; then
+        IFS= read -r rc_recorded < "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" || true
+    fi
+    for rc_bin in \
+        "$rc_recorded" \
+        "${XDG_BIN_HOME:-$_USER_HOME/.local/bin}/rustcord" \
+        "$_USER_HOME/.local/bin/rustcord" \
+        /usr/bin/rustcord \
+        /usr/local/bin/rustcord \
+        "$(command -v rustcord 2>/dev/null || true)"; do
+        [ -n "$rc_bin" ] && [ -f "$rc_bin" ] && [ -x "$rc_bin" ] || continue
+        if discord_emit_dir "$(dirname "$rc_bin")" "rustcord" "$detect" "" 0; then
+            count=$((count + 1))
+        fi
+        break
+    done
+
+    warn "trace: varridas 8 blocos de raizes, achei $count Discord(s)"
     return 0
 }
 
@@ -3095,6 +3116,7 @@ discord_running() {
     pgrep -x discord >/dev/null 2>&1 && return 0
     pgrep -x discord-canary >/dev/null 2>&1 && return 0
     pgrep -x discordptb >/dev/null 2>&1 && return 0
+    pgrep -x rustcord >/dev/null 2>&1 && return 0
 
     # Clientes oficiais e paralelos podem usar um Electron generico, cujo nome nao identifica
     # o app. A raiz da instalacao comparada com /proc/PID/exe evita confundir
@@ -3286,6 +3308,9 @@ running_flav() {
             pgrep -x Discord >/dev/null 2>&1 || pgrep -x discord >/dev/null 2>&1 \
                 || pgrep -x discordptb >/dev/null 2>&1 || pgrep -x discord-canary >/dev/null 2>&1
             ;;
+        rustcord)
+            pgrep -x rustcord >/dev/null 2>&1
+            ;;
         *) return 1 ;;
     esac
 }
@@ -3351,6 +3376,10 @@ discord_pid_flav() {
                 pid="$(pgrep -x "$pattern" 2>/dev/null | head -n1 || true)"
                 [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
             done
+            ;;
+        rustcord)
+            pid="$(pgrep -x rustcord 2>/dev/null | head -n1 || true)"
+            [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
             ;;
     esac
     return 1
@@ -3456,6 +3485,7 @@ stop_discord() {
     pkill -x discord 2>/dev/null || true
     pkill -x discord-canary 2>/dev/null || true
     pkill -x discordptb 2>/dev/null || true
+    pkill -x rustcord 2>/dev/null || true
     if have systemctl; then
         systemctl stop 'discord-vpn-*' 2>/dev/null || true
     fi
@@ -3490,6 +3520,7 @@ stop_discord() {
     pkill -9 -x discord 2>/dev/null || true
     pkill -9 -x discord-canary 2>/dev/null || true
     pkill -9 -x discordptb 2>/dev/null || true
+    pkill -9 -x rustcord 2>/dev/null || true
     kill_parallel_by_path -9
     manual_pid="$(manual_pid_for_target 2>/dev/null || true)"
     if [ -n "$manual_pid" ]; then
@@ -4088,7 +4119,10 @@ target_can_launch() {
         return 0
     fi
     case "$flav" in
-        equibop|vesktop|legcord)
+        equibop|vesktop|legcord|rustcord)
+            if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
+                return 0
+            fi
             have "$flav" && return 0
             ;;
     esac
@@ -4221,8 +4255,12 @@ start_discord() {
     elif [ -n "$linha" ]; then
         flav="$(printf '%s' "$linha" | cut -d'|' -f2)"
         case "$flav" in
-            equibop|vesktop|legcord)
-                if have "$flav"; then target_cmd="$flav"; fi
+            equibop|vesktop|legcord|rustcord)
+                if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
+                    target_cmd="$resources/$flav"
+                elif have "$flav"; then
+                    target_cmd="$flav"
+                fi
                 ;;
         esac
     fi
@@ -4473,6 +4511,7 @@ rotulo_flavour() {
         vesktop)       printf 'Vesktop' ;;
         equibop)       printf 'Equibop' ;;
         legcord)       printf 'Legcord' ;;
+        rustcord)      printf 'RustCord' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
@@ -4798,6 +4837,7 @@ while IFS='|' read -r resources flav detect id; do
     printf '  %s (%s): %s\n' "$resources" "$flav" "$state" >&2
     case "$detect" in
         flatpak-nativo) printf '  %sCliente nativo de flatpak: apenas o tunel, sem injecao de app.asar.%s\n' "$C_DIM" "$C_OFF" >&2 ;;
+        nativo)         printf '  %sCliente nativo: apenas o tunel, sem injecao de app.asar.%s\n' "$C_DIM" "$C_OFF" >&2 ;;
     esac
 
     if [ "$state" = "outromod" ]; then

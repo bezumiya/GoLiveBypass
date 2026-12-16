@@ -641,6 +641,16 @@ describe("discovery Windows puro", () => {
     expect(candidates[0]).toMatchObject({ flavour: "Serein", source: "process", exePath: exe });
   });
 
+  it("aceita e reconhece RustCord plano sem pasta resources", () => {
+    const exe = "C:\\Users\\a\\AppData\\Local\\Programs\\RustCord\\rustcord.exe";
+    const fs = fakeFs([exe]);
+    expect(flavourFromExecutableName("rustcord.exe")).toBe("RustCord");
+    expect(validateWindowsProcessExecutable(exe, "RustCord", fs)).toBe(exe);
+    const candidates = handleProcessRows([{ name: "rustcord.exe", pid: 77, path: exe }], fs);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ flavour: "RustCord", source: "process", exePath: exe });
+  });
+
   it("rejeita args sem aspas mesmo quando o último argumento termina em .exe", () => {
     const command = "C:\\Discord\\Update.exe --processStart Discord.exe";
     expect(parseWindowsDiscoveryCommand(command)).toEqual({

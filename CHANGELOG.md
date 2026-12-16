@@ -6,6 +6,21 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.23-beta-1] - 2026-12-16
+
+Beta que adiciona suporte nativo ao cliente **RustCord** (`rustcord.exe` no Windows e `rustcord` no Linux) no túnel por aplicativo da GUI, sem injeção de `app.asar`.
+
+**Verificado:** suíte completa `golive-gui` no Linux (100 arquivos / 1099 testes na árvore base + teste unitário de descoberta do `RustCord`), `typecheck:electron`, `bash -n standalone/golivebypass-standalone.sh`, regressão do archive do plugin (`tests/test-plugin-update-archive.mjs`), descoberta PowerShell/Uninstall na VM Windows 11 (WinBoat) e execução/detecção (`--status --json`) com o `RustCord 0.4.49` real no Linux. **Não verificado:** o tráfego de voz/Go Live do `RustCord` atrás do WireSock em Windows com OpenGL 2.0+ (a VM WinBoat sem GPU encerrou o `rustcord.exe` por exigir OpenGL 2.0+) nem a subida completa do namespace WireGuard no Linux com o `RustCord` nesta rodada.
+
+### Adicionado
+
+- **Windows: suporte ao RustCord como cliente nativo (`AllowedApps`).** `RustCord` entra em `NATIVE_TUNNEL_APPS` (`golive-gui/electron/main.ts`), na descoberta PowerShell/registro/processo (`golive-gui/electron/windows-discord-discovery.ts`, aceitando `rustcord.exe` plano em `%LOCALAPPDATA%\Programs\RustCord` sem pasta `resources/`) e na sanitização de logs (`golive-gui/electron/discordscan.ts`).
+- **Linux: descoberta e ciclo de vida do RustCord nativo.** `standalone/golivebypass-standalone.sh` passa a detectar `rustcord` (via `~/.local/share/rustcord/install-path`, `~/.local/bin/rustcord`, `/usr/bin/rustcord`, `/usr/local/bin/rustcord` ou `PATH`) com `detect="nativo"` e `require_asar=0`, cobrindo `discord_running`, `running_flav`, `discord_pid_flav`, `target_can_launch`, `stop_discord` e lançamento no namespace.
+
+### Corrigido
+
+- **GUI Windows: não repassar `--disable-quic` para clientes nativos.** `startDiscord()` agora omite flags experimentais de Chromium (`argsExperimentaisDoDiscord`) quando o alvo pertence a `NATIVE_TUNNEL_APPS` (`Serein`, `RustCord`).
+
 ## [2.0.22] - 2026-12-11
 
 Versão estável que consolida a linha `2.0.22-beta-1` a `2.0.22-beta-5` e os PRs #512 e #514: o túnel automático para lives no Windows, com o perfil do serviço WireSock protegido em `%ProgramData%` e ACL restrita; a correção da ativação no PowerShell 5.1 e os achados da revisão do AST; o aviso de reinício do Discord quando a janela nova roda sobre o processo principal anterior; e relatos com descrição obrigatória e sem os campos `wg_*` no Windows. O detalhe de cada beta está nas seções abaixo.
