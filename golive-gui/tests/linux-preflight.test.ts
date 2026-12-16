@@ -673,9 +673,12 @@ describe("preflight Linux", () => {
     const resources = path.join(appRoot, "resources");
     fs.mkdirSync(resources, { recursive: true });
     const executable = path.join(appRoot, "vesktop");
-    fs.copyFileSync("/bin/sleep", executable);
-    const client = spawn(executable, ["30"]);
-    const clientChild = spawn(executable, ["30"]);
+    // O /bin/sleep do Ubuntu 26.04 é o coreutils em Rust, que escolhe o programa pelo nome do
+    // executável: a cópia com outro nome sai na hora com "unknown program". O bash copiado
+    // esperando no read fica vivo em qualquer distro, como nos casos de app.asar abaixo.
+    fs.copyFileSync("/bin/bash", executable);
+    const client = spawn(executable, ["-c", "read -r _"], { stdio: ["pipe", "ignore", "ignore"] });
+    const clientChild = spawn(executable, ["-c", "read -r _"], { stdio: ["pipe", "ignore", "ignore"] });
     const unrelated = spawn("/bin/sleep", ["30"]);
     const exited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null
       ? Promise.resolve()

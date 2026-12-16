@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -58,10 +59,11 @@ func TestNewHTTPClientRejectsUntrustedTLS(t *testing.T) {
 }
 
 func TestProbeFallsBackAndChecksDiscord(t *testing.T) {
-	var sawNonce bool
+	// O Probe manda os pedidos em paralelo, então o handler roda em várias goroutines.
+	var sawNonce atomic.Bool
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("golive_nonce") != "" && r.Header.Get("Cache-Control") != "" {
-			sawNonce = true
+			sawNonce.Store(true)
 		}
 		switch r.URL.Path {
 		case "/bad":
@@ -78,8 +80,8 @@ func TestProbeFallsBackAndChecksDiscord(t *testing.T) {
 		{Name: "bad", URL: server.URL + "/bad", Parse: parseIPJSON},
 		{Name: "good", URL: server.URL + "/ip", Parse: parseCountryIS},
 	}, server.URL+"/discord")
-	if !result.Success || !result.DiscordOK || len(result.Observations) != 1 || result.Observations[0].IP != "8.8.8.8" || !sawNonce {
-		t.Fatalf("unexpected result: %+v nonce=%v", result, sawNonce)
+	if !result.Success || !result.DiscordOK || len(result.Observations) != 1 || result.Observations[0].IP != "8.8.8.8" || !sawNonce.Load() {
+		t.Fatalf("unexpected result: %+v nonce=%v", result, sawNonce.Load())
 	}
 }
 
