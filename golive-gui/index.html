@@ -509,6 +509,14 @@
               </div>
               <p id="protonRoutePreferenceFeedback" class="settings-route-preference__feedback" role="status" aria-live="polite" hidden></p>
 
+              <div class="settings-client-row">
+                <label class="settings-group__label" for="discordClientSelect" id="discordClientLabel">Cliente Discord</label>
+                <select id="discordClientSelect" class="settings-select" aria-labelledby="discordClientLabel">
+                  <option value="auto">Automático (ativo ou padrão)</option>
+                </select>
+                <p id="discordClientHint" class="settings-client-hint">Abre apenas o cliente selecionado ao ativar o túnel.</p>
+              </div>
+
               <label class="settings-switch" id="startupRow">
                 <span class="settings-switch__icon" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">

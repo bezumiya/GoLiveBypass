@@ -6,6 +6,22 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.23-beta-2] - 2026-12-16
+
+Beta que corrige a abertura simultânea de múltiplos clientes Discord, adiciona o seletor de cliente nas Configurações e inclui suporte nativo ao **Discord Phoenix** (`discord-phoenix.exe` no Windows e `discord-phoenix` no Linux).
+
+**Verificado:** `npm run compile`, `typecheck:electron`, `bash -n standalone/golivebypass-standalone.sh`, suíte completa `golive-gui` no Linux (117 arquivos / 1685 testes passando, 52 Windows-only ignorados), regressão do archive do plugin (`tests/test-plugin-update-archive.mjs`), instalação e execução do **Discord Phoenix** `0.1.0-beta.3.3` na VM Windows 11 (Direct3D 11.1 + descoberta PowerShell) e no Linux (Vulkan + `--status --json` listando `discord`, `rustcord` e `discord-phoenix` lado a lado). **Não verificado:** troca real de cliente em um Windows com múltiplos clientes abertos e o tráfego de voz/Go Live do Discord Phoenix dentro do túnel nesta rodada.
+
+### Adicionado
+
+- **Configurações: seletor de cliente Discord (`Cliente Discord`).** Permite escolher entre **Automático (ativo ou padrão)** ou um cliente específico instalado (`Discord`, `RustCord`, `Discord Phoenix`, `Serein`, `Vesktop`, `Equibop`, `Legcord`, etc.), salvo em `preferredDiscordClient` (`golive-gui/electron/main.ts`, `golive-gui/index.html`, `golive-gui/src/main.ts`) e repassado ao Linux via `GOLIVE_PREFERRED_CLIENT`.
+- **Suporte ao Discord Phoenix (`RoxasYTB/project-phoenix`).** Adicionado `DiscordPhoenix` em `NATIVE_TUNNEL_APPS` e na descoberta Windows (`discord-phoenix.exe` e `discord-phoenix-*.exe`, sem exigir pasta `resources/`) e detecção nativa de `discord-phoenix` no Linux (`standalone/golivebypass-standalone.sh`).
+
+### Corrigido
+
+- **Abertura simultânea de múltiplos clientes Discord.** `startDiscordAndConfirm()` agora usa `selectLaunchInstalls()` (`golive-gui/electron/discord-client-selection.ts`) para abrir **apenas um cliente** por ativação/troca de rota — o escolhido nas Configurações ou, em `Automático`, o cliente que já estava em execução antes do encerramento.
+- **Linux: deduplicação de clientes nativos na mesma pasta.** `discord_emit_dir()` em `standalone/golivebypass-standalone.sh` passa a deduplicar pelo binário (`$resources/$flav`) quando `require_asar=0`, evitando que `rustcord` e `discord-phoenix` instalados em `~/.local/bin` se sobrescrevam na varredura.
+
 ## [2.0.23-beta-1] - 2026-12-16
 
 Beta que adiciona suporte nativo ao cliente **RustCord** (`rustcord.exe` no Windows e `rustcord` no Linux) no túnel por aplicativo da GUI, sem injeção de `app.asar`.
