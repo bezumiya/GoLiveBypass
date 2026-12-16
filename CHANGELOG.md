@@ -6,6 +6,10 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Infra
+
+- **A suíte da GUI e os testes do helper Proton rodam em todo PR.** Até aqui nenhum workflow rodava os testes do `golive-gui` em PR, e o `build-gui.yml` só testa 4 arquivos, na release. O novo `gui-tests.yml` roda no Linux, em PR e em push na `main` que mexem na GUI, no plugin, no standalone ou no helper: `tsc`, `typecheck:electron`, `check-bypass` e o `vitest` inteiro, com o Go instalado para os testes do `proton.test.ts` não serem pulados. Um segundo job roda `go vet` e `go test -race` em `tools/proton-confgen`, cujos testes não entravam em nenhum CI. Só leitura e sem segredo. Para o workflow nascer verde, os testes que copiavam o `/bin/sleep` como processo falso passam a copiar o `/bin/bash`, porque no Ubuntu 26.04 o `sleep` é o coreutils em Rust e sai na hora quando tem outro nome, e um teste do `routeprobe` deixa de ter corrida no `-race`. Os testes do Windows que chamam o PowerShell ficam para um PR seguinte.
+
 ## [2.0.22] - 2026-12-11
 
 Versão estável que consolida a linha `2.0.22-beta-1` a `2.0.22-beta-5` e os PRs #512 e #514: o túnel automático para lives no Windows, com o perfil do serviço WireSock protegido em `%ProgramData%` e ACL restrita; a correção da ativação no PowerShell 5.1 e os achados da revisão do AST; o aviso de reinício do Discord quando a janela nova roda sobre o processo principal anterior; e relatos com descrição obrigatória e sem os campos `wg_*` no Windows. O detalhe de cada beta está nas seções abaixo.

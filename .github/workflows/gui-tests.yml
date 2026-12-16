@@ -1,0 +1,87 @@
+name: gui-tests
+
+# A suíte da GUI e os testes do helper Proton só rodavam à mão, na revisão. Este
+# workflow roda os dois em todo PR que mexe na GUI, no plugin, no standalone ou no
+# helper, e em push na main. Os passos da GUI são os da matriz usada no #355.
+on:
+  pull_request:
+    paths:
+      - 'golive-gui/**'
+      - 'goLiveBypass/**'
+      - 'standalone/**'
+      - 'tools/proton-confgen/**'
+      # Lido pelo proton-app-version-check.test.ts.
+      - 'scripts/check-proton-app-version.mjs'
+      - '.github/workflows/gui-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'golive-gui/**'
+      - 'goLiveBypass/**'
+      - 'standalone/**'
+      - 'tools/proton-confgen/**'
+      - 'scripts/check-proton-app-version.mjs'
+      - '.github/workflows/gui-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Um push novo no mesmo PR cancela o run anterior. Na main, cada push roda até o fim.
+concurrency:
+  group: gui-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gui:
+    name: suíte da GUI (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: golive-gui
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: golive-gui/package-lock.json
+      # Sem o Go, os testes do proton.test.ts não compilam o helper e são pulados
+      # sem falhar. Com ele, o único pulo esperado é o dos blocos runIf(win32).
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tools/proton-confgen/go.mod
+          cache-dependency-path: tools/proton-confgen/go.sum
+      - name: Dependências
+        run: npm ci --no-audit --no-fund
+      - name: Tipos da interface e do processo principal
+        run: |
+          npx tsc --noEmit
+          npm run typecheck:electron
+      - name: Cópia do bypass em dia
+        run: npm run check-bypass
+      - name: Suíte da GUI
+        run: npx vitest run
+
+  helper:
+    name: testes do helper Proton
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/proton-confgen
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tools/proton-confgen/go.mod
+          cache-dependency-path: tools/proton-confgen/go.sum
+      - name: Vet e testes
+        run: |
+          go vet ./...
+          go test ./... -race
