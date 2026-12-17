@@ -50,7 +50,8 @@ jobs:
           cache: npm
           cache-dependency-path: golive-gui/package-lock.json
       # Sem o Go, os testes do proton.test.ts não compilam o helper e são pulados
-      # sem falhar. Com ele, o único pulo esperado é o dos blocos runIf(win32).
+      # sem falhar. Com ele, o único pulo esperado é o dos blocos runIf(win32), que
+      # rodam no job do Windows, menos 3 que só rodam sem elevação.
       - uses: actions/setup-go@v6
         with:
           go-version-file: tools/proton-confgen/go.mod
@@ -85,3 +86,40 @@ jobs:
         run: |
           go vet ./...
           go test ./... -race
+
+  # Os testes que rodam os scripts do AST no PowerShell só existem no Windows, e
+  # são eles os pulados no job do Linux. O runner do GitHub roda como
+  # administrador, então os 3 que só rodam sem elevação se pulam sozinhos.
+  # Enquanto o job não firmar, uma falha aqui deixa o check dele vermelho, mas
+  # não derruba o run.
+  windows:
+    name: testes do AST (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: golive-gui
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: golive-gui/package-lock.json
+      - name: Dependências
+        run: npm ci --no-audit --no-fund
+      # O --testTimeout muda o prazo dos testes que não têm prazo próprio. Um deles, o
+      # do wrapper elevado, chegou a 7 s no runner, acima do padrão de 5 s do vitest.
+      # O prazo do passo fica abaixo do job para um travamento contar como falha.
+      - name: Testes do AST no PowerShell
+        timeout-minutes: 15
+        run: >-
+          npx vitest run --testTimeout=30000
+          tests/plugin-service-profile-folder.test.ts
+          tests/plugin-stream-tunnel-control.test.ts
+          tests/plugin-stream-tunnel-elevation.test.ts
+          tests/plugin-stream-tunnel-scripts.test.ts
+          tests/plugin-wiresock-sdk-folder.test.ts
