@@ -641,6 +641,28 @@ describe("discovery Windows puro", () => {
     expect(candidates[0]).toMatchObject({ flavour: "Serein", source: "process", exePath: exe });
   });
 
+  it("aceita e reconhece RustCord plano sem pasta resources", () => {
+    const exe = "C:\\Users\\a\\AppData\\Local\\Programs\\RustCord\\rustcord.exe";
+    const fs = fakeFs([exe]);
+    expect(flavourFromExecutableName("rustcord.exe")).toBe("RustCord");
+    expect(validateWindowsProcessExecutable(exe, "RustCord", fs)).toBe(exe);
+    const candidates = handleProcessRows([{ name: "rustcord.exe", pid: 77, path: exe }], fs);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ flavour: "RustCord", source: "process", exePath: exe });
+  });
+
+  it("aceita e reconhece Discord Phoenix plano sem pasta resources", () => {
+    const exe = "C:\\Users\\a\\AppData\\Local\\Programs\\DiscordPhoenix\\discord-phoenix.exe";
+    const versioned = "C:\\Apps\\discord-phoenix-0.1.0-beta.3.3-windows-x86_64.exe";
+    const fs = fakeFs([exe, versioned]);
+    expect(flavourFromExecutableName("discord-phoenix.exe")).toBe("DiscordPhoenix");
+    expect(flavourFromExecutableName("discord-phoenix-0.1.0-beta.3.3-windows-x86_64.exe")).toBe("DiscordPhoenix");
+    expect(validateWindowsProcessExecutable(exe, "DiscordPhoenix", fs)).toBe(exe);
+    const candidates = handleProcessRows([{ name: "discord-phoenix.exe", pid: 88, path: exe }], fs);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ flavour: "DiscordPhoenix", source: "process", exePath: exe });
+  });
+
   it("rejeita args sem aspas mesmo quando o último argumento termina em .exe", () => {
     const command = "C:\\Discord\\Update.exe --processStart Discord.exe";
     expect(parseWindowsDiscoveryCommand(command)).toEqual({

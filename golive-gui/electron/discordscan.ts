@@ -12,7 +12,7 @@ import * as logger from "./logger";
 const DISCOVERY_PATH_MAX = 160;
 const DISCOVERY_TAIL_MAX = 96;
 const DISCOVERY_SEGMENT =
-  /^(?:Programs|resources|Applications|app-[^\\/]+|(?:Discord|DiscordPTB|DiscordCanary|Vesktop|Equibop|Legcord)(?:\.exe)?|Update\.exe|[^\\/]+\.app)$/i;
+  /^(?:Programs|resources|Applications|app-[^\\/]+|(?:Discord|DiscordPTB|DiscordCanary|Vesktop|Equibop|Legcord|Serein|RustCord|DiscordPhoenix|discord-phoenix|Phoenix)(?:\.exe)?|Update\.exe|[^\\/]+\.app)$/i;
 const DISCOVERY_ENV_PLACEHOLDERS: ReadonlyArray<readonly [string, string]> = [
   ["LOCALAPPDATA", "%LOCALAPPDATA%"],
   ["APPDATA", "%APPDATA%"],

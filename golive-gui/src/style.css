@@ -2202,6 +2202,35 @@ html[data-theme='dark'] .settings-switch input:checked + .switch-track .switch-t
   display: none;
 }
 
+.settings-client-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.settings-select {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-muted);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.settings-select option {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.settings-client-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 .bug-success {
   display: flex;
   flex-direction: column;

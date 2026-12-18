@@ -26,6 +26,7 @@ func TestJSONErrorResponseClassifiesAuthenticationFailures(t *testing.T) {
 		{name: "invalid credentials", err: &auth.InvalidCredentialsError{Code: 8002}, code: "INVALID_CREDENTIALS"},
 		{name: "temporary", err: &auth.TemporarySessionError{Operation: "authentication"}, code: "NETWORK_ERROR"},
 		{name: "session persistence", err: &auth.SessionPersistenceError{Err: errors.New("Access denied")}, code: "SESSION_PERSISTENCE"},
+		{name: "corrupt session", err: fmt.Errorf("authentication failed: %w", &auth.CorruptSessionError{Err: errors.New("invalid character '\\x00'")}), code: "INVALID_SESSION"},
 		{name: "app version", err: fmt.Errorf("authentication failed: %w", &auth.AppVersionError{Code: auth.CodeAppVersionBad}), code: "APP_VERSION_UNSUPPORTED"},
 	}
 	for _, tt := range tests {

@@ -6,6 +6,15 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Sessão Proton corrompida não trava mais novos logins (#522).** Quando `proton-session.json` ficava corrompido (por exemplo, preenchido com bytes nulos após queda de energia), o `proton-confgen` falhava ao ler o cache mesmo em um login novo com senha (`-login-only`), impedindo conectar qualquer conta. O `SessionStore` agora faz `Sync()` antes do `Close()` na escrita atômica, classifica erros de desserialização em `CorruptSessionError` (`INVALID_SESSION`) e remove o arquivo regular corrompido antes de autenticar com senha (mantendo a recusa a symlinks).
+- **Mensagem acionável quando o antivírus bloqueia o componente Proton (#501).** Erros `spawn UNKNOWN` / `EACCES` / `EPERM` ao iniciar o `proton-confgen` passam a orientar o usuário a extrair o aplicativo fora de `Downloads`/`Temp` e conferir o Histórico de proteção do antivírus, em vez de acusar erro de rede.
+
+### Adicionado
+
+- **Suporte a RustCord e Discord Phoenix + seletor determinístico de cliente Discord (#520).** Traz para a `main` as melhorias da `v2.0.23-beta-2`: descoberta e isolamento de clientes nativos (`RustCord` e `Discord Phoenix`) no Windows e no Linux, além do seletor **Cliente Discord** em Configurações e da prioridade automática ao cliente que já estava aberto, evitando abrir dois clientes ao mesmo tempo.
+
 ### Infra
 
 - **A suíte da GUI e os testes do helper Proton rodam em todo PR.** Até aqui nenhum workflow rodava os testes do `golive-gui` em PR, e o `build-gui.yml` só testa 4 arquivos, na release. O novo `gui-tests.yml` roda no Linux, em PR e em push na `main` que mexem na GUI, no plugin, no standalone ou no helper: `tsc`, `typecheck:electron`, `check-bypass` e o `vitest` inteiro, com o Go instalado para os testes do `proton.test.ts` não serem pulados. Um segundo job roda `go vet` e `go test -race` em `tools/proton-confgen`, cujos testes não entravam em nenhum CI. Só leitura e sem segredo. Para o workflow nascer verde, os testes que copiavam o `/bin/sleep` como processo falso passam a copiar o `/bin/bash`, porque no Ubuntu 26.04 o `sleep` é o coreutils em Rust e sai na hora quando tem outro nome, e um teste do `routeprobe` deixa de ter corrida no `-race`.

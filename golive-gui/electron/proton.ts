@@ -20,6 +20,7 @@ const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
 export type ProtonLoginErrorCode =
   | 'INVALID_CREDENTIALS'
+  | 'INVALID_SESSION'
   | 'TWO_FACTOR_REQUIRED'
   | 'TWO_FACTOR_INVALID'
   | 'CAPTCHA_REQUIRED'
@@ -394,6 +395,13 @@ export function classifyProtonError(error: unknown, stderr = '', stdout = ''): {
   // qualquer falha de autenticação (transporte, protocolo, captcha) com esse
   // prefixo. Só texto explícito de credencial pode acusar senha errada.
   if (/invalid credential|invalid password|wrong password|incorrect/.test(raw)) return { code: 'INVALID_CREDENTIALS', message: 'Usuário ou senha incorretos.', retryable: false };
+  if (/failed to unmarshal session|corrupt.*session|invalid character '\\x00'/.test(raw)) {
+    return {
+      code: 'INVALID_SESSION',
+      message: 'A sessão Proton salva foi corrompida. Faça login novamente na sua conta ProtonVPN.',
+      retryable: false,
+    };
+  }
   if (/session persistence|session storage could not be updated|failed to (?:migrate|commit|write) session file/.test(raw)) {
     return {
       code: 'SESSION_PERSISTENCE',
@@ -402,6 +410,13 @@ export function classifyProtonError(error: unknown, stderr = '', stdout = ''): {
     };
   }
   if (/timeout|tempo limite|timed out/.test(raw)) return { code: 'TIMEOUT', message: 'O ProtonVPN demorou demais para responder. Tente novamente em alguns instantes.', retryable: true };
+  if (/\b(?:eacces|eperm)\b|spawn\s+(?:unknown|eacces|eperm)/.test(raw)) {
+    return {
+      code: 'MISSING_EXECUTABLE',
+      message: 'O Windows ou o antivírus bloqueou a execução do componente Proton. Extraia o aplicativo para uma pasta fixa (ex.: C:\\GoLiveBypass) em vez de executar de Downloads/Temp e confira o Histórico de proteção do antivírus.',
+      retryable: true,
+    };
+  }
   if (/encontrado|not found|enoent|spawn/.test(raw)) return { code: 'MISSING_EXECUTABLE', message: 'O componente Proton não pôde ser preparado automaticamente. Verifique sua conexão e tente novamente; se persistir, envie um relatório de diagnóstico.', retryable: true };
   if (/network|connection|dns|tls|temporary|unreachable|reset/.test(raw)) return { code: 'NETWORK_ERROR', message: 'Não foi possível conectar aos servidores ProtonVPN. Verifique sua internet e tente novamente.', retryable: true };
   return { code: 'UNKNOWN', message: 'Não foi possível concluir o login ProtonVPN. Tente novamente ou envie um relatório de diagnóstico.', retryable: true };
@@ -770,6 +785,8 @@ function structuredProtonError(code: string): { message: string; retryable: bool
   switch (code) {
     case 'INVALID_CREDENTIALS':
       return { message: 'Usuário ou senha incorretos.', retryable: false };
+    case 'INVALID_SESSION':
+      return { message: 'A sessão Proton salva foi corrompida. Faça login novamente na sua conta ProtonVPN.', retryable: false };
     case 'TWO_FACTOR_REQUIRED':
       return { message: 'Esta conta exige autenticação em duas etapas.', retryable: false };
     case 'TWO_FACTOR_INVALID':
@@ -796,6 +813,9 @@ function structuredProtonError(code: string): { message: string; retryable: bool
 function appVersionRouteError(json: any, rawError: unknown): string | undefined {
   if (json?.code === 'APP_VERSION_UNSUPPORTED' || classifyProtonError(rawError).code === 'APP_VERSION_UNSUPPORTED') {
     return APP_VERSION_UNSUPPORTED_MESSAGE;
+  }
+  if (json?.code === 'INVALID_SESSION' || classifyProtonError(rawError).code === 'INVALID_SESSION') {
+    return 'A sessão Proton salva foi corrompida. Faça login novamente na sua conta ProtonVPN.';
   }
   return undefined;
 }

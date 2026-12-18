@@ -9,7 +9,9 @@ export type WindowsDiscoveryFlavour =
   | "Vesktop"
   | "Equibop"
   | "Legcord"
-  | "Serein";
+  | "Serein"
+  | "RustCord"
+  | "DiscordPhoenix";
 
 export const WINDOWS_DISCOVERY_FLAVOURS: readonly WindowsDiscoveryFlavour[] = [
   "Discord",
@@ -19,6 +21,8 @@ export const WINDOWS_DISCOVERY_FLAVOURS: readonly WindowsDiscoveryFlavour[] = [
   "Equibop",
   "Legcord",
   "Serein",
+  "RustCord",
+  "DiscordPhoenix",
 ];
 
 export type DiscoverySource = "root" | "process" | "registry" | "shortcut";
@@ -145,14 +149,21 @@ export interface WindowsDiscoveryCache {
 export const WINDOWS_DISCOVERY_TTL_MS = 4_000;
 export const WINDOWS_DISCOVERY_STALE_MS = 8_000;
 
-const FLAVOUR_BY_EXE = new Map<string, WindowsDiscoveryFlavour>(
-  WINDOWS_DISCOVERY_FLAVOURS.map((flavour) => [`${flavour.toLowerCase()}.exe`, flavour]),
-);
+const FLAVOUR_BY_EXE = new Map<string, WindowsDiscoveryFlavour>([
+  ...WINDOWS_DISCOVERY_FLAVOURS.map((flavour): [string, WindowsDiscoveryFlavour] => [`${flavour.toLowerCase()}.exe`, flavour]),
+  ["discord-phoenix.exe", "DiscordPhoenix"],
+]);
 
-// Electron exige um `resources/` ao lado do exe; clientes nativos (Serein, Rust/egui)
+// Electron exige um `resources/` ao lado do exe; clientes nativos (Serein, RustCord, Phoenix)
 // nao tem essa marca — o exe plano e a instalacao. Entrada ausente = exige resources.
 const FLAVOUR_ELECTRON_REQUIREMENTS: Partial<Record<WindowsDiscoveryFlavour, false>> = {
   Serein: false,
+  RustCord: false,
+  DiscordPhoenix: false,
+};
+
+const FLAVOUR_ROOT_FOLDERS: Partial<Record<WindowsDiscoveryFlavour, readonly string[]>> = {
+  DiscordPhoenix: ["DiscordPhoenix", "discord-phoenix", "Phoenix"],
 };
 
 const RAW_STATUSES = new Set<DiscoveryBlockStatus>(["ok", "empty", "partial", "error"]);
@@ -193,9 +204,9 @@ export function shortcutRootsForEnvironment(env: WindowsDiscoveryEnvironment): s
 export const WINDOWS_DISCOVERY_POWERSHELL_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$flavours = @('Discord','DiscordPTB','DiscordCanary','Vesktop','Equibop','Legcord','Serein')
-$schemes = @('discord','discordptb','discordcanary','vesktop','equibop','legcord','serein')
-$processQuery = "SELECT Name, ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'Discord.exe' OR Name = 'DiscordPTB.exe' OR Name = 'DiscordCanary.exe' OR Name = 'Vesktop.exe' OR Name = 'Equibop.exe' OR Name = 'Legcord.exe' OR Name = 'Serein.exe'"
+$flavours = @('Discord','DiscordPTB','DiscordCanary','Vesktop','Equibop','Legcord','Serein','RustCord','DiscordPhoenix')
+$schemes = @('discord','discordptb','discordcanary','vesktop','equibop','legcord','serein','rustcord','discord-phoenix')
+$processQuery = "SELECT Name, ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'Discord.exe' OR Name = 'DiscordPTB.exe' OR Name = 'DiscordCanary.exe' OR Name = 'Vesktop.exe' OR Name = 'Equibop.exe' OR Name = 'Legcord.exe' OR Name = 'Serein.exe' OR Name = 'RustCord.exe' OR Name = 'discord-phoenix.exe' OR Name LIKE 'discord-phoenix%.exe'"
 
 # The 65th matching process is a sentinel: emit at most 64 rows but report truncation.
 $processRows = @()
@@ -298,7 +309,7 @@ foreach ($spec in $uninstallSpecs) {
           if (!$sub) { continue }
           try {
             $displayName = [string]$sub.GetValue('DisplayName')
-            if (!$displayName -or $displayName -notmatch '(?i)(Discord|Vesktop|Equibop|Legcord|Serein)') { continue }
+            if (!$displayName -or $displayName -notmatch '(?i)(Discord|Vesktop|Equibop|Legcord|Serein|RustCord|Phoenix)') { continue }
             $defaultValue = [string]$sub.GetValue('')
             $displayIcon = [string]$sub.GetValue('DisplayIcon')
             $installLocation = [string]$sub.GetValue('InstallLocation')
@@ -306,11 +317,13 @@ foreach ($spec in $uninstallSpecs) {
           $hint = $null
           if ($displayName -match '(?i)Discord\s*Canary') { $hint = 'DiscordCanary' }
           elseif ($displayName -match '(?i)Discord\s*PTB') { $hint = 'DiscordPTB' }
+          elseif ($displayName -match '(?i)Discord\s*Phoenix|Phoenix') { $hint = 'DiscordPhoenix' }
           elseif ($displayName -match '(?i)Discord') { $hint = 'Discord' }
           elseif ($displayName -match '(?i)Vesktop') { $hint = 'Vesktop' }
           elseif ($displayName -match '(?i)Equibop') { $hint = 'Equibop' }
           elseif ($displayName -match '(?i)Legcord') { $hint = 'Legcord' }
           elseif ($displayName -match '(?i)Serein') { $hint = 'Serein' }
+          elseif ($displayName -match '(?i)RustCord') { $hint = 'RustCord' }
           $registryRows += [pscustomobject]@{
             hive = $spec.hive
             kind = 'uninstall'
@@ -709,7 +722,10 @@ export function normalizeWindowsDiscoveryPath(
 
 export function flavourFromExecutableName(name: string): WindowsDiscoveryFlavour | null {
   const basename = path.win32.basename(name).toLowerCase();
-  return FLAVOUR_BY_EXE.get(basename) ?? null;
+  const exact = FLAVOUR_BY_EXE.get(basename);
+  if (exact) return exact;
+  if (/^discord-phoenix(?:-[^\\/]+)?\.exe$/.test(basename)) return "DiscordPhoenix";
+  return null;
 }
 
 function canonicalPathKey(value: string): string {
@@ -1026,14 +1042,20 @@ export function handleRootPaths(
   const candidates: WindowsDiscoveryCandidate[] = [];
   for (const root of roots) {
     for (const flavour of flavours) {
-      try {
-        const flavourRoot = path.win32.join(root, flavour);
-        const found = deps.findInstall(flavourRoot, flavour, deps.exists, deps.listDirectory);
-        const candidate = found
-          ? makeWindowsDiscoveryCandidate("root", flavour, found.exePath, deps)
-          : null;
-        if (candidate) candidates.push(candidate);
-      } catch {}
+      const folderNames = FLAVOUR_ROOT_FOLDERS[flavour] ?? [flavour];
+      for (const folderName of folderNames) {
+        try {
+          const flavourRoot = path.win32.join(root, folderName);
+          const found = deps.findInstall(flavourRoot, flavour, deps.exists, deps.listDirectory);
+          const candidate = found
+            ? makeWindowsDiscoveryCandidate("root", flavour, found.exePath, deps)
+            : null;
+          if (candidate) {
+            candidates.push(candidate);
+            break;
+          }
+        } catch {}
+      }
     }
   }
   return candidates;
