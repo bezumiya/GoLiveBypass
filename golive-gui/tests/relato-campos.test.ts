@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import fs from "fs";
 import os from "os";
-import path from "path";
 
 vi.mock("electron", () => ({ app: { getVersion: () => "0.0.0", getLocale: () => "pt-BR", getPath: () => os.tmpdir() } }));
 
-import { metaWg } from "../electron/bugreport";
+import { metaWg, wgParaRelato } from "../electron/bugreport";
+import { MIN_DESCRICAO, problemaNaDescricao } from "../src/relato-descricao";
 
-const ler = (rel: string) => fs.readFileSync(path.resolve(process.cwd(), rel), "utf8");
+// Os testes conferem o comportamento (o que entra no relato, se o formulario deixa enviar e que mensagem mostra),
+// nao o texto de main.ts, bugreport.ts ou index.html: assim uma reformatacao nao quebra nada.
 
 describe("campos wg_* do relato", () => {
   it("no Windows ficam de fora: sem wg.exe eles sempre saiam indisponiveis com wg_erro enganoso", () => {
@@ -26,34 +26,43 @@ describe("campos wg_* do relato", () => {
     const vivo = metaWg({ ok: true, handshakeAgoS: 12, rxBytes: 4096, txBytes: 2048 } as never, "linux");
     expect(vivo).toEqual({ wg_handshake_ha_s: "12", wg_rx_kb: "4", wg_tx_kb: "2", wg_erro: "" });
   });
+});
 
-  it("as duas montagens do relato usam metaWg e nao leem o wg no Windows", () => {
-    const main = ler("electron/main.ts");
-    const bug = ler("electron/bugreport.ts");
-    expect(bug).toContain("...metaWg(wgTunel),");
-    expect(main).toContain("...metaWg(wgTunel),");
-    expect(main).not.toMatch(/wg_erro:/);
-    const leituras = main.match(/const wgTunel = .*wgStatsProvider\(\)/g) ?? [];
-    expect(leituras.length).toBe(2);
-    for (const linha of leituras) expect(linha).toContain("!IS_WINDOWS");
+describe("leitura do tunel para o relato", () => {
+  const stats = { ok: true, handshakeAgoS: 5, rxBytes: 1024, txBytes: 1024 } as never;
+
+  it("no Windows e no macOS nem tenta ler o wg", async () => {
+    const ler = vi.fn(() => stats);
+    expect(await wgParaRelato(true, ler, "win32")).toBeUndefined();
+    expect(await wgParaRelato(true, ler, "darwin")).toBeUndefined();
+    expect(ler).not.toHaveBeenCalled();
+  });
+
+  it("no Linux le so com o bypass ativo", async () => {
+    const ler = vi.fn(async () => stats);
+    expect(await wgParaRelato(false, ler, "linux")).toBeUndefined();
+    expect(ler).not.toHaveBeenCalled();
+    expect(await wgParaRelato(true, ler, "linux")).toBe(stats);
+    expect(ler).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("relato exige descricao", () => {
-  it("janela principal: sem detalhes (menos de 10 letras) nao envia e aponta o campo", () => {
-    const src = ler("src/main.ts");
-    const inicio = src.indexOf("bugSubmit?.addEventListener('click'");
-    const trecho = src.slice(inicio, src.indexOf("window.api.reportBug(", inicio));
-    expect(trecho).toContain("(bugDesc?.value ?? '').trim().length < 10");
-    expect(trecho).toContain("bugDesc?.focus();");
-    expect(ler("index.html")).toContain("<span>Detalhes *</span>");
+  it("janela principal: abaixo do minimo nao envia e diz o que escrever", () => {
+    const mensagem = "Conte em uma frase o que aconteceu (o que você fez e o que apareceu).";
+    expect(problemaNaDescricao(undefined, "principal")).toBe(mensagem);
+    expect(problemaNaDescricao("   ", "principal")).toBe(mensagem);
+    expect(problemaNaDescricao("travou", "principal")).toBe(mensagem);
   });
 
-  it("janela de diagnostico: sem descricao nao envia o texto de exemplo no lugar do relato", () => {
-    const src = ler("src/logs.ts");
-    const inicio = src.indexOf("reportBugBtn.addEventListener('click'");
-    const trecho = src.slice(inicio, src.indexOf("api.openBugReport(", inicio));
-    expect(trecho).toContain("bugNoteInput.value.trim().length < 10");
-    expect(trecho.indexOf("return;")).toBeLessThan(trecho.indexOf("reportBugBtn.disabled = true"));
+  it("janela de diagnostico: abaixo do minimo nao envia o texto de exemplo no lugar do relato", () => {
+    expect(problemaNaDescricao("", "diagnostico")).toBe("Conte em uma frase o que aconteceu antes de reportar.");
+  });
+
+  it("o minimo conta o texto sem espacos nas pontas", () => {
+    const noLimite = "a".repeat(MIN_DESCRICAO);
+    expect(problemaNaDescricao(noLimite, "principal")).toBeNull();
+    expect(problemaNaDescricao(`  ${noLimite.slice(1)}  `, "diagnostico")).not.toBeNull();
+    expect(problemaNaDescricao("O Go Live continua bloqueado com o Tor ativo.", "diagnostico")).toBeNull();
   });
 });

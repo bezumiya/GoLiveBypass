@@ -30,7 +30,7 @@ import * as logger from "./logger";
 import * as discordscan from "./discordscan";
 import { descreverFalhaDaTela, resultadoDaOperacao } from "./relato-resumo";
 import * as logsDir from "./logsDir";
-import { metaWg, submitBugReport } from "./bugreport";
+import { metaWg, submitBugReport, wgParaRelato } from "./bugreport";
 import { safeIssueNumber, safeIssueUrl } from "./issue-url";
 import { ensureWireSockInstalled, listRunningImageNamesAsync, getWireSockAdapterTrafficNetshAsync, pingHostAsync, trafficSample, type TunnelStats, type WireSockAdapterTraffic, getWireSockConnectionStatus, getWireSockConnectionStatusAsync, getWireSockAdapterTraffic, getWireSockAdapterTrafficAsync, hasWireSockAdapterTrafficIncrease, isWireSockActive, isWireSockActiveAsync, startWireSockService, switchWireSockService, recoverWireSockNetwork, verifyWindowsNetwork, type WireSockConnectionStatus, wireSockSelectionForReport } from "./wiresock";
 import { guiEnvironmentSnapshot } from "./env-snapshot";
@@ -4025,8 +4025,8 @@ async function postBugReportToApi(
   status: string,
 ): Promise<{ ok: true; issueUrl: string; issueNumber?: number } | { ok: false; error: string }> {
   const endpoint = `${cfg.baseUrl}/v1/reports`;
-  // No Windows nao ha `wg.exe`: a leitura so falharia (ver metaWg).
-  const wgTunel = !isMac && !IS_WINDOWS && status === "ACTIVE" ? await wgStatsProvider() : undefined;
+  // So no Linux com o bypass ativo (ver wgParaRelato).
+  const wgTunel = await wgParaRelato(status === "ACTIVE", wgStatsProvider);
   const body = {
     title,
     description,
@@ -4994,8 +4994,8 @@ ipcMain.handle("report-bug", async (_event, payload: unknown) => {
   try {
     statusBypass = IS_LINUX ? await linuxStatus() : await getStatusAsync();
   } catch {}
-  // Snapshot do tunel WireGuard no momento do report (no Windows nao ha `wg.exe`, ver metaWg).
-  const wgTunel = !isMac && !IS_WINDOWS && statusBypass === "ACTIVE" ? await wgStatsProvider() : undefined;
+  // Snapshot do tunel WireGuard no momento do report, so no Linux com o bypass ativo (ver wgParaRelato).
+  const wgTunel = await wgParaRelato(statusBypass === "ACTIVE", wgStatsProvider);
   return submitBugReport(
     { title: String(p.title ?? ""), description: String(p.description ?? ""), includeLogs: !!p.includeLogs },
     { statusBypass, installsFlavours: ultimosFlavoursLinux, graphics: ultimosGraficosLinux, wgTunel, wiresock: wireSockSelectionForReport() },

@@ -224,6 +224,19 @@ function lerSettingsDoApp(): Record<string, unknown> {
 // endpoint NUNCA sai daqui (seria a saida escolhida da pessoa), so numeros. No Windows o tunel e
 // o WireSock direto, sem `wg.exe`: esses campos saiam sempre "indisponivel" com
 // `wg_erro=spawn wg ENOENT` (ou uma mensagem do Linux), o que confundia a triagem; ficam de fora.
+/**
+ * Snapshot do tunel WireGuard para o relato. So no Linux e com o bypass ativo: no Windows nao ha `wg.exe` e no macOS
+ * nao ha o tunel, entao a leitura so falharia (ver metaWg). Usado pelas duas montagens do relato em main.ts.
+ */
+export async function wgParaRelato(
+  ativo: boolean,
+  ler: () => Promise<WgTunnelStats> | WgTunnelStats,
+  plataforma: NodeJS.Platform = process.platform,
+): Promise<WgTunnelStats | undefined> {
+  if (!ativo || plataforma === "win32" || plataforma === "darwin") return undefined;
+  return await ler();
+}
+
 export function metaWg(wgTunel?: WgTunnelStats, plataforma: NodeJS.Platform = process.platform): Record<string, string> {
   if (plataforma === "win32") return {};
   return {
