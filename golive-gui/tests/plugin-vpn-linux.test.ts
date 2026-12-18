@@ -18,6 +18,7 @@ import {
   linuxDependencyStatus,
   linuxWireGuardModuleCheckCommand,
   linuxWireGuardModuleState,
+  linuxWireGuardSetconfCommand,
   pkexecMissingIssue,
   polkitInstallCommand,
   resetLinuxWireGuardModuleCache,
@@ -255,6 +256,85 @@ describe("transporte Linux do plugin", () => {
       expect(result.status).toBe(7);
       expect(result.stderr).toContain("__GOLIVE_STEP__0");
       expect(fs.existsSync(marker)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("descreve o comando seguro de wg setconf sem expor caminhos ou script", () => {
+    const cmd = linuxWireGuardSetconfCommand("/bin/sh", "/usr/bin/wg", "gl-wg-abc", "/tmp/x/wg.tmp", "/etc/wireguard");
+    expect(describeLinuxPrivilegedCommand(cmd)).toBe("wg setconf gl-wg-abc");
+    expect(() => linuxWireGuardSetconfCommand("/bin/sh", "/usr/bin/wg", "wg0;id", "/tmp/x/wg.tmp"))
+      .toThrow(/inválido/i);
+  });
+
+  it.skipIf(process.platform !== "linux")("aplica wg setconf via /etc/wireguard 0600, recusa symlink e redige segredos sob AppArmor", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "golive-plugin-wg-setconf-"));
+    const etcDir = path.join(root, "etc-wireguard");
+    const linkEtc = path.join(root, "link-etc");
+    const realTarget = path.join(root, "real-etc");
+    const srcConf = path.join(root, "wg.tmp");
+    const wgBin = path.join(root, "wg");
+    fs.mkdirSync(etcDir, { mode: 0o700 });
+    fs.mkdirSync(realTarget, { mode: 0o700 });
+    fs.symlinkSync(realTarget, linkEtc);
+    fs.writeFileSync(srcConf, "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", { mode: 0o600 });
+    try {
+      // 1) Sucesso via etcDir/golive-*.conf 0600
+      fs.writeFileSync(
+        wgBin,
+        `#!/bin/sh
+case "$3" in
+  "${etcDir}"/golive-*.conf)
+    [ "$(stat -c '%a' "$3")" = "600" ] || exit 2
+    grep -q '^\\[Interface\\]' "$3" || exit 3
+    exit 0 ;;
+  *)
+    printf 'fopen: Permission denied\\n' >&2; exit 1 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      const okScript = buildLinuxPrivilegedScript([
+        linuxWireGuardSetconfCommand("/bin/sh", wgBin, "gl-wg-test", srcConf, etcDir),
+      ]);
+      const ok = spawnSync("/bin/sh", ["-c", okScript], { encoding: "utf8" });
+      expect(ok.status).toBe(0);
+      expect(fs.readdirSync(etcDir)).toEqual([]);
+
+      // 2) Symlink em etcDir é recusado e cai para /dev/stdin
+      fs.writeFileSync(
+        wgBin,
+        `#!/bin/sh
+if [ "$3" = "/dev/stdin" ]; then
+  cat | grep -q '^\\[Interface\\]' || exit 3
+  exit 0
+fi
+printf 'fopen: Permission denied\\n' >&2; exit 1
+`,
+        { mode: 0o755 },
+      );
+      const symScript = buildLinuxPrivilegedScript([
+        linuxWireGuardSetconfCommand("/bin/sh", wgBin, "gl-wg-test", srcConf, linkEtc),
+      ]);
+      const sym = spawnSync("/bin/sh", ["-c", symScript], { encoding: "utf8" });
+      expect(sym.status).toBe(0);
+      expect(fs.readdirSync(realTarget)).toEqual([]);
+
+      // 3) Falha total com Permission denied inclui dica AppArmor e redige PrivateKey
+      fs.writeFileSync(
+        wgBin,
+        "#!/bin/sh\nprintf 'fopen: Permission denied\\nPrivateKey = SUPERSECRET\\n' >&2\nexit 1\n",
+        { mode: 0o755 },
+      );
+      const failScript = buildLinuxPrivilegedScript([
+        linuxWireGuardSetconfCommand("/bin/sh", wgBin, "gl-wg-test", srcConf, etcDir),
+      ]);
+      const fail = spawnSync("/bin/sh", ["-c", failScript], { encoding: "utf8" });
+      expect(fail.status).toBe(1);
+      expect(fail.stderr).toContain("/etc/apparmor.d/local/wg");
+      expect(fail.stderr).toContain("PrivateKey = [REDACTED]");
+      expect(fail.stderr).not.toContain("SUPERSECRET");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
