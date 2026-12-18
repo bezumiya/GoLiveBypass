@@ -43,6 +43,7 @@ import * as proton from "./proton";
 import { ProtonOptimizationCoordinator } from "./proton-optimization";
 import { restoreBypassOnStartup, type StartupOptimizationResult } from "./startup-restore";
 import { findWindowsDiscordInstall } from "./windows-discord-install";
+import { clientDisplayLabel, normalizePreferredDiscordClient, selectLaunchInstalls } from "./discord-client-selection";
 import { assembleWindowsDiscoverySnapshotFromRaw, collectWindowsDiscoveryPowerShell, collectWindowsDiscoveryPowerShellAsync, collectWindowsDiscoverySnapshot, createWindowsDiscoveryCache, failedWindowsDiscoveryRawFor, rootsForEnvironment, toPublicWindowsDiscoveryInstall, windowsSquirrelUpdaterPath, type WindowsDiscoveryEnvironment, type WindowsDiscoveryRaw, type WindowsDiscoverySnapshot, type WindowsDiscoverySnapshotCollectors } from "./windows-discord-discovery";
 import { shouldAskRoutePreference } from "./route-preference-prompt";
 import { argsExperimentaisDoDiscord } from "./discord-args";
@@ -272,10 +273,42 @@ const FLAVOURS = ["Discord", "DiscordPTB", "DiscordCanary"];
 // Vencord/Equicord em si sao builds que usam o plugin.
 const PARALLEL_APPS = ["Vesktop", "Equibop", "Legcord"];
 // Clientes Discord nativos (sem Electron, sem app.asar): nunca recebem injecao, apenas o
-// tunel por aplicativo (AllowedApps no Windows). Serein instala serein.exe plano em
-// %LOCALAPPDATA%\Programs\Serein.
-const NATIVE_TUNNEL_APPS = ["Serein"];
+// tunel por aplicativo (AllowedApps no Windows). Serein, RustCord e DiscordPhoenix
+// instalam executavel plano sem pasta resources/.
+const NATIVE_TUNNEL_APPS = ["Serein", "RustCord", "DiscordPhoenix"];
 const ALL_APPS = [...FLAVOURS, ...PARALLEL_APPS, ...NATIVE_TUNNEL_APPS];
+
+let lastRunningFlavoursBeforeKill: string[] = [];
+
+function getPreferredDiscordClient(): string {
+  return normalizePreferredDiscordClient(readSharedSettings().preferredDiscordClient, ALL_APPS);
+}
+
+function isFlavourRunningInImages(flavour: string, running: ReadonlySet<string>): boolean {
+  if (running.has(`${flavour.toLowerCase()}.exe`)) return true;
+  if (flavour === "DiscordPhoenix") {
+    for (const img of running) {
+      if (img === "discord-phoenix.exe" || /^discord-phoenix(?:-[^\\/]+)?\.exe$/i.test(img)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function runningFlavoursFromImages(running: ReadonlySet<string>): string[] {
+  return ALL_APPS.filter((flavour) => isFlavourRunningInImages(flavour, running));
+}
+
+async function captureRunningFlavoursBeforeKill(): Promise<void> {
+  if (!IS_WINDOWS) return;
+  try {
+    const imagens = await listRunningImageNamesAsync();
+    lastRunningFlavoursBeforeKill = imagens ? runningFlavoursFromImages(imagens) : [];
+  } catch {
+    lastRunningFlavoursBeforeKill = [];
+  }
+}
 const windowsDiscoveryCollectors: WindowsDiscoverySnapshotCollectors = {
   collectPowerShell: () => collectWindowsDiscoveryPowerShell(),
   listDirectory: (target) => diskFs.readdirSync(target) as string[],
@@ -1128,7 +1161,7 @@ async function discordProcessStateAsync(): Promise<ProcessProbeState> {
     return "unknown";
   }
   const running = runningImageNames(out);
-  const flavour = ALL_APPS.find((f) => running.has(`${f}.exe`.toLowerCase()));
+  const flavour = ALL_APPS.find((f) => isFlavourRunningInImages(f, running));
   if (!flavour) return "stopped";
   discordscan.runningTasklist(flavour, true);
   return "running";
@@ -1213,6 +1246,7 @@ async function killMacProcesses(names: readonly string[], signal?: "-9") {
 }
 
 async function killDiscord() {
+  await captureRunningFlavoursBeforeKill();
   if (isMac) {
     const mains = MAC_APPS.map((macApp) => macApp.processName);
     await killMacProcesses(mains);
@@ -1226,9 +1260,14 @@ async function killDiscord() {
   }
 
   for (const flavour of ALL_APPS) {
-    try {
-      await execFileTextAsync("taskkill", ["/F", "/T", "/IM", `${flavour}.exe`]);
-    } catch {}
+    const ims = flavour === "DiscordPhoenix"
+      ? ["discord-phoenix.exe", "discord-phoenix-*.exe", `${flavour}.exe`]
+      : [`${flavour}.exe`];
+    for (const im of ims) {
+      try {
+        await execFileTextAsync("taskkill", ["/F", "/T", "/IM", im]);
+      } catch {}
+    }
   }
   await killDiscordUpdater();
   if (!(await waitUntilDiscordGone())) {
@@ -1258,8 +1297,9 @@ function startDiscord(install: DiscordInstall) {
       spawn("open", [install.bundlePath], { stdio: "ignore" }).unref();
     } else if (install.exePath) {
       // Vazio por padrao. Com `experimentalDesativarQuic: true` no settings.json entra o
-      // --disable-quic, para separar a hipotese de QUIC no envio de arquivo (ver discord-args.ts).
-      const args = argsExperimentaisDoDiscord(readSharedSettings());
+      // --disable-quic (flag Chromium) apenas para clientes Electron, nao para nativos.
+      const isNativeTunnelApp = NATIVE_TUNNEL_APPS.includes(install.flavour);
+      const args = isNativeTunnelApp ? [] : argsExperimentaisDoDiscord(readSharedSettings());
       if (args.length > 0) {
         logger.info("discord", "inicio.com_args_experimentais", { flavour: install.flavour, args: args.join(" ") });
       }
@@ -1375,8 +1415,11 @@ function startWindowsRouteWatchdog() {
 // UI dizia que a recuperacao terminou, mas o usuario ficava com o Discord
 // fechado (por exemplo, se o updater removeu o exe entre scan e spawn).
 async function startDiscordAndConfirm(installs: DiscordInstall[], operation: string): Promise<boolean> {
-  for (const install of installs) startDiscord(install);
-  if (!IS_WINDOWS || installs.length === 0) return true;
+  const targetInstalls = IS_WINDOWS
+    ? selectLaunchInstalls(installs, getPreferredDiscordClient(), lastRunningFlavoursBeforeKill)
+    : installs;
+  for (const install of targetInstalls) startDiscord(install);
+  if (!IS_WINDOWS || targetInstalls.length === 0) return true;
   const started = await waitUntilDiscordRunning();
   if (!started) {
     logger.error("discord", "reinicio.timeout", { operation, timeout_ms: 10_000 });
@@ -2415,7 +2458,7 @@ async function collectProtonFailoverSample(generation: number): Promise<void> {
     // cada pergunta cai no caminho proprio, como antes.
     const imagens = await listRunningImageNamesAsync();
     const discordRunning = imagens
-      ? ALL_APPS.some((flavour) => imagens.has(`${flavour}.exe`.toLowerCase()))
+      ? ALL_APPS.some((flavour) => isFlavourRunningInImages(flavour, imagens))
       : await discordIsRunningAsync();
     // O estado do WireSock e lido uma vez e repassado ao status da CLI. Antes cada amostra
     // (a cada 3 s) perguntava a mesma coisa duas vezes, em paralelo: 2x (sc + tasklist).
@@ -3268,6 +3311,14 @@ async function linuxActivateInner(
   }
   await ensureProtonActivationProfile();
   updateSharedSettings({ routeMode: "wireguard" });
+  const rawPreferred = String(readSharedSettings().preferredDiscordClient ?? "").trim();
+  if (rawPreferred && rawPreferred.toLowerCase() !== "auto") {
+    process.env.GOLIVE_PREFERRED_CLIENT = rawPreferred.toLowerCase() === "discordphoenix"
+      ? "discord-phoenix"
+      : rawPreferred.toLowerCase();
+  } else {
+    delete process.env.GOLIVE_PREFERRED_CLIENT;
+  }
   const { code, stderr } = await elevated.run(["--yes", "--cleanup-legacy"], forwardLinuxChunk);
   if (code !== 0) {
     // A mensagem da UI cabe em poucas linhas; o relatório precisa do trecho inteiro
@@ -3405,6 +3456,39 @@ ipcMain.handle("deactivate", async (event) => {
 });
 // Janela compacta: abre na largura minima (coluna vertical) e trava o tamanho. Vale na hora.
 ipcMain.handle("get-compact-window", () => readSharedSettings().janelaCompacta === true);
+ipcMain.handle("get-discord-clients", async () => {
+  const preferred = getPreferredDiscordClient();
+  let installedFlavours: string[] = [];
+  if (IS_WINDOWS) {
+    installedFlavours = [...new Set((await getDiscordInstallsAsync()).map((i) => i.flavour))];
+  } else if (IS_LINUX) {
+    try {
+      const { stdout } = await runScript(["--status", "--json", "--non-interactive"]);
+      const data = JSON.parse(stdout || "{}") as { discords?: Array<{ flavour?: string }> };
+      const mapLinuxFlavour = (f: string) => {
+        const lower = f.toLowerCase();
+        if (lower === "discord-phoenix") return "DiscordPhoenix";
+        if (lower === "rustcord") return "RustCord";
+        return ALL_APPS.find((a) => a.toLowerCase() === lower) ?? f;
+      };
+      installedFlavours = [...new Set((data.discords ?? []).map((d) => mapLinuxFlavour(d.flavour ?? "")).filter(Boolean))];
+    } catch {
+      installedFlavours = [];
+    }
+  }
+  return {
+    preferred,
+    installed: installedFlavours.map((flavour) => ({
+      flavour,
+      label: clientDisplayLabel(flavour),
+    })),
+  };
+});
+ipcMain.handle("set-discord-client", (_event, client: unknown) => {
+  const normalized = normalizePreferredDiscordClient(client, ALL_APPS);
+  updateSharedSettings({ preferredDiscordClient: normalized });
+  return normalized;
+});
 ipcMain.handle("set-compact-window", (_event, enabled: unknown) => {
   const compacta = enabled === true;
   updateSharedSettings({ janelaCompacta: compacta });

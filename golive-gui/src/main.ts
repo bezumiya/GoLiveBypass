@@ -53,6 +53,8 @@ declare global {
       checkUpdates: () => Promise<{ ok: boolean; error?: string; updateReady?: boolean; jaVerificando?: boolean }>;
       getCompactWindow: () => Promise<boolean>;
       setCompactWindow: (enabled: boolean) => Promise<boolean>;
+      getDiscordClients: () => Promise<{ preferred: string; installed: Array<{ flavour: string; label: string }> }>;
+      setDiscordClient: (client: string) => Promise<string>;
       getStatus: () => Promise<string>;
       getLinuxPreflight: () => Promise<{
         ok: boolean;
@@ -307,6 +309,8 @@ const protonRoutePreferenceAuto = document.getElementById('protonRoutePreference
 const protonRoutePreferenceManual = document.getElementById('protonRoutePreferenceManual') as HTMLButtonElement | null;
 const protonRoutePreferenceFeedback = document.getElementById('protonRoutePreferenceFeedback') as HTMLElement | null;
 const settingsClose = document.getElementById('settingsClose') as HTMLButtonElement | null;
+const discordClientSelect = document.getElementById('discordClientSelect') as HTMLSelectElement | null;
+const discordClientHint = document.getElementById('discordClientHint') as HTMLElement | null;
 const vpnImportBtn = document.getElementById('vpnImportBtn') as HTMLButtonElement | null;
 const vpnConfigStatus = document.getElementById('vpnConfigStatus') as HTMLElement | null;
 const vpnDropZone = document.getElementById('vpnDropZone') as HTMLElement | null;
@@ -427,11 +431,55 @@ function syncThemeOptions() {
   });
 }
 
+async function refreshDiscordClientSelector() {
+  if (!discordClientSelect || !window.api.getDiscordClients) return;
+  try {
+    const { preferred, installed } = await window.api.getDiscordClients();
+    discordClientSelect.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = 'Automático (ativo ou padrão)';
+    discordClientSelect.appendChild(autoOpt);
+
+    const seen = new Set<string>(['auto']);
+    for (const item of installed) {
+      if (seen.has(item.flavour)) continue;
+      seen.add(item.flavour);
+      const opt = document.createElement('option');
+      opt.value = item.flavour;
+      opt.textContent = item.label;
+      discordClientSelect.appendChild(opt);
+    }
+    if (preferred && !seen.has(preferred)) {
+      const missingOpt = document.createElement('option');
+      missingOpt.value = preferred;
+      missingOpt.textContent = `${preferred} (não encontrado)`;
+      discordClientSelect.appendChild(missingOpt);
+    }
+    discordClientSelect.value = preferred || 'auto';
+    if (discordClientHint) {
+      discordClientHint.textContent = installed.length > 1
+        ? `${installed.length} clientes detectados — apenas o escolhido será aberto.`
+        : 'Abre apenas o cliente selecionado ao ativar o túnel.';
+    }
+  } catch {
+    /* mantém opções atuais */
+  }
+}
+
+discordClientSelect?.addEventListener('change', () => {
+  const chosen = discordClientSelect.value || 'auto';
+  void window.api.setDiscordClient?.(chosen).then((saved) => {
+    if (discordClientSelect && saved) discordClientSelect.value = saved;
+  }).catch(() => {});
+});
+
 function openSettingsDialog() {
   if (!settingsDialog) return;
   syncThemeOptions();
   void refreshAutoFailover();
   void refreshProtonRoutePreference();
+  void refreshDiscordClientSelector();
   void window.api.getCompactWindow().then((on) => { if (compactWindowToggle) compactWindowToggle.checked = on; }).catch(() => {});
   settingsDialog.hidden = false;
   settingsClose?.focus();

@@ -79,6 +79,8 @@ import type { TunnelStats } from './wiresock';
   getProtonSettings: () => ipcRenderer.invoke('get-proton-settings'),
   getProtonPlan: (options?: { force?: boolean }) => ipcRenderer.invoke('get-proton-plan', options),
   setProtonSettings: (settings: any) => ipcRenderer.invoke('set-proton-settings', settings),
+  getDiscordClients: () => ipcRenderer.invoke('get-discord-clients'),
+  setDiscordClient: (client: string) => ipcRenderer.invoke('set-discord-client', client),
   onProtonFailoverNotice: (callback: (notice: { message: string }) => void) =>
     ipcRenderer.on('proton-failover-notice', (_event, notice: { message: string }) => callback(notice)),
   onProtonRouteChanged: (callback: () => void) => ipcRenderer.on('proton-route-changed', () => callback()),
