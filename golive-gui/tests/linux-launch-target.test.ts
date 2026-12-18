@@ -60,8 +60,11 @@ describe.skipIf(process.platform !== "linux")("identidade do cliente Linux ao re
     const resources = path.join(root, "resources");
     fs.mkdirSync(resources);
     const executable = path.join(root, "Discord");
-    fs.copyFileSync("/bin/sleep", executable);
-    const client = spawn(executable, ["30"]);
+    // O /bin/sleep do Ubuntu 26.04 é o coreutils em Rust, que escolhe o programa pelo nome do
+    // executável: a cópia com outro nome sai na hora com "unknown program". O bash copiado
+    // esperando no read fica vivo em qualquer distro, como nos casos de app.asar abaixo.
+    fs.copyFileSync("/bin/bash", executable);
+    const client = spawn(executable, ["-c", "read -r _"], { stdio: ["pipe", "ignore", "ignore"] });
     children.push(client);
     await new Promise<void>(resolve => client.once("spawn", resolve));
     const result = runHelpers([
@@ -82,10 +85,13 @@ describe.skipIf(process.platform !== "linux")("identidade do cliente Linux ao re
     fs.writeFileSync(path.join(resources, "app.asar"), "");
     const executable = path.join(resources, "equibop");
     const sibling = path.join(root, "lib", "session-helper");
-    fs.copyFileSync("/bin/sleep", executable);
-    fs.copyFileSync("/bin/sleep", sibling);
-    const unrelated = spawn(sibling, ["30"]);
-    const client = spawn(executable, ["30"]);
+    // O /bin/sleep do Ubuntu 26.04 é o coreutils em Rust, que escolhe o programa pelo nome do
+    // executável: a cópia com outro nome sai na hora com "unknown program". O bash copiado
+    // esperando no read fica vivo em qualquer distro, como nos casos de app.asar abaixo.
+    fs.copyFileSync("/bin/bash", executable);
+    fs.copyFileSync("/bin/bash", sibling);
+    const unrelated = spawn(sibling, ["-c", "read -r _"], { stdio: ["pipe", "ignore", "ignore"] });
+    const client = spawn(executable, ["-c", "read -r _"], { stdio: ["pipe", "ignore", "ignore"] });
     children.push(unrelated, client);
     await Promise.all([client, unrelated].map(child => new Promise<void>(resolve => child.once("spawn", resolve))));
     const setup = [
@@ -114,8 +120,11 @@ describe.skipIf(process.platform !== "linux")("identidade do cliente Linux ao re
     const resources = path.join(root, "app", "resources");
     fs.mkdirSync(resources, { recursive: true });
     const executable = path.join(root, "app", "cliente-renomeado");
-    fs.copyFileSync("/bin/sleep", executable);
-    const client = spawn(executable, ["30"]);
+    // O /bin/sleep do Ubuntu 26.04 é o coreutils em Rust, que escolhe o programa pelo nome do
+    // executável: a cópia com outro nome sai na hora com "unknown program". O bash copiado
+    // esperando no read fica vivo em qualquer distro, como nos casos de app.asar abaixo.
+    fs.copyFileSync("/bin/bash", executable);
+    const client = spawn(executable, ["-c", "read -r _"], { stdio: ["pipe", "ignore", "ignore"] });
     const unrelated = spawn("/bin/sleep", ["30"]);
     children.push(client, unrelated);
     await Promise.all([client, unrelated].map(child => new Promise<void>(resolve => child.once("spawn", resolve))));
