@@ -26,6 +26,7 @@ Você não precisa usar todas as opções. Escolha uma delas:
 | Variante | É para você se... | O que fazer |
 |---|---|---|
 | **[GUI](#-versão-200-interface-gráfica-com-wireguard-por-aplicativo)** | quer ativar e desativar com poucos cliques, sem terminal | baixe o aplicativo para Windows ou Linux |
+| **[Plugin Sunbird (Discord Phoenix)](#plugin-sunbird-para-discord-phoenix)** | usa o **Discord Phoenix** oficial com **Sunbird** (Windows e Linux) | 1 comando no PowerShell ou terminal |
 | **[Standalone](#modo-standalone-só-o-discord-sem-equicord-e-sem-vencord)** | usa o Discord puro e não quer instalar Equicord/Vencord | temporariamente indisponível na 2.0.0 |
 | **[Plugin](#instalação-do-plugin-recomendado-para-equicord-vencord-e-vesktop)** | já usa Equicord, Vencord ou Vesktop; inclui túnel automático para lives no Windows | instalador em beta, para Windows e Linux |
 
@@ -148,6 +149,7 @@ paralelos e Flatpak; Equicord/Vencord é preservado e não impede o túnel por n
 
 **Quero instalar agora**
 - [**GUI (Windows e Linux)**](#escolha-sua-variante) — 1 clique para ativar/desativar, sem terminal
+- [**Plugin Sunbird (Discord Phoenix)**](#plugin-sunbird-para-discord-phoenix) — instalação em 1 comando para o Discord Phoenix oficial (Windows e Linux)
 - [**Standalone**](#modo-standalone-só-o-discord-sem-equicord-e-sem-vencord) — Discord puro, sem Equicord/Vencord
 - [**Plugin**](#instalação-do-plugin-recomendado-para-equicord-vencord-e-vesktop) — para Equicord, Vencord e Vesktop
 - [Interface Gráfica 2.0.0](#-versão-200-interface-gráfica-com-wireguard-por-aplicativo) — detalhes da GUI
@@ -174,6 +176,40 @@ paralelos e Flatpak; Equicord/Vencord é preservado e não impede o túnel por n
 
 **Projeto**
 - [Estrutura](#estrutura) · [Licença](#licença) · [Autor](#autor) · [Agradecimentos](#agradecimentos)
+
+---
+
+## Plugin Sunbird (para Discord Phoenix)
+
+> O plugin **GoLiveBypass Sunbird** funciona direto no cliente nativo **Discord Phoenix** via [Sunbird](https://sunbird.tools) (Windows x64 e Linux x64), sem Equicord/Vencord e sem modificar arquivos do Discord.
+
+Ele embute seu próprio motor WireGuard/WireSock isolado por aplicativo, traz **janelas nativas** (GTK3 + Cairo no Linux e WinForms no Windows) para login Proton, seleção manual com bandeira/ping/carga e acompanhamento ao vivo da triagem de velocidade, troca automaticamente rotas bloqueadas pelo Cloudflare (`403/40333`) e possui auto-update com verificação SHA-256 e canais **Estável** / **Beta**.
+
+### Como instalar em 1 comando
+
+Os instaladores abaixo baixam a última release do Sunbird publicada no GitHub com conferência **SHA-256**, pré-instalam a biblioteca nativa (`.dll`/`.so`) e o helper `proton-confgen`, e configuram o Sunbird automaticamente.
+
+**Windows** (PowerShell, sem precisar de Administrador):
+
+```powershell
+irm https://raw.githubusercontent.com/bezumiya/GoLiveBypass/main/installer/install-sunbird.ps1 -OutFile $env:TEMP\glb-sunbird.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\glb-sunbird.ps1"
+```
+
+*(Se o **WireSock** não estiver instalado no Windows, o próprio instalador oferece instalar via `winget`.)*
+
+**Linux** (qualquer terminal):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bezumiya/GoLiveBypass/main/installer/install-sunbird.sh -o /tmp/glb-sunbird.sh && sh /tmp/glb-sunbird.sh && rm -f /tmp/glb-sunbird.sh
+```
+
+### Ao abrir o Discord Phoenix
+
+1. Se aparecer o pedido de permissão **`Native code`**, clique em **Aceitar** (ou **Reload**).
+2. Faça login na **Proton VPN** na janela nativa que abrir (conta gratuita ou paga).
+3. Inicie ou assista uma live normalmente — o túnel ativa sozinho (**AST**), ou controle pelo botão na conta e por `/golive`.
+
+Guia completo e lista de comandos (`/golive on`, `/golive off`, `/golive routes`, `/golive update`, `/golive report`): [`goLiveBypass-sunbird/COMO-INSTALAR.md`](goLiveBypass-sunbird/COMO-INSTALAR.md).
 
 ---
 
