@@ -345,11 +345,12 @@ $result.names=@(Get-Names $root)`);
 
     // Aqui o usuário controla só a pasta de cima, e o que ele cria nela herda de OWNER RIGHTS a
     // troca das regras, mas não a do dono. Pôr o dono depois de criar é negado, e o teste falha
-    // se o script fizer isso. Mas o dono aqui é o próprio usuário, que já é o dono padrão do que
-    // ele cria, e uma criação sem o dono passaria igual. Pôr só as regras depois de criar também
-    // daria certo, porque criar já com elas pede a mesma troca das regras. Essas duas partes
-    // ficam com o teste do texto fixo. Cada objeto de regras é usado uma vez, porque o .NET só
-    // grava o que mudou desde a última gravação.
+    // se o script fizer isso. Sem elevação, o dono aqui é o próprio usuário, que já é o dono
+    // padrão do que ele cria, e uma criação sem o dono passaria igual. Elevado, como no runner do
+    // CI, o dono padrão é o grupo Administradores, e o teste pega também a falta do dono. Pôr só
+    // as regras depois de criar também daria certo, porque criar já com elas pede a mesma troca
+    // das regras. Essas duas partes ficam com o teste do texto fixo. Cada objeto de regras é
+    // usado uma vez, porque o .NET só grava o que mudou desde a última gravação.
     it("cria a pasta e o perfil já com o dono, mesmo onde não dá para pô-lo depois de criar", () => {
         const result = scenario(`$ownerRights=[Security.Principal.SecurityIdentifier]::new('S-1-3-4')
 $parent=[Security.AccessControl.DirectorySecurity]::new()
@@ -439,7 +440,12 @@ $result.names=@(Get-Names $root)`);
     }, 60_000);
 
     it("recria a pasta com as permissões herdadas mesmo com o dono aceito, e o nome antigo fica com o que ela tinha", () => {
+        // Num processo elevado, o Windows põe o grupo Administradores como dono do que ele cria, e
+        // não o usuário. O dono vai explícito para a pasta ter o dono aceito também no runner do CI.
         const result = scenario(`$null=[IO.Directory]::CreateDirectory($dir)
+$owned=[IO.DirectoryInfo]::new($dir).GetAccessControl()
+$owned.SetOwner($me)
+[IO.Directory]::SetAccessControl($dir,$owned)
 [IO.File]::WriteAllText((Join-Path $dir 'wiresock-discord.conf'),'antigo')
 $result.before=Get-State $dir
 Initialize-ServiceFolder $dir $me @($me.Value)
@@ -475,8 +481,14 @@ $result.names=@(Get-Names $root)`);
     }, 60_000);
 
     it("recria a pasta de um dono que não é aceito e não mexe no que ela tinha, no nome antigo", () => {
+        // O perfil antigo também ganha o dono explícito. Elevado, o arquivo ficaria com o grupo
+        // Administradores, e a pasta já seria recusada pelo perfil, antes da troca dos donos aceitos.
         const result = scenario(`Initialize-ServiceFolder $dir $me @($me.Value)
-[IO.File]::WriteAllText((Join-Path $dir 'wiresock-discord.conf'),'antigo')
+$conf=Join-Path $dir 'wiresock-discord.conf'
+[IO.File]::WriteAllText($conf,'antigo')
+$owned=[IO.FileInfo]::new($conf).GetAccessControl()
+$owned.SetOwner($me)
+[IO.File]::SetAccessControl($conf,$owned)
 $result.before=Test-ServiceFolder $dir @($me.Value) $true
 Initialize-ServiceFolder $dir $me @('S-1-5-18','S-1-5-32-544')
 $result.state=Get-State $dir
