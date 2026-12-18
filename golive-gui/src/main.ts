@@ -1318,6 +1318,7 @@ function protonLoginMessage(res: { code?: string; message?: string; error?: stri
   if (res.message) return res.message;
   switch (res.code) {
     case 'INVALID_CREDENTIALS': return 'Usuário ou senha incorretos. Confira os dados e tente novamente.';
+    case 'INVALID_SESSION': return 'A sessão Proton salva foi corrompida ou expirou. Faça login novamente na sua conta ProtonVPN.';
     case 'TWO_FACTOR_REQUIRED': return 'Esta conta exige autenticação em duas etapas. Digite o código do aplicativo autenticador.';
     case 'TWO_FACTOR_INVALID': return 'O código 2FA está incorreto ou expirou. Gere um novo código e tente novamente.';
     case 'CAPTCHA_REQUIRED': return 'O Proton solicitou uma verificação de segurança, mas não forneceu um desafio válido.';

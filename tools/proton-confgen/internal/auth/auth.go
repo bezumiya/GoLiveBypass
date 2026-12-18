@@ -360,6 +360,13 @@ func (c *Client) tryExistingSessionWithGeneration(ctx context.Context, generatio
 	}
 	savedSession, timeUntilExpiry, err := c.sessionStore.LoadContext(ctx, c.config.Username)
 	if err != nil {
+		if IsCorruptSessionError(err) && c.config.Password != "" {
+			fmt.Printf("Warning: Removing corrupted saved session before fresh authentication: %v\n", err)
+			if deleteErr := c.deleteSessionIfCurrent(ctx, generation, nil); deleteErr != nil {
+				return nil, fmt.Errorf("failed to remove corrupted saved session: %w", deleteErr)
+			}
+			return nil, nil
+		}
 		fmt.Printf("Warning: Failed to load saved session: %v\n", err)
 		return nil, err
 	}

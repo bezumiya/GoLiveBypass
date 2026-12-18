@@ -122,6 +122,13 @@ describe("ProtonVPN Integration & Sidecar", () => {
     expect(missing.code).toBe("MISSING_EXECUTABLE");
     expect(missing.retryable).toBe(true);
     expect(missing.message).not.toContain("Reinstale o GoLiveBypass");
+    const blocked = classifyProtonError("spawn UNKNOWN");
+    expect(blocked.code).toBe("MISSING_EXECUTABLE");
+    expect(blocked.retryable).toBe(true);
+    expect(blocked.message).toContain("antivírus");
+    const corrupt = classifyProtonError("authentication failed: failed to read session file: failed to unmarshal session: invalid character '\\x00' looking for beginning of value");
+    expect(corrupt).toMatchObject({ code: "INVALID_SESSION", retryable: false });
+    expect(corrupt.message).toContain("corrompida");
     const persistence = classifyProtonError("failed to migrate session file: failed to commit session file: access denied");
     expect(persistence).toMatchObject({ code: "SESSION_PERSISTENCE", retryable: true });
     expect(persistence.message).toContain("senha não foi verificada");

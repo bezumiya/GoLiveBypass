@@ -50,6 +50,26 @@ const encryptedSessionHeader = "GoLiveBypass-DPAPI-Session-v1\n"
 const maxSessionFileBytes int64 = 1 << 20
 const maxRefreshResponseBytes int64 = 1 << 20
 
+// CorruptSessionError indicates an on-disk session cache is a regular file
+// whose payload could not be parsed (e.g., null-filled or truncated after a crash).
+type CorruptSessionError struct {
+	Err error
+}
+
+func (e *CorruptSessionError) Error() string {
+	return fmt.Sprintf("failed to unmarshal session: %v", e.Err)
+}
+
+func (e *CorruptSessionError) Unwrap() error {
+	return e.Err
+}
+
+// IsCorruptSessionError reports whether err represents a corrupted local session file.
+func IsCorruptSessionError(err error) bool {
+	var corruptErr *CorruptSessionError
+	return errors.As(err, &corruptErr)
+}
+
 // sealSessionPayload protects the on-disk representation when the helper is
 // running inside the Windows plugin. Other platforms keep the historical
 // owner-only file format because their standalone clients do not have a
@@ -220,6 +240,9 @@ func (s *SessionStore) writeAtomic(data []byte) error {
 	if err = tmp.Chmod(constants.SessionFileMode); err == nil {
 		_, err = tmp.Write(data)
 	}
+	if err == nil {
+		err = tmp.Sync()
+	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
@@ -319,7 +342,7 @@ func (s *SessionStore) UsernameContext(ctx context.Context) (string, error) {
 		var saved SavedSession
 		if err := json.Unmarshal(data, &saved); err != nil {
 			clear(data)
-			return fmt.Errorf("failed to unmarshal session: %w", err)
+			return &CorruptSessionError{Err: err}
 		}
 		clear(data)
 		if strings.TrimSpace(saved.Username) == "" || !sessionHasCredentials(saved.Session) {
@@ -355,7 +378,7 @@ func (s *SessionStore) LoadContext(ctx context.Context, username string) (*api.S
 		err = json.Unmarshal(data, &savedSession)
 		clear(data)
 		if err != nil {
-			return fmt.Errorf("failed to unmarshal session: %w", err)
+			return &CorruptSessionError{Err: err}
 		}
 
 		// Proton usernames are account identifiers rather than case-sensitive
@@ -475,7 +498,7 @@ func (s *SessionStore) DeleteIfMatchesContext(ctx context.Context, expected *api
 		err = json.Unmarshal(data, &saved)
 		clear(data)
 		if err != nil {
-			return fmt.Errorf("failed to unmarshal session: %w", err)
+			return &CorruptSessionError{Err: err}
 		}
 		if !sameSession(expected, saved.Session) {
 			return nil

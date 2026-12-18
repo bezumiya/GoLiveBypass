@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -385,5 +386,61 @@ func TestLogoutCancelsGenerationBeforeRemovingCache(t *testing.T) {
 	}
 	if err := client.saveSessionIfCurrent(ctx, generation, auditSession("synthetic-after-logout", "synthetic-refresh", 3600)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("stale save after Logout() error = %v; want context.Canceled", err)
+	}
+}
+
+func TestCorruptedSessionFileAllowsFreshPasswordAuthentication(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "proton-session.json")
+	if err := os.WriteFile(file, make([]byte, 128), 0o600); err != nil {
+		t.Fatalf("WriteFile(nulls) error = %v", err)
+	}
+
+	store := NewSessionStore(file)
+	if _, _, err := store.Load("synthetic-user"); !IsCorruptSessionError(err) {
+		t.Fatalf("Load(corrupt) error = %T %v; want CorruptSessionError", err, err)
+	}
+	if _, err := store.Username(); !IsCorruptSessionError(err) {
+		t.Fatalf("Username(corrupt) error = %T %v; want CorruptSessionError", err, err)
+	}
+
+	// Without password, loading fails clearly as CorruptSessionError.
+	noPassClient := NewClient(&config.Config{
+		Username:    "synthetic-user",
+		SessionFile: file,
+	})
+	if _, err := noPassClient.tryExistingSession(); !IsCorruptSessionError(err) {
+		t.Fatalf("tryExistingSession(no password) error = %T %v; want CorruptSessionError", err, err)
+	}
+	if _, statErr := os.Stat(file); statErr != nil {
+		t.Fatalf("corrupt cache was removed without password auth: %v", statErr)
+	}
+
+	// With password (e.g. -login-only), a corrupted cache must not block fresh auth.
+	var reachedAuthInfo atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reachedAuthInfo.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = fmt.Fprint(w, `{"Code":8002,"Error":"Incorrect login credentials"}`)
+	}))
+	defer server.Close()
+
+	passClient := NewClient(&config.Config{
+		APIURL:      server.URL,
+		Username:    "synthetic-user",
+		Password:    "synthetic-password",
+		SessionFile: file,
+		LoginOnly:   true,
+	})
+	_, err := passClient.AuthenticateContext(context.Background())
+	if !reachedAuthInfo.Load() {
+		t.Fatalf("AuthenticateContext() did not fall back to fresh auth; err = %v", err)
+	}
+	if IsCorruptSessionError(err) {
+		t.Fatalf("AuthenticateContext() returned CorruptSessionError instead of fresh auth error: %v", err)
+	}
+	if _, statErr := os.Stat(file); !os.IsNotExist(statErr) {
+		t.Fatalf("corrupt cache still exists after fresh auth fallback; stat = %v", statErr)
 	}
 }

@@ -80,6 +80,11 @@ func jsonErrorResponse(err error) map[string]any {
 		response["retryable"] = false
 		return response
 	}
+	if auth.IsCorruptSessionError(err) {
+		response["code"] = "INVALID_SESSION"
+		response["retryable"] = false
+		return response
+	}
 	if auth.IsSessionPersistenceError(err) {
 		response["code"] = "SESSION_PERSISTENCE"
 		response["retryable"] = true
@@ -113,6 +118,8 @@ func sessionCheckResponse(session *api.Session, err error, username string, time
 	errorMessage := "Sessão expirada ou não encontrada"
 	if appVersion {
 		errorMessage = "A Proton não aceita mais esta versão do GoLiveBypass"
+	} else if auth.IsCorruptSessionError(err) {
+		errorMessage = "Sessão Proton salva está corrompida; faça login novamente"
 	} else if auth.IsTemporarySessionError(err) {
 		errorMessage = "Não foi possível verificar a sessão Proton temporariamente"
 	}
