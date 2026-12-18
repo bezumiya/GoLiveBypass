@@ -6,6 +6,12 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.23-beta-3] - 2026-12-17
+
+Beta construída sobre a `main` consolidando os PRs #516, #521, #526 e #527: recuperação automática de sessão Proton corrompida durante o login, mensagem acionável para bloqueio do executável Proton por antivírus/Downloads/Temp, suporte nativo ao **RustCord** e **Discord Phoenix** com seletor determinístico de cliente Discord, e melhorias nos relatos e na suíte de CI.
+
+**Verificado:** `tsc --noEmit`, `typecheck:electron`, `check-bypass`, `npm run compile`, suíte completa `golive-gui` no Linux (117 arquivos / 1687 testes passando, 52 `runIf(win32)` pulados no Linux), `go vet ./...` e `go test -count=1 ./... -race`, `bash -n standalone/golivebypass-standalone.sh`, regressão do archive do plugin (`tests/test-plugin-update-archive.mjs`) e os 7 checks de CI do PR #527 (incluindo testes do AST no PowerShell no Windows). **Não verificado:** execução manual em uma sessão interativa do Windows com bloqueio real de antivírus ou troca entre RustCord/Discord no binário empacotado.
+
 ### Corrigido
 
 - **Sessão Proton corrompida não trava mais novos logins (#522).** Quando `proton-session.json` ficava corrompido (por exemplo, preenchido com bytes nulos após queda de energia), o `proton-confgen` falhava ao ler o cache mesmo em um login novo com senha (`-login-only`), impedindo conectar qualquer conta. O `SessionStore` agora faz `Sync()` antes do `Close()` na escrita atômica, classifica erros de desserialização em `CorruptSessionError` (`INVALID_SESSION`) e remove o arquivo regular corrompido antes de autenticar com senha (mantendo a recusa a symlinks).
