@@ -162,6 +162,10 @@ const FLAVOUR_ELECTRON_REQUIREMENTS: Partial<Record<WindowsDiscoveryFlavour, fal
   DiscordPhoenix: false,
 };
 
+// Pasta de versao dentro da raiz do Discord: app-<versao> (Electron) ou phoenix-<versao> (Phoenix
+// oficial, que usa o mesmo Discord.exe e nao tem resources/).
+const VERSION_FOLDER = /^(?:app-|phoenix-\d)/i;
+
 const FLAVOUR_ROOT_FOLDERS: Partial<Record<WindowsDiscoveryFlavour, readonly string[]>> = {
   DiscordPhoenix: ["DiscordPhoenix", "discord-phoenix", "Phoenix"],
 };
@@ -773,14 +777,14 @@ export function validateWindowsProcessExecutable(
   // que o status precisa distinguir "dentro do tunel" de "fora".
   if (FLAVOUR_ELECTRON_REQUIREMENTS[flavour] === false) return normalized;
   const parent = path.win32.basename(path.win32.dirname(normalized));
-  if (/^app-/i.test(parent)) return normalized;
+  if (VERSION_FOLDER.test(parent)) return normalized;
   return fsSeam.exists(path.win32.join(path.win32.dirname(normalized), "resources")) ? normalized : null;
 }
 
-/** Update.exe (Squirrel) da instalacao: na raiz, acima de app-<versao>, ou ao lado do iniciador. */
+/** Update.exe (Squirrel) da instalacao: na raiz, acima da pasta de versao, ou ao lado do iniciador. */
 export function windowsSquirrelUpdaterPath(exePath: string): string {
   const dir = path.win32.dirname(exePath);
-  const raiz = /^app-/i.test(path.win32.basename(dir)) ? path.win32.dirname(dir) : dir;
+  const raiz = VERSION_FOLDER.test(path.win32.basename(dir)) ? path.win32.dirname(dir) : dir;
   return path.win32.join(raiz, "Update.exe");
 }
 
