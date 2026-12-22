@@ -71,6 +71,7 @@ import {
     hostEnvironmentFromFlatpak,
     isFlatpak as isLinuxFlatpak,
     isProcessInNamespace,
+    isProcessNoNewPrivs,
     isValidLinuxName,
     linuxAuthorizationGuidance,
     linuxEnvironmentSnapshot,
@@ -739,6 +740,12 @@ async function requestRelaunch(namespace: string | null): Promise<boolean> {
                     temporaryHostLauncher = await installFlatpakNetnsLauncher(flatpakSpawn, pkexec, launcher, uid);
                     command = flatpakSpawn;
                     spawnArgs = ["--host", pkexec, temporaryHostLauncher, ...launcherArgs];
+                } else if (isProcessNoNewPrivs()) {
+                    // NoNewPrivs=1 bloqueia o setuid do pkexec; delegar ao systemd --user executa com NoNewPrivs=0.
+                    const systemdRun = findSystemBinary("systemd-run");
+                    if (!systemdRun) throw new Error("Utilitário 'systemd-run' ausente; o relaunch com pkexec sob NoNewPrivs exige systemd na sessão do usuário.");
+                    command = systemdRun;
+                    spawnArgs = ["--user", "--collect", "--quiet", "--wait", "--pipe", "--", pkexec, launcher, ...launcherArgs];
                 } else {
                     command = pkexec;
                     spawnArgs = [launcher, ...launcherArgs];
