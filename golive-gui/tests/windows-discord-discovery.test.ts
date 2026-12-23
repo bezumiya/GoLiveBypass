@@ -32,6 +32,7 @@ import {
   type WindowsDiscoverySnapshot,
   type WindowsDiscoverySnapshotCollectors,
 } from "../electron/windows-discord-discovery";
+import { selectLaunchInstalls } from "../electron/discord-client-selection";
 import type { WindowsDiscordInstall } from "../electron/windows-discord-install";
 
 function winKey(value: string): string {
@@ -663,6 +664,37 @@ describe("discovery Windows puro", () => {
     expect(candidates[0]).toMatchObject({ flavour: "DiscordPhoenix", source: "process", exePath: exe });
   });
 
+  it("aceita o Discord Phoenix oficial em phoenix-<versao>, sem pasta resources", () => {
+    const exe = "D:\\MyDiscord\\phoenix-2.0.101989\\Discord.exe";
+    const fs = fakeFs([exe]);
+    expect(validateWindowsProcessExecutable(exe, "Discord", fs)).toBe(exe);
+    const candidates = handleProcessRows([{ name: "Discord.exe", pid: 99, path: exe }], fs);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ flavour: "Discord", source: "process", exePath: exe });
+    // Pasta que so comeca com o nome continua exigindo resources.
+    const outra = "D:\\phoenix-backup\\Discord.exe";
+    expect(validateWindowsProcessExecutable(outra, "Discord", fakeFs([outra]))).toBeNull();
+  });
+
+  it("com o iniciador na raiz e o Phoenix aberto, abre um cliente so, pelo iniciador", () => {
+    const local = "C:\\Users\\a\\AppData\\Local";
+    const launcher = `${local}\\Discord\\Discord.exe`;
+    const phoenix = `${local}\\Discord\\phoenix-2.0.101989\\Discord.exe`;
+    const fs = fakeFs([launcher, phoenix]);
+    const deps = registryDeps(fs, [{
+      appDir: path.win32.dirname(launcher),
+      resources: `${local}\\Discord\\resources`,
+      exePath: launcher,
+    }]);
+    const installs = mergeWindowsDiscoveryCandidates([
+      ...handleRootPaths([local], deps),
+      ...handleProcessRows([{ name: "Discord.exe", pid: 99, path: phoenix }], fs),
+    ]);
+    expect(installs.map((install) => install.exePath)).toEqual([launcher, phoenix]);
+    expect(selectLaunchInstalls(installs, "auto", ["Discord"]).map((install) => install.exePath)).toEqual([launcher]);
+    expect(selectLaunchInstalls(installs, "Discord").map((install) => install.exePath)).toEqual([launcher]);
+  });
+
   it("rejeita args sem aspas mesmo quando o último argumento termina em .exe", () => {
     const command = "C:\\Discord\\Update.exe --processStart Discord.exe";
     expect(parseWindowsDiscoveryCommand(command)).toEqual({
@@ -928,5 +960,6 @@ describe("windowsSquirrelUpdaterPath", () => {
     // Local\Update.exe nao e do Discord.
     expect(windowsSquirrelUpdaterPath(`${raiz}\\Discord.exe`)).toBe(`${raiz}\\Update.exe`);
     expect(windowsSquirrelUpdaterPath(`${raiz}\\APP-1.0.1\\Discord.exe`)).toBe(`${raiz}\\Update.exe`);
+    expect(windowsSquirrelUpdaterPath(`${raiz}\\phoenix-2.0.101989\\Discord.exe`)).toBe(`${raiz}\\Update.exe`);
   });
 });
