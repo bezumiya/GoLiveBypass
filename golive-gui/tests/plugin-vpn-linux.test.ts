@@ -11,9 +11,11 @@ import {
   failedPrivilegedStep,
   formatLinuxWireGuardModuleIssue,
   identifyLinuxDistroFamily,
+  isProcessNoNewPrivs,
   kernelModulesInstallCommand,
   linuxAddressPlan,
   linuxAuthorizationGuidance,
+  linuxDependencyIssues,
   linuxKernelHasIPv6,
   linuxDependencyStatus,
   linuxWireGuardModuleCheckCommand,
@@ -22,6 +24,8 @@ import {
   pkexecMissingIssue,
   polkitInstallCommand,
   resetLinuxWireGuardModuleCache,
+  resolveCommandInvocation,
+  resolveTerminalAuthorizationSpec,
   waitForFile,
 } from "../../goLiveBypass/vpn-linux";
 
@@ -337,6 +341,108 @@ printf 'fopen: Permission denied\\n' >&2; exit 1
       expect(fail.stderr).not.toContain("SUPERSECRET");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detecta NoNewPrivs pelo /proc/self/status", () => {
+    if (process.platform !== "linux") return;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "golive-nnp-"));
+    try {
+      const ativo = path.join(root, "status-1");
+      const inativo = path.join(root, "status-0");
+      fs.writeFileSync(ativo, "Name:\tvesktop\nNoNewPrivs:\t1\nSeccomp:\t0\n");
+      fs.writeFileSync(inativo, "Name:\tvesktop\nNoNewPrivs:\t0\nSeccomp:\t0\n");
+      expect(isProcessNoNewPrivs(ativo)).toBe(true);
+      expect(isProcessNoNewPrivs(inativo)).toBe(false);
+      expect(isProcessNoNewPrivs(path.join(root, "ausente"))).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("encaminha pkexec via systemd-run --user quando NoNewPrivs=1 está ativo", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "golive-nnp-bin-"));
+    const mkBin = (dir: string, name: string) => {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      return file;
+    };
+    try {
+      const pkexec = mkBin(root, "pkexec");
+      const systemdRun = mkBin(root, "systemd-run");
+      const flatpakSpawn = mkBin(root, "flatpak-spawn");
+      const xterm = mkBin(root, "xterm");
+      const env = { PATH: root };
+
+      // Elevado com NoNewPrivs=1 fora do namespace usa systemd-run --user.
+      expect(resolveCommandInvocation("/bin/sh", ["-c", "true"], {
+        elevated: true, inNamespace: false, isFlatpakEnv: false, env, noNewPrivs: true,
+      })).toEqual({
+        file: systemdRun,
+        args: ["--user", "--collect", "--quiet", "--wait", "--pipe", "--", pkexec, "/bin/sh", "-c", "true"],
+      });
+
+      // Sem NoNewPrivs e fora do namespace chama pkexec direto.
+      expect(resolveCommandInvocation("/bin/sh", ["-c", "true"], {
+        elevated: true, inNamespace: false, isFlatpakEnv: false, env, noNewPrivs: false,
+      })).toEqual({
+        file: pkexec,
+        args: ["/bin/sh", "-c", "true"],
+      });
+
+      // Não elevado com NoNewPrivs=1 não passa pelo systemd-run.
+      expect(resolveCommandInvocation("/usr/sbin/ip", ["link"], {
+        elevated: false, inNamespace: false, isFlatpakEnv: false, env, noNewPrivs: true,
+      })).toEqual({
+        file: "/usr/sbin/ip",
+        args: ["link"],
+      });
+
+      // No Flatpak continua usando flatpak-spawn --host.
+      expect(resolveCommandInvocation("/bin/sh", ["-c", "true"], {
+        elevated: true, inNamespace: false, isFlatpakEnv: true, env: { ...env, FLATPAK_ID: "dev.vencord.Vesktop" }, noNewPrivs: true,
+      })).toEqual({
+        file: flatpakSpawn,
+        args: ["--host", pkexec, "/bin/sh", "-c", "true"],
+      });
+
+      // Fallback de terminal também passa pelo systemd-run --user quando NoNewPrivs=1.
+      const termSpec = resolveTerminalAuthorizationSpec(pkexec, "/usr/bin/true", env, [], true);
+      expect(termSpec?.file).toBe(systemdRun);
+      expect(termSpec?.args.slice(0, 7)).toEqual(["--user", "--collect", "--quiet", "--wait", "--pipe", "--", xterm]);
+
+      // Guidance reconhece o erro clássico do pkexec sob NoNewPrivs e timeout via systemd-run.
+      expect(linuxAuthorizationGuidance("pkexec must be setuid root", "/usr/bin/pkexec")).toContain("NoNewPrivs");
+      expect(linuxAuthorizationGuidance("Comando expirou após 15000ms: /usr/bin/systemd-run", "/usr/bin/systemd-run")).toContain("não foi respondido a tempo");
+
+      // Relaunch nativo em native.ts delega pkexec ao systemd-run --user sob NoNewPrivs.
+      const native = fs.readFileSync(path.resolve(process.cwd(), "../goLiveBypass/native.ts"), "utf8");
+      expect(native).toContain("} else if (isProcessNoNewPrivs()) {");
+      expect(native).toContain('spawnArgs = ["--user", "--collect", "--quiet", "--wait", "--pipe", "--", pkexec, launcher, ...launcherArgs];');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("exige systemd-run nas dependências quando NoNewPrivs=1 está ativo sem systemd-run", async () => {
+    const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), "golive-nnp-empty-"));
+    try {
+      // Sem PATH customizado que contenha systemd-run, mas usando um binário ausente só se não houver no sistema;
+      // valida o contrato de erro quando resolveCommandInvocation não acha systemd-run ou via linuxDependencyIssues.
+      const env = { PATH: emptyBin };
+      const issuesNoNnp = linuxDependencyIssues(env, { noNewPrivs: false });
+      const issuesWithNnp = linuxDependencyIssues(env, { noNewPrivs: true });
+      const statusWithNnp = await linuxDependencyStatus(false, { env, noNewPrivs: true });
+      if (!statusWithNnp.hasSystemdRun) {
+        expect(issuesNoNnp.some(i => i.includes("systemd-run"))).toBe(false);
+        expect(issuesWithNnp.some(i => i.includes("systemd-run"))).toBe(true);
+        expect(statusWithNnp.missing).toContain("systemd-run");
+      } else {
+        // Quando /usr/bin/systemd-run existe no host, findSystemBinary o encontra pelos caminhos padrão.
+        expect(statusWithNnp.hasSystemdRun).toBe(true);
+      }
+    } finally {
+      fs.rmSync(emptyBin, { recursive: true, force: true });
     }
   });
 });

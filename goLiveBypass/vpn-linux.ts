@@ -26,10 +26,13 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 // Explica falhas de elevação que o usuário pode resolver, em vez de devolver o texto cru do
 // pkexec ("Error executing command as another user: Request dismissed", que não diz nada).
 export function linuxAuthorizationGuidance(detail: string, filePath = ""): string | null {
+    if (/pkexec must be setuid root|no_new_privs|NoNewPrivs/i.test(detail)) {
+        return "O processo atual está com NoNewPrivs ativo (restrição do kernel/Electron que impede o setuid do pkexec). Garanta que 'systemd-run --user' está disponível na sessão do usuário e tente de novo.";
+    }
     if (/Request dismissed|No authentication agent|no agent|not authorized|dismissed|authentication agent/i.test(detail)) {
         return "O polkit não conseguiu pedir autorização (diálogo recusado ou sem agente de autenticação). Instale ou inicie um agente do polkit (polkit-gnome, lxqt-policykit, kde-polkit ou o do seu ambiente) e tente de novo.";
     }
-    if (/pkexec/i.test(filePath) && /expirou após \d+ms/i.test(detail)) {
+    if (/(?:pkexec|systemd-run)/i.test(filePath) && /expirou após \d+ms/i.test(detail)) {
         return "O pedido de autorização não foi respondido a tempo. Responda o diálogo do polkit (ou configure um agente de autenticação) e tente de novo.";
     }
     return null;
@@ -846,15 +849,24 @@ export function isProcessInNamespace(namespace?: string, env: NodeJS.ProcessEnv 
     }
 }
 
+export function isProcessNoNewPrivs(statusPath = "/proc/self/status"): boolean {
+    if (!isLinux()) return false;
+    try {
+        return /^NoNewPrivs:\s*1$/m.test(fs.readFileSync(statusPath, "utf8"));
+    } catch {
+        return false;
+    }
+}
+
 interface CommandSpec {
     file: string;
     args: string[];
 }
 
-function resolveCommandInvocation(
+export function resolveCommandInvocation(
     binaryPath: string,
     args: string[],
-    options: { elevated: boolean; inNamespace: boolean; isFlatpakEnv: boolean; env?: NodeJS.ProcessEnv }
+    options: { elevated: boolean; inNamespace: boolean; isFlatpakEnv: boolean; env?: NodeJS.ProcessEnv; noNewPrivs?: boolean }
 ): CommandSpec {
     const env = options.env || process.env;
     let cmdFile = binaryPath;
@@ -869,6 +881,7 @@ function resolveCommandInvocation(
         cmdFile = pkexec;
     }
 
+    const noNewPrivs = options.noNewPrivs ?? isProcessNoNewPrivs();
     if (options.isFlatpakEnv) {
         const flatpakSpawn = findSystemBinary("flatpak-spawn", env);
         if (!flatpakSpawn) {
@@ -879,14 +892,17 @@ function resolveCommandInvocation(
         }
         cmdArgs = ["--host", cmdFile, ...cmdArgs];
         cmdFile = flatpakSpawn;
-    } else if (options.inNamespace) {
+    } else if (options.inNamespace || (options.elevated && noNewPrivs)) {
+        // NoNewPrivs=1 bloqueia o setuid do pkexec; delegar ao systemd --user executa com NoNewPrivs=0.
         const systemdRun = findSystemBinary("systemd-run", env);
         if (!systemdRun) {
             throw new Error(
-                "Utilitário 'systemd-run' não encontrado para ponte de comunicação com o host a partir do namespace de rede."
+                options.inNamespace
+                    ? "Utilitário 'systemd-run' não encontrado para ponte de comunicação com o host a partir do namespace de rede."
+                    : "Utilitário 'systemd-run' não encontrado para executar 'pkexec' a partir de um processo com NoNewPrivs."
             );
         }
-        cmdArgs = ["--user", "--wait", "--pipe", cmdFile, ...cmdArgs];
+        cmdArgs = ["--user", "--collect", "--quiet", "--wait", "--pipe", "--", cmdFile, ...cmdArgs];
         cmdFile = systemdRun;
     }
 
@@ -1184,11 +1200,12 @@ function shouldUseTerminalAuthorizationFallback(error: unknown): boolean {
 const AUTHORIZATION_TERMINAL_TITLE = "GoLiveBypass — autorização do sistema";
 const AUTHORIZATION_TERMINALS = ["alacritty", "foot", "kitty", "xterm", "gnome-terminal", "konsole"] as const;
 
-function resolveTerminalAuthorizationSpec(
+export function resolveTerminalAuthorizationSpec(
     pkexec: string,
     commandPath: string,
     env: NodeJS.ProcessEnv,
     commandArgs: string[] = [],
+    noNewPrivs = isProcessNoNewPrivs(),
 ): CommandSpec | null {
     const elevatedArgs = [pkexec, commandPath, ...commandArgs];
     for (const name of AUTHORIZATION_TERMINALS) {
@@ -1207,7 +1224,15 @@ function resolveTerminalAuthorizationSpec(
                             ? ["--wait", `--title=${AUTHORIZATION_TERMINAL_TITLE}`, "--", ...elevatedArgs]
                             : ["--wait", "--title", AUTHORIZATION_TERMINAL_TITLE, "-e", ...elevatedArgs];
 
-        if (!isFlatpak(env)) return { file: terminal, args: terminalArgs };
+        if (!isFlatpak(env)) {
+            if (noNewPrivs) {
+                const systemdRun = findSystemBinary("systemd-run", env);
+                if (systemdRun) {
+                    return { file: systemdRun, args: ["--user", "--collect", "--quiet", "--wait", "--pipe", "--", terminal, ...terminalArgs] };
+                }
+            }
+            return { file: terminal, args: terminalArgs };
+        }
         const flatpakSpawn = findSystemBinary("flatpak-spawn", env);
         if (flatpakSpawn) return { file: flatpakSpawn, args: ["--host", terminal, ...terminalArgs] };
     }
@@ -1280,7 +1305,10 @@ export async function requestLinuxAuthorization(options?: {
     }
 }
 
-export function linuxDependencyIssues(env: NodeJS.ProcessEnv = process.env): string[] {
+export function linuxDependencyIssues(
+    env: NodeJS.ProcessEnv = process.env,
+    options?: { noNewPrivs?: boolean },
+): string[] {
     if (!isLinux()) {
         return ["GoLiveBypass no Linux é suportado apenas em ambientes Linux."];
     }
@@ -1290,6 +1318,7 @@ export function linuxDependencyIssues(env: NodeJS.ProcessEnv = process.env): str
     const hasPkexec = Boolean(findSystemBinary("pkexec", env));
     const isFlat = isFlatpak(env);
     const inNs = isProcessInNamespace(undefined, env);
+    const noNewPrivs = options?.noNewPrivs ?? isProcessNoNewPrivs();
 
     if (!hasIp) {
         issues.push("Utilitário 'ip' (iproute2) não encontrado. Instale o pacote iproute2 no sistema.");
@@ -1309,10 +1338,14 @@ export function linuxDependencyIssues(env: NodeJS.ProcessEnv = process.env): str
         if (!hasFlatpakSpawn) {
             issues.push("Ponte Flatpak ('flatpak-spawn') não encontrada. Verifique se o Discord possui permissão de host.");
         }
-    } else if (inNs) {
+    } else if (inNs || noNewPrivs) {
         const hasSystemdRun = Boolean(findSystemBinary("systemd-run", env));
         if (!hasSystemdRun) {
-            issues.push("Utilitário 'systemd-run' não encontrado para ponte de comunicação com o host a partir do namespace.");
+            issues.push(
+                inNs
+                    ? "Utilitário 'systemd-run' não encontrado para ponte de comunicação com o host a partir do namespace."
+                    : "Utilitário 'systemd-run' não encontrado para executar 'pkexec' com NoNewPrivs ativo."
+            );
         }
     }
     return issues;
@@ -1322,12 +1355,13 @@ export const linuxDependenciesSync = linuxDependencyIssues;
 
 export async function linuxDependencyStatus(
     prompt = false,
-    options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }
+    options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; noNewPrivs?: boolean }
 ): Promise<LinuxDependencyStatus> {
     const env = options?.env || process.env;
     const isLinuxEnv = isLinux();
     const isFlat = isFlatpak(env);
     const inNs = isProcessInNamespace(undefined, env);
+    const noNewPrivs = options?.noNewPrivs ?? isProcessNoNewPrivs();
 
     const ipPath = findSystemBinary("ip", env);
     const wgPath = findSystemBinary("wg", env);
@@ -1347,14 +1381,14 @@ export async function linuxDependencyStatus(
     const hasFlatpakSpawn = Boolean(flatpakSpawnPath);
     const hasSystemdRun = Boolean(systemdRunPath);
 
-    const issues = linuxDependencyIssues(env);
+    const issues = linuxDependencyIssues(env, { noNewPrivs });
     const missing: string[] = [];
     if (!hasIp) missing.push("ip");
     if (!hasWg) missing.push("wg");
     if (moduleIssue) missing.push("wireguard-kernel-module");
     if (!hasPkexec) missing.push("pkexec");
     if (isFlat && !hasFlatpakSpawn) missing.push("flatpak-spawn");
-    if (!isFlat && inNs && !hasSystemdRun) missing.push("systemd-run");
+    if (!isFlat && (inNs || noNewPrivs) && !hasSystemdRun) missing.push("systemd-run");
 
     let elevationOk = hasPkexec;
     let authError: string | undefined;
