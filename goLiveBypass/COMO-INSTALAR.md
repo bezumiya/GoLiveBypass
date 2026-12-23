@@ -28,7 +28,7 @@ túnel, use a GUI (Windows e Linux), que aplica o mesmo WireGuard por aplicativo
 
 ## Linha v2
 
-A versão atual do plugin é **2.0.22**. Nesta linha, a VPN WireGuard/WireSock é
+A versão atual do plugin é **2.0.23**. Nesta linha, a VPN WireGuard/WireSock é
 iniciada e controlada pelo próprio plugin, com estado privado em
 `%LOCALAPPDATA%\\GoLiveBypass\\plugin-vpn` no Windows ou
 `$XDG_DATA_HOME/GoLiveBypass/plugin-vpn` no Linux (por padrão `~/.local/share/GoLiveBypass/plugin-vpn`).
@@ -42,7 +42,7 @@ necessária para o build empacotado.
 
 Esta é a versão estável da linha v2. O updater consulta o canal estável e ignora
 prereleases; a linha beta continua disponível pelo opt-in de canal no plugin. A release
-usa `2.0.22`; a tag GitHub acrescenta apenas o prefixo `v`.
+usa `2.0.23`; a tag GitHub acrescenta apenas o prefixo `v`.
 
 ## Túnel automático para lives no Windows
 

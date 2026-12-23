@@ -6,6 +6,12 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.0.23] - 2026-12-23
+
+Versão estável que consolida a linha `2.0.23-beta-1` a `2.0.23-beta-3` e os PRs #516, #521, #526, #527, #528, #529, #531 e #536: suporte a RustCord e Discord Phoenix (incluindo o reconhecimento por processo do Phoenix oficial no Windows) com seletor determinístico de cliente Discord; recuperação de sessão Proton corrompida (#522) e orientação acionável quando o antivírus bloqueia o helper Proton (#501); `wg setconf` resiliente a AppArmor em modo `enforce` e abertura do Discord nativo no Fedora/openSUSE Tumbleweed sob SELinux (#533); elevação via `pkexec` no plugin Linux sob `NoNewPrivs: 1` (Vesktop 1.7.3 / Electron 45) via `systemd-run --user`; e cobertura de CI para a suíte da GUI e testes do helper Proton.
+
+**Verificado:** suíte `golive-gui` no Linux (`npm test`: 118/118 arquivos, 1706 passaram e 52 blocos exclusivos de Windows `runIf(win32)` pulados), `npx tsc --noEmit`, `npm run typecheck:electron`, `npm run check-bypass`, `npm run compile`, `node --test tests/test-plugin-update-archive.mjs` (2/2), `bash -n standalone/golivebypass-standalone.sh` e `go vet ./... && go test -race ./...` em `tools/proton-confgen/`. **Não verificado:** execução ao vivo de ativação/roteamento real em Windows empacotado (incluindo Phoenix fora da pasta padrão), macOS, Flatpak Linux e fallback de terminal sem agente Polkit.
+
 ### Corrigido
 
 - **Plugin Linux: elevação via `pkexec` funciona mesmo quando o cliente Electron roda com `NoNewPrivs: 1`.** Clientes recentes baseados em Electron/Chromium (como Vesktop 1.7.3 / Electron 45) iniciam o processo principal com `NoNewPrivs: 1`, fazendo o kernel ignorar o bit `setuid` do `/usr/bin/pkexec` e falhar imediatamente com `exit 127` (`pkexec must be setuid root`) antes de abrir o diálogo do polkit. Agora `resolveCommandInvocation`, `resolveTerminalAuthorizationSpec` (`goLiveBypass/vpn-linux.ts`) e o relaunch nativo para o namespace (`goLiveBypass/native.ts`) detectam `NoNewPrivs: 1` via `/proc/self/status` (`isProcessNoNewPrivs`) e encaminham o `pkexec` pelo `systemd-run --user --collect --quiet --wait --pipe --` (reaproveitando a mesma ponte de sessão já usada dentro do namespace), além de reportar a dependência de `systemd-run` e orientar o usuário quando `NoNewPrivs` bloqueia a elevação. Lacuna: a GUI Linux e o standalone usam `sudo`/diálogo próprio fora do processo do Discord, não afetados por este fluxo.
