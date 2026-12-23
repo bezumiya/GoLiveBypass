@@ -282,4 +282,41 @@ describe.skipIf(process.platform !== "linux")("identidade do cliente Linux ao re
     expect(lines).toContain("PATH=/run/current-system/sw/bin:/usr/bin:/bin");
     expect(lines[lines.indexOf("/run/current-system/sw/bin/env") + 1]).toBe("PATH=/run/current-system/sw/bin:/usr/bin:/bin");
   });
+
+  // Com o SELinux ativo, um serviço do systemd que começa pelo `ip` entra no domínio ifconfig_t,
+  // que não pode executar o sudo nem trocar de usuário, e o Discord nativo não nascia no Fedora.
+  it.each([
+    ["sudo", ["/usr/bin/sudo", "-u", "testuser", "--"]],
+    ["runuser", ["runuser", "-u", "testuser", "--"]],
+    ["setpriv", ["setpriv", "--reuid", "1000", "--regid", "1000", "--init-groups", "--"]],
+  ])("a unidade systemd começa pelo env, e não pelo ip, com %s (#533)", (method, switchUser) => {
+    const launcher = source.match(/^run_user_systemd_command\(\) \{[\s\S]*?^\}/m);
+    if (!launcher) throw new Error("helper ausente: run_user_systemd_command");
+    const unitCommand = (ipBinary: string) => {
+      const result = spawnSync("/bin/sh", ["-c", [
+        launcher[0],
+        'elevate() { printf "%s\\n" "$@"; }',
+        "NETNS_NAME=discord-vpn",
+        `RUN_USER_METHOD=${method}`,
+        "RUN_USER_NAME=testuser RUN_USER_UID=1000 RUN_USER_GID=1000",
+        "SUDO_BIN=/usr/bin/sudo ENV_BINARY=/run/current-system/sw/bin/env",
+        `IP_BINARY=${ipBinary}`,
+        'run_user_systemd_command "discord-vpn-123" "HOME=/home/testuser" sh Discord',
+      ].join("\n")], { encoding: "utf8" });
+      expect(result.status).toBe(0);
+      return result.stdout.trim().split("\n");
+    };
+    const expected = (path: string) => [
+      "systemd-run", "--collect", "--unit=discord-vpn-123",
+      "/usr/bin/env", `PATH=${path}`, "ip", "netns", "exec", "discord-vpn",
+      ...switchUser,
+      "/run/current-system/sw/bin/env", "HOME=/home/testuser", "sh", "Discord",
+    ];
+
+    // Esta parte roda como root: as pastas do sistema vêm antes da pasta em que o PATH do usuário
+    // achou o ip, que só é necessária no NixOS.
+    const systemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    expect(unitCommand("/run/current-system/sw/bin/ip")).toEqual(expected(`${systemPath}:/run/current-system/sw/bin`));
+    expect(unitCommand("")).toEqual(expected(systemPath));
+  });
 });
