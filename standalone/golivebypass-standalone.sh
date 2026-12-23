@@ -1770,8 +1770,15 @@ run_user_netns_command() {
 
 # systemd-run tambem inicia como root; a troca de usuario continua depois da
 # entrada no namespace e usa exatamente o mesmo metodo validado acima.
+#
+# A unidade comeca pelo `env`, e nao pelo `ip`. Com o SELinux ativo (Fedora, openSUSE),
+# um servico cujo primeiro executavel e o `ip` entra no dominio ifconfig_t, que nao pode
+# executar o sudo nem trocar de usuario, e o Discord nativo nao nascia (#533). Comecando
+# pelo `env`, o servico fica no dominio comum dos servicos, e o `ip` roda dentro dele.
+# O PATH traz primeiro as pastas do sistema, para o root nao pegar um `ip` do usuario. A
+# pasta do IP_BINARY entra por ultimo por causa do NixOS, que guarda o `ip` em outro lugar.
 run_user_systemd_command() {
-    local unit="${1:-}"
+    local unit="${1:-}" unit_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     [ "$#" -gt 0 ] || { printf '%s\n' 'Falha: unidade systemd do Discord ausente.' >&2; return 127; }
     shift
     [ "$#" -gt 0 ] || { printf '%s\n' 'Falha: executor systemd do Discord recebeu um comando vazio.' >&2; return 127; }
@@ -1779,18 +1786,21 @@ run_user_systemd_command() {
         discord-vpn-[0-9]*) ;;
         *) printf '%s\n' 'Falha: unidade systemd do Discord invalida.' >&2; return 127 ;;
     esac
+    case "${IP_BINARY:-}" in
+        /*) unit_path="$unit_path:${IP_BINARY%/*}" ;;
+    esac
 
     case "$RUN_USER_METHOD" in
         sudo)
-            elevate systemd-run --collect --unit="$unit" ip netns exec "$NETNS_NAME" "$SUDO_BIN" -u "$RUN_USER_NAME" -- "$ENV_BINARY" "$@"
+            elevate systemd-run --collect --unit="$unit" /usr/bin/env PATH="$unit_path" ip netns exec "$NETNS_NAME" "$SUDO_BIN" -u "$RUN_USER_NAME" -- "$ENV_BINARY" "$@"
             # A unidade permanece em foreground; o chamador captura sua saida:
             # sh -c 'exec "$@"' sh $target_cmd >>"$discord_log" 2>&1
             ;;
         runuser)
-            elevate systemd-run --collect --unit="$unit" ip netns exec "$NETNS_NAME" runuser -u "$RUN_USER_NAME" -- "$ENV_BINARY" "$@"
+            elevate systemd-run --collect --unit="$unit" /usr/bin/env PATH="$unit_path" ip netns exec "$NETNS_NAME" runuser -u "$RUN_USER_NAME" -- "$ENV_BINARY" "$@"
             ;;
         setpriv)
-            elevate systemd-run --collect --unit="$unit" ip netns exec "$NETNS_NAME" setpriv --reuid "$RUN_USER_UID" --regid "$RUN_USER_GID" --init-groups -- "$ENV_BINARY" "$@"
+            elevate systemd-run --collect --unit="$unit" /usr/bin/env PATH="$unit_path" ip netns exec "$NETNS_NAME" setpriv --reuid "$RUN_USER_UID" --regid "$RUN_USER_GID" --init-groups -- "$ENV_BINARY" "$@"
             ;;
         *)
             printf '%s\n' 'Falha: executor seguro do Discord nao foi preparado.' >&2
