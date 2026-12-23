@@ -371,7 +371,7 @@ printf 'fopen: Permission denied\\n' >&2; exit 1
       const pkexec = mkBin(root, "pkexec");
       const systemdRun = mkBin(root, "systemd-run");
       const flatpakSpawn = mkBin(root, "flatpak-spawn");
-      const xterm = mkBin(root, "xterm");
+      const alacritty = mkBin(root, "alacritty");
       const env = { PATH: root };
 
       // Elevado com NoNewPrivs=1 fora do namespace usa systemd-run --user.
@@ -409,7 +409,7 @@ printf 'fopen: Permission denied\\n' >&2; exit 1
       // Fallback de terminal também passa pelo systemd-run --user quando NoNewPrivs=1.
       const termSpec = resolveTerminalAuthorizationSpec(pkexec, "/usr/bin/true", env, [], true);
       expect(termSpec?.file).toBe(systemdRun);
-      expect(termSpec?.args.slice(0, 7)).toEqual(["--user", "--collect", "--quiet", "--wait", "--pipe", "--", xterm]);
+      expect(termSpec?.args.slice(0, 7)).toEqual(["--user", "--collect", "--quiet", "--wait", "--pipe", "--", alacritty]);
 
       // Guidance reconhece o erro clássico do pkexec sob NoNewPrivs e timeout via systemd-run.
       expect(linuxAuthorizationGuidance("pkexec must be setuid root", "/usr/bin/pkexec")).toContain("NoNewPrivs");
