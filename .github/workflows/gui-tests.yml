@@ -114,6 +114,8 @@ jobs:
       # O --testTimeout muda o prazo dos testes que não têm prazo próprio. Um deles, o
       # do wrapper elevado, chegou a 7 s no runner, acima do padrão de 5 s do vitest.
       # O prazo do passo fica abaixo do job para um travamento contar como falha.
+      # O último arquivo não é do AST: a reabertura do Phoenix depende de o Windows recusar
+      # abrir para escrita o exe de um processo vivo, e só aqui há um processo de verdade.
       - name: Testes do AST no PowerShell
         timeout-minutes: 15
         run: >-
@@ -123,3 +125,4 @@ jobs:
           tests/plugin-stream-tunnel-elevation.test.ts
           tests/plugin-stream-tunnel-scripts.test.ts
           tests/plugin-wiresock-sdk-folder.test.ts
+          tests/windows-reopen-same-discord.test.ts

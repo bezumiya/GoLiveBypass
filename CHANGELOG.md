@@ -6,6 +6,11 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Windows: o Phoenix volta quando era ele que estava aberto (#530, #537).** Ativar, trocar de rota, restaurar a internet ou sair do app reabria o Discord pelo `Discord.exe` da raiz, que abria o Discord comum mesmo com o Phoenix em uso. Agora o app confere qual dos dois está aberto antes de fechar e reabre o Phoenix pelo próprio executável, ou pelo Sunbird quando ele estava em uso, também com "Discord" escolhido na lista de clientes. A conferência não usa o PowerShell, que estourava o prazo nos logs dos dois relatos. O Discord comum continua abrindo pelo iniciador, inclusive com os dois abertos. O log diz qual executável foi aberto.
+- **Windows: o Vesktop e os outros clientes não fecham mais junto com o app.** Quando era o GoLiveBypass que reabria o Vesktop, o Equibop, o Legcord, o Serein ou o RustCord, sair do app encerrava o cliente também, e a janela podia nem aparecer. Agora o cliente abre solto do app, sem a opção que podia esconder a janela. "Otimizar rota" também passa a reabrir o cliente que estava aberto, em vez do Discord.
+
 ## [2.0.23] - 2026-12-23
 
 Versão estável que consolida a linha `2.0.23-beta-1` a `2.0.23-beta-3` e os PRs #516, #521, #526, #527, #528, #529, #531 e #536: suporte a RustCord e Discord Phoenix (incluindo o reconhecimento por processo do Phoenix oficial no Windows) com seletor determinístico de cliente Discord; recuperação de sessão Proton corrompida (#522) e orientação acionável quando o antivírus bloqueia o helper Proton (#501); `wg setconf` resiliente a AppArmor em modo `enforce` e abertura do Discord nativo no Fedora/openSUSE Tumbleweed sob SELinux (#533); elevação via `pkexec` no plugin Linux sob `NoNewPrivs: 1` (Vesktop 1.7.3 / Electron 45) via `systemd-run --user`; e cobertura de CI para a suíte da GUI e testes do helper Proton.
