@@ -17,6 +17,7 @@ import fs from "fs";
 import { randomUUID } from "crypto";
 import { execFile, execFileSync, execSync, spawn } from "child_process";
 import { runScript } from "./linux-helper";
+import { createLinuxReadAccess } from "./linux-read-access";
 import {
   applyPendingUpdate,
   checkWindowsUpdate,
@@ -650,6 +651,7 @@ let linuxStatusCache: { value: string; expiresAt: number } | null = null;
 let linuxStatusGeneration = 0;
 let linuxStatusLastLog = "";
 let linuxStatusLastLogAt = 0;
+const linuxReadAccess = createLinuxReadAccess(runScript);
 let linuxHealthTimer: ReturnType<typeof setInterval> | null = null;
 let linuxHealthInFlight = false;
 // O watchdog roda a cada 15s; o limitador deixa no log a primeira falha, a troca de motivo e o
@@ -1780,7 +1782,7 @@ let ultimosGraficosLinux = "";
 async function linuxWgStats(): Promise<WgTunnelStats> {
   const semDados: WgTunnelStats = { ok: false, handshakeAgoS: null, rxBytes: null, txBytes: null, endpoint: null };
   try {
-    const { code, stdout } = await runScript(["--status", "--json", "--non-interactive"]);
+    const { code, stdout } = await linuxReadAccess.read("--status");
     if (code !== 0) return { ...semDados, error: `script de status saiu com codigo ${code}` };
     const data = JSON.parse(stdout);
     const wg = data?.wg;
@@ -1800,22 +1802,26 @@ async function linuxWgStats(): Promise<WgTunnelStats> {
 }
 
 async function checkLinuxTunnelHealth(): Promise<{ healthy: boolean; reason: string }> {
-  const statusResult = await runScript(["--status", "--json", "--non-interactive"]);
+  const statusResult = await linuxReadAccess.read("--status");
   if (statusResult.code !== 0) return { healthy: false, reason: "script de status indisponível" };
   const data = JSON.parse(statusResult.stdout || "{}");
   const discords = Array.isArray(data.discords) ? data.discords : [];
   const discordInNamespace = discords.some((d: Record<string, unknown>) => d.running === "sim" && d.inNamespace === "sim");
-  let probeReady = false;
-  try {
-    const probe = await runScript(["--probe", "--json", "--non-interactive"]);
-    if (probe.stdout) probeReady = JSON.parse(probe.stdout).ready === true;
-  } catch { /* classificador produz a razão acionável */ }
   const wg = data?.wg ?? {};
+  let probeReady = false;
+  // Sem permissao de leitura, a sonda so repetiria a mesma resposta.
+  if (wg.permissionDenied !== true) {
+    try {
+      const probe = await linuxReadAccess.read("--probe");
+      if (probe.stdout) probeReady = JSON.parse(probe.stdout).ready === true;
+    } catch { /* classificador produz a razão acionável */ }
+  }
   return classifyLinuxHealth({
     netns: data?.netns === true,
     discordInNamespace,
     wg: {
       ok: wg.ok === true,
+      permissionDenied: wg.permissionDenied === true,
       handshakeAgoS: typeof wg.handshakeAgoS === "number" ? wg.handshakeAgoS : null,
       rxBytes: typeof wg.rxBytes === "number" ? wg.rxBytes : null,
       txBytes: typeof wg.txBytes === "number" ? wg.txBytes : null,
@@ -2674,7 +2680,7 @@ function linuxStatus(): Promise<string> {
   if (linuxStatusInFlight) return linuxStatusInFlight;
   if (linuxStatusCache && linuxStatusCache.expiresAt > now) return Promise.resolve(linuxStatusCache.value);
   const generation = ++linuxStatusGeneration;
-  const operation = runScript(["--status", "--json", "--non-interactive"])
+  const operation = linuxReadAccess.read("--status")
     .then(({ code, stdout, stderr }) => {
       if (code !== 0) {
         if (linuxStatusLogAllowed(`exit:${code}`)) {
@@ -3214,11 +3220,13 @@ function createLinuxPasswordFallback(
     // no dispose().
     // Cada spawn tem o proprio stderr: o provider_missing ou a senha recusada de
     // um spawn anterior da operacao nao podem reabrir a janela neste.
-    const spawnScript = (extraEnv: Record<string, string>) => {
+    const spawnScript = async (extraEnv: Record<string, string>) => {
       state.pending = "";
       state.providerMissing = false;
       state.guiPasswordRejected = false;
-      return runScript(args, forward, extraEnv);
+      const spawned = await runScript(args, forward, extraEnv);
+      if (spawned.code === 0) linuxReadAccess.retryAfterPassword();
+      return spawned;
     };
     const extraEnv: Record<string, string> = { GOLIVE_SUDO_UI: "1" };
     if (passFile) extraEnv.GOLIVE_SUDO_PASS_FILE = passFile;
@@ -3334,7 +3342,7 @@ async function linuxActivateInner(
   // que ficou orfa. Os resources sao lidos do --status --json (a injecao no Linux e do
   // script, nao do getDiscordInstalls).
   try {
-    const estado = await runScript(["--status", "--json", "--non-interactive"]);
+    const estado = await linuxReadAccess.read("--status");
     const data = JSON.parse(estado.stdout || "{}");
     // O alvo manual (fallback) pode nao ter `resources` no host: o filtro de caminho nao-vazio
     // evita gravar um marcador apontando para lugar nenhum.
@@ -3463,7 +3471,7 @@ ipcMain.handle("get-discord-clients", async () => {
     installedFlavours = [...new Set((await getDiscordInstallsAsync()).map((i) => i.flavour))];
   } else if (IS_LINUX) {
     try {
-      const { stdout } = await runScript(["--status", "--json", "--non-interactive"]);
+      const { stdout } = await linuxReadAccess.read("--status");
       const data = JSON.parse(stdout || "{}") as { discords?: Array<{ flavour?: string }> };
       const mapLinuxFlavour = (f: string) => {
         const lower = f.toLowerCase();
@@ -4346,7 +4354,7 @@ ipcMain.handle("test-wg-conf", async () => {
 
     if (status === "ACTIVE" && IS_LINUX) {
       try {
-        const probe = await runScript(["--probe", "--json", "--non-interactive"]);
+        const probe = await linuxReadAccess.read("--probe");
         readiness = JSON.parse(probe.stdout || "{}");
         const out = execSync(
           "ip netns exec discord-vpn curl -m 3 -s https://cloudflare.com/cdn-cgi/trace",

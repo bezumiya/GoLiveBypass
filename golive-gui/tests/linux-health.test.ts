@@ -14,6 +14,10 @@ describe("saúde do túnel Linux", () => {
     expect(classifyLinuxHealth({ ...base, discordInNamespace: false }).reason).toMatch(/Discord/);
     expect(classifyLinuxHealth({ ...base, probeReady: false }).reason).toMatch(/gateway/);
     expect(classifyLinuxHealth({ ...base, wg: { ...base.wg, handshakeAgoS: 181 } }).healthy).toBe(false);
+    // Falta de permissao e telemetria quebrada sao motivos diferentes no log (#532).
+    const semLeitura = { ok: false, handshakeAgoS: null, rxBytes: null, txBytes: null };
+    expect(classifyLinuxHealth({ ...base, wg: { ...semLeitura, permissionDenied: true } }).reason).toMatch(/permissão/);
+    expect(classifyLinuxHealth({ ...base, wg: semLeitura }).reason).toMatch(/telemetria/);
   });
 
 });

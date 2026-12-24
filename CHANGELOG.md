@@ -6,6 +6,10 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Linux: as verificações em segundo plano não enchem mais o journal com recusas do `sudo` (#532).** Com o bypass ativo e o `sudo` pedindo senha, cada consulta automática ao túnel virava um erro no journal, cerca de 800 por hora. Depois de uma recusa, o app espera meia hora para tentar de novo, ou até a próxima operação com senha. Quem usa `sudo` sem senha continua lendo o túnel como antes. A sonda e o log também passam a separar a falta de permissão para consultar de um túnel inativo. Com o `sudo` liberado, o sumiço da interface WireGuard deixava o `--status --json` inválido e a janela dizia que o Discord não foi encontrado. Agora ela mostra o bypass ativo, e a troca automática de rota do Proton Free percebe a queda.
+
 ## [2.0.23] - 2026-12-23
 
 Versão estável que consolida a linha `2.0.23-beta-1` a `2.0.23-beta-3` e os PRs #516, #521, #526, #527, #528, #529, #531 e #536: suporte a RustCord e Discord Phoenix (incluindo o reconhecimento por processo do Phoenix oficial no Windows) com seletor determinístico de cliente Discord; recuperação de sessão Proton corrompida (#522) e orientação acionável quando o antivírus bloqueia o helper Proton (#501); `wg setconf` resiliente a AppArmor em modo `enforce` e abertura do Discord nativo no Fedora/openSUSE Tumbleweed sob SELinux (#533); elevação via `pkexec` no plugin Linux sob `NoNewPrivs: 1` (Vesktop 1.7.3 / Electron 45) via `systemd-run --user`; e cobertura de CI para a suíte da GUI e testes do helper Proton.

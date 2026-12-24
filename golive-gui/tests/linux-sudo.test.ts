@@ -174,7 +174,9 @@ describe("elevacao sudo no Linux", () => {
 
     const main = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
     const health = main.slice(main.indexOf("async function checkLinuxTunnelHealth"), main.indexOf("function stopLinuxHealthWatchdog"));
-    expect(health).toContain('runScript(["--probe", "--json", "--non-interactive"])');
+    expect(health).toContain('linuxReadAccess.read("--probe")');
+    // Toda consulta automatica passa por ali: uma chamada direta voltaria a encher o journal (#532).
+    expect(main).not.toMatch(/runScript\(\["--(?:status|probe)"/);
   });
 
   it("nao anuncia tunel encerrado quando a elevacao falha no teardown", () => {

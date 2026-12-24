@@ -952,7 +952,7 @@ describe("preflight Linux", () => {
   it("mantem no-op apenas para ACTIVE e libera reparo quando status fica INACTIVE", async () => {
     const source = fs.readFileSync(path.resolve(process.cwd(), "../standalone/golivebypass-standalone.sh"), "utf8");
     const main = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
-    expect(main).toContain('runScript(["--status", "--json", "--non-interactive"])');
+    expect(main).toContain('linuxReadAccess.read("--status")');
     const guardStart = main.indexOf('if (await linuxStatus() === "ACTIVE")');
     const guardEnd = main.indexOf("\n  await ensureProtonActivationProfile", guardStart);
     expect(guardStart).toBeGreaterThanOrEqual(0);
