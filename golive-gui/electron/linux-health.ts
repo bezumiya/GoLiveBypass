@@ -1,13 +1,14 @@
 export type LinuxHealthSnapshot = {
   netns: boolean;
   discordInNamespace: boolean;
-  wg: { ok: boolean; handshakeAgoS: number | null; rxBytes: number | null; txBytes: number | null };
+  wg: { ok: boolean; permissionDenied?: boolean; handshakeAgoS: number | null; rxBytes: number | null; txBytes: number | null };
   probeReady: boolean;
 };
 
 export function classifyLinuxHealth(snapshot: LinuxHealthSnapshot): { healthy: boolean; reason: string } {
   if (!snapshot.netns) return { healthy: false, reason: "namespace WireGuard ausente" };
   if (!snapshot.discordInNamespace) return { healthy: false, reason: "Discord não está dentro do namespace WireGuard" };
+  if (snapshot.wg.permissionDenied) return { healthy: false, reason: "sem permissão para consultar o túnel" };
   if (!snapshot.wg.ok) return { healthy: false, reason: "telemetria WireGuard indisponível" };
   if (snapshot.wg.handshakeAgoS === null) return { healthy: false, reason: "handshake WireGuard ausente" };
   if (snapshot.wg.handshakeAgoS > 180) return { healthy: false, reason: `handshake WireGuard antigo (${snapshot.wg.handshakeAgoS}s)` };

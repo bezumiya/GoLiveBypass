@@ -129,6 +129,7 @@ function makeOperation(options: {
 
   const ctx: Record<string, unknown> = {
     fs, path, tmpdir: () => tmp, tailErroScript, runScript,
+    linuxReadAccess: { retryAfterPassword: () => {}, read: () => runScript(["--status", "--json", "--non-interactive"]) },
     promptLinuxSudoPassword: async (incorrect: boolean) => {
       prompts.push(incorrect);
       order.push("janela");

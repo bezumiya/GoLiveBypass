@@ -69,12 +69,14 @@ function createFallback(overrides: {
     return result;
   };
   let prompts = 0;
+  let readRetries = 0;
   const promptLinuxSudoPassword = async () => {
     prompts += 1;
     return overrides.password === undefined ? "senha-da-janela" : overrides.password;
   };
   const factory = new Function(
     "runScript",
+    "linuxReadAccess",
     "promptLinuxSudoPassword",
     "consumeLinuxElevationEvents",
     "fs",
@@ -82,7 +84,7 @@ function createFallback(overrides: {
     "tmpdir",
     "LINUX_GUI_PASSWORD_ATTEMPTS",
     `${js}\nreturn createLinuxPasswordFallback;`,
-  )(runScript, promptLinuxSudoPassword, (chunk: string, s: { providerMissing: boolean }) => { if (chunk.includes("reason=provider_missing")) s.providerMissing = true; }, fs, path, os.tmpdir, 3) as (
+  )(runScript, { retryAfterPassword: () => { readRetries += 1; } }, promptLinuxSudoPassword, (chunk: string, s: { providerMissing: boolean }) => { if (chunk.includes("reason=provider_missing")) s.providerMissing = true; }, fs, path, os.tmpdir, 3) as (
     parserState: { pending: string; providerMissing: boolean; guiPasswordRejected: boolean },
     forward: (chunk: string) => void,
   ) => {
@@ -90,17 +92,19 @@ function createFallback(overrides: {
     dispose: () => void;
     declined: () => boolean;
   };
-  return { fallback: factory(state, forwardChunk), calls, prompts: () => prompts, uiChunks };
+  return { fallback: factory(state, forwardChunk), calls, prompts: () => prompts, uiChunks, readRetries: () => readRetries };
 }
 
 describe("fallback de senha da GUI (uma senha por operacao)", () => {
   it("pede uma vez, reusa o arquivo no spawn seguinte da operacao e apaga no dispose", async () => {
-    const { fallback, calls, prompts } = createFallback({
+    const { fallback, calls, prompts, readRetries } = createFallback({
       results: [{ code: 1 }, { code: 0 }, { code: 0 }],
     });
 
     const activated = await fallback.run(["--yes", "--cleanup-legacy"], () => {});
     expect(activated.code).toBe(0);
+    // A operacao com senha terminou bem: as consultas em segundo plano podem tentar o sudo de novo.
+    expect(readRetries()).toBe(1);
     // A janela perguntou uma unica vez e o spawn repetido levou o arquivo 0600.
     expect(prompts()).toBe(1);
     expect(calls).toHaveLength(2);
@@ -122,9 +126,10 @@ describe("fallback de senha da GUI (uma senha por operacao)", () => {
   });
 
   it("cancelar a janela mantem o erro original e nao deixa arquivo para tras", async () => {
-    const { fallback, calls, prompts } = createFallback({ password: null, results: [{ code: 1 }, { code: 1 }] });
+    const { fallback, calls, prompts, readRetries } = createFallback({ password: null, results: [{ code: 1 }, { code: 1 }] });
     const cancelled = await fallback.run(["--yes"], () => {});
     expect(cancelled.code).toBe(1);
+    expect(readRetries()).toBe(0);
     expect(prompts()).toBe(1);
     expect(calls).toHaveLength(1);
     // Sem arquivo: o proximo spawn volta a depender da janela, nunca de um dialogo externo.
