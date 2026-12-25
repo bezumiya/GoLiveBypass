@@ -1,0 +1,16 @@
+{
+  "name": "golivebypass-sunbird",
+  "version": "0.1.0-beta-3",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.7"
+  }
+}
