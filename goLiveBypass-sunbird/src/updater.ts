@@ -1,7 +1,7 @@
 export type SunbirdUpdateChannel = "stable" | "beta";
 export type SunbirdPlatformKey = "linux-x64" | "win-x64";
 
-export const PLUGIN_VERSION = "0.1.0-beta-3";
+export const PLUGIN_VERSION = "0.1.0-beta-4";
 export const SUNBIRD_TAG_PREFIX = "sunbird-v";
 export const SUNBIRD_RELEASE_TAG = `${SUNBIRD_TAG_PREFIX}${PLUGIN_VERSION}`;
 export const OFFICIAL_UPDATE_REPOSITORY = "bezumiya/GoLiveBypass";
