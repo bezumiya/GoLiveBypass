@@ -8,6 +8,10 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Corrigido
 
+### Corrigido
+
+- **Windows: o Phoenix volta quando era ele que estava aberto (#530, #537).** Ativar, trocar de rota, restaurar a internet ou sair do app reabria o Discord pelo `Discord.exe` da raiz, que abria o Discord comum mesmo com o Phoenix em uso. Agora o app confere qual dos dois está aberto antes de fechar e reabre o Phoenix pelo próprio executável, ou pelo Sunbird quando ele estava em uso, também com "Discord" escolhido na lista de clientes. A conferência não usa o PowerShell, que estourava o prazo nos logs dos dois relatos. O Discord comum continua abrindo pelo iniciador, inclusive com os dois abertos. O log diz qual executável foi aberto.
+- **Windows: o Vesktop e os outros clientes não fecham mais junto com o app.** Quando era o GoLiveBypass que reabria o Vesktop, o Equibop, o Legcord, o Serein ou o RustCord, sair do app encerrava o cliente também, e a janela podia nem aparecer. Agora o cliente abre solto do app, sem a opção que podia esconder a janela. "Otimizar rota" também passa a reabrir o cliente que estava aberto, em vez do Discord.
 - **Linux: as verificações em segundo plano não enchem mais o journal com recusas do `sudo` (#532).** Com o bypass ativo e o `sudo` pedindo senha, cada consulta automática ao túnel virava um erro no journal, cerca de 800 por hora. Depois de uma recusa, o app espera meia hora para tentar de novo, ou até a próxima operação com senha. Quem usa `sudo` sem senha continua lendo o túnel como antes. A sonda e o log também passam a separar a falta de permissão para consultar de um túnel inativo. Com o `sudo` liberado, o sumiço da interface WireGuard deixava o `--status --json` inválido e a janela dizia que o Discord não foi encontrado. Agora ela mostra o bypass ativo, e a troca automática de rota do Proton Free percebe a queda.
 
 ## [2.0.23] - 2026-12-23
