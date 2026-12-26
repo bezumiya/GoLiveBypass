@@ -4,7 +4,15 @@ Todas as mudanças notáveis deste projeto são documentadas aqui. O formato seg
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento
 segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
-## [Unreleased]
+## [2.0.24] - 2026-12-26
+
+Versão estável que reúne os PRs #538 e #539 e adiciona suporte nativo ao **Discord Sunbird** na GUI (Windows e Linux): reabertura correta do Discord Phoenix/Sunbird quando ele estava em uso (#530, #537), clientes paralelos (Vesktop, Equibop, Legcord, Serein, RustCord, Sunbird) abertos soltos do app no Windows, fim do spam de recusas do `sudo` no journal do Linux (#532), e detecção/seleção/isolamento do Sunbird diretamente no seletor de cliente Discord.
+
+**Verificado:** suíte `golive-gui` no Linux (`npm test`: 120/120 arquivos, incluindo `tests/proton.test.ts` após `npm run build:proton`), `npx tsc --noEmit`, `npm run typecheck:electron`, `npm run check-bypass`, `bash -n standalone/golivebypass-standalone.sh` e `node --test tests/test-plugin-update-archive.mjs` (2/2). **Não verificado:** execução ao vivo de ativação/roteamento real em Windows empacotado com `sunbird.exe` e macOS.
+
+### Adicionado
+
+- **Suporte ao Discord Sunbird na GUI (Windows e Linux).** O Sunbird passa a ser reconhecido na descoberta de clientes, listado no seletor **Cliente Discord** em Configurações e iniciado solto do app com isolamento no túnel (incluindo `Discord.exe` e `discord-phoenix.exe` no `AllowedApps` do Windows quando só o Sunbird é encontrado, e fallback de PID para `discord-phoenix` no namespace do Linux).
 
 ### Corrigido
 
