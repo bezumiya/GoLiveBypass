@@ -275,9 +275,9 @@ const FLAVOURS = ["Discord", "DiscordPTB", "DiscordCanary"];
 // Vencord/Equicord em si sao builds que usam o plugin.
 const PARALLEL_APPS = ["Vesktop", "Equibop", "Legcord"];
 // Clientes Discord nativos (sem Electron, sem app.asar): nunca recebem injecao, apenas o
-// tunel por aplicativo (AllowedApps no Windows). Serein, RustCord e DiscordPhoenix
+// tunel por aplicativo (AllowedApps no Windows). Serein, RustCord, DiscordPhoenix e Sunbird
 // instalam executavel plano sem pasta resources/.
-const NATIVE_TUNNEL_APPS = ["Serein", "RustCord", "DiscordPhoenix"];
+const NATIVE_TUNNEL_APPS = ["Serein", "RustCord", "DiscordPhoenix", "Sunbird"];
 const ALL_APPS = [...FLAVOURS, ...PARALLEL_APPS, ...NATIVE_TUNNEL_APPS];
 
 let lastRunningFlavoursBeforeKill: string[] = [];
@@ -1342,6 +1342,12 @@ function windowsAllowedAppPaths(installs: DiscordInstall[]): string[] {
     // So o Update.exe desta instalacao: nome sem barra o WireSock casa por trecho do nome
     // do processo, e "Update.exe" solto pegava o Squirrel de outros apps e *Update.exe.
     apps.add(windowsSquirrelUpdaterPath(path.resolve(install.exePath)));
+    // O sunbird.exe inicia o Discord Phoenix (Discord.exe / discord-phoenix.exe): garante que
+    // o processo filho tambem entre no AllowedApps mesmo quando so o Sunbird foi descoberto.
+    if (install.flavour === "Sunbird" || /\\sunbird\.exe$/i.test(install.exePath)) {
+      apps.add("Discord.exe");
+      apps.add("discord-phoenix.exe");
+    }
   }
   // Controle da conta Proton usa a rede do host. Somente o probe copiado
   // para o diretorio do Discord acompanha a regra de tunel desse aplicativo.
@@ -1446,7 +1452,7 @@ async function startDiscordAndConfirm(installs: DiscordInstall[], operation: str
   }
   if (!IS_WINDOWS || targetInstalls.length === 0) return true;
   // O Sunbird confere atualizacao antes de abrir o Phoenix, e baixa uns 40 MB quando tem uma.
-  const sunbird = targetInstalls.some(({ exePath }) => /\\sunbird\.exe$/i.test(exePath));
+  const sunbird = targetInstalls.some(({ flavour, exePath }) => flavour === "Sunbird" || /\\sunbird\.exe$/i.test(exePath));
   const started = await (sunbird ? waitUntilDiscordRunning(60, 1_000) : waitUntilDiscordRunning());
   if (!started) {
     logger.error("discord", "reinicio.timeout", { operation, timeout_ms: sunbird ? 60_000 : 10_000 });

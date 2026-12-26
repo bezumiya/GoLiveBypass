@@ -69,8 +69,8 @@ function machine(options: { preferred?: string; localAppData?: string } = {}) {
     IS_WINDOWS: true, isMac: false, path: path.win32,
     process: { env: { LOCALAPPDATA: "localAppData" in options ? options.localAppData : LOCAL } },
     FLAVOURS: ["Discord", "DiscordPTB", "DiscordCanary"],
-    ALL_APPS: ["Discord", "DiscordPTB", "DiscordCanary", "Vesktop", "Equibop", "Legcord", "Serein", "RustCord", "DiscordPhoenix"],
-    NATIVE_TUNNEL_APPS: ["Serein", "RustCord", "DiscordPhoenix"],
+    ALL_APPS: ["Discord", "DiscordPTB", "DiscordCanary", "Vesktop", "Equibop", "Legcord", "Serein", "RustCord", "DiscordPhoenix", "Sunbird"],
+    NATIVE_TUNNEL_APPS: ["Serein", "RustCord", "DiscordPhoenix", "Sunbird"],
     normalizePreferredDiscordClient, selectLaunchInstalls, opensPhoenix,
     findOpenDiscords: (localAppData: string | undefined, flavours: string[]) => findOpenDiscords(localAppData, flavours, disk),
     lastRunningFlavoursBeforeKill: [], lastOpenPhoenixBeforeKill: [],
@@ -270,6 +270,18 @@ describe("Windows: o Phoenix volta quando era ele que estava aberto", () => {
       { operation: "ativacao", flavour: "Discord", exe: "%LOCALAPPDATA%\\Discord\\phoenix-2.0.101989\\Discord.exe" },
       { operation: "ativacao", flavour: "Discord", exe: "%LOCALAPPDATA%\\Sunbird\\sunbird.exe" },
     ]);
+  });
+
+  it("abre o Sunbird escolhido nas opcoes mesmo com o Discord fechado, solto do app e com prazo de 60s", async () => {
+    const pc = machine({ preferred: "Sunbird" });
+    const installsWithSunbird = [
+      { flavour: "Discord", resources: "", exePath: LAUNCHER },
+      { flavour: "Sunbird", resources: "", exePath: SUNBIRD },
+    ];
+    expect(await pc.reopen(installsWithSunbird)).toEqual({
+      exe: SUNBIRD, args: [], options: { stdio: "ignore", detached: true, cwd: path.win32.dirname(SUNBIRD) },
+    });
+    expect(pc.waits).toEqual([[60, 1_000]]);
   });
 });
 

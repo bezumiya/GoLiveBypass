@@ -11,7 +11,8 @@ export type WindowsDiscoveryFlavour =
   | "Legcord"
   | "Serein"
   | "RustCord"
-  | "DiscordPhoenix";
+  | "DiscordPhoenix"
+  | "Sunbird";
 
 export const WINDOWS_DISCOVERY_FLAVOURS: readonly WindowsDiscoveryFlavour[] = [
   "Discord",
@@ -23,6 +24,7 @@ export const WINDOWS_DISCOVERY_FLAVOURS: readonly WindowsDiscoveryFlavour[] = [
   "Serein",
   "RustCord",
   "DiscordPhoenix",
+  "Sunbird",
 ];
 
 export type DiscoverySource = "root" | "process" | "registry" | "shortcut";
@@ -160,6 +162,7 @@ const FLAVOUR_ELECTRON_REQUIREMENTS: Partial<Record<WindowsDiscoveryFlavour, fal
   Serein: false,
   RustCord: false,
   DiscordPhoenix: false,
+  Sunbird: false,
 };
 
 // Pasta de versao dentro da raiz do Discord: app-<versao> (Electron) ou phoenix-<versao> (Phoenix
@@ -208,9 +211,9 @@ export function shortcutRootsForEnvironment(env: WindowsDiscoveryEnvironment): s
 export const WINDOWS_DISCOVERY_POWERSHELL_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$flavours = @('Discord','DiscordPTB','DiscordCanary','Vesktop','Equibop','Legcord','Serein','RustCord','DiscordPhoenix')
-$schemes = @('discord','discordptb','discordcanary','vesktop','equibop','legcord','serein','rustcord','discord-phoenix')
-$processQuery = "SELECT Name, ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'Discord.exe' OR Name = 'DiscordPTB.exe' OR Name = 'DiscordCanary.exe' OR Name = 'Vesktop.exe' OR Name = 'Equibop.exe' OR Name = 'Legcord.exe' OR Name = 'Serein.exe' OR Name = 'RustCord.exe' OR Name = 'discord-phoenix.exe' OR Name LIKE 'discord-phoenix%.exe'"
+$flavours = @('Discord','DiscordPTB','DiscordCanary','Vesktop','Equibop','Legcord','Serein','RustCord','DiscordPhoenix','Sunbird')
+$schemes = @('discord','discordptb','discordcanary','vesktop','equibop','legcord','serein','rustcord','discord-phoenix','sunbird')
+$processQuery = "SELECT Name, ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'Discord.exe' OR Name = 'DiscordPTB.exe' OR Name = 'DiscordCanary.exe' OR Name = 'Vesktop.exe' OR Name = 'Equibop.exe' OR Name = 'Legcord.exe' OR Name = 'Serein.exe' OR Name = 'RustCord.exe' OR Name = 'discord-phoenix.exe' OR Name LIKE 'discord-phoenix%.exe' OR Name = 'sunbird.exe'"
 
 # The 65th matching process is a sentinel: emit at most 64 rows but report truncation.
 $processRows = @()
@@ -313,7 +316,7 @@ foreach ($spec in $uninstallSpecs) {
           if (!$sub) { continue }
           try {
             $displayName = [string]$sub.GetValue('DisplayName')
-            if (!$displayName -or $displayName -notmatch '(?i)(Discord|Vesktop|Equibop|Legcord|Serein|RustCord|Phoenix)') { continue }
+            if (!$displayName -or $displayName -notmatch '(?i)(Discord|Vesktop|Equibop|Legcord|Serein|RustCord|Phoenix|Sunbird)') { continue }
             $defaultValue = [string]$sub.GetValue('')
             $displayIcon = [string]$sub.GetValue('DisplayIcon')
             $installLocation = [string]$sub.GetValue('InstallLocation')
@@ -321,6 +324,7 @@ foreach ($spec in $uninstallSpecs) {
           $hint = $null
           if ($displayName -match '(?i)Discord\s*Canary') { $hint = 'DiscordCanary' }
           elseif ($displayName -match '(?i)Discord\s*PTB') { $hint = 'DiscordPTB' }
+          elseif ($displayName -match '(?i)Sunbird') { $hint = 'Sunbird' }
           elseif ($displayName -match '(?i)Discord\s*Phoenix|Phoenix') { $hint = 'DiscordPhoenix' }
           elseif ($displayName -match '(?i)Discord') { $hint = 'Discord' }
           elseif ($displayName -match '(?i)Vesktop') { $hint = 'Vesktop' }

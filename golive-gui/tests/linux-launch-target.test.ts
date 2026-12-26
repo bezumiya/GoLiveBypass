@@ -319,4 +319,20 @@ describe.skipIf(process.platform !== "linux")("identidade do cliente Linux ao re
     expect(unitCommand("/run/current-system/sw/bin/ip")).toEqual(expected(`${systemPath}:/run/current-system/sw/bin`));
     expect(unitCommand("")).toEqual(expected(systemPath));
   });
+
+  it("seleciona e identifica o Sunbird no Linux (incluindo fallback de PID para discord-phoenix)", () => {
+    const result = runHelpers([
+      'pgrep() { [ "$2" = "discord-phoenix" ] && printf "7777\\n"; }',
+      'target_can_launch() { return 0; }',
+      'GOLIVE_PREFERRED_CLIENT=sunbird select_launch_target "/home/u/.local/bin|discord-phoenix|nativo|\n/home/u/.local/bin|sunbird|nativo|"',
+      'running_flav sunbird "" /home/u/.local/bin && echo "running=yes"',
+      'printf "pid=%s\\n" "$(discord_pid_flav sunbird "" /home/u/.local/bin)"',
+    ].join("\n"));
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim().split("\n")).toEqual([
+      "/home/u/.local/bin|sunbird|nativo|",
+      "running=yes",
+      "pid=7777",
+    ]);
+  });
 });

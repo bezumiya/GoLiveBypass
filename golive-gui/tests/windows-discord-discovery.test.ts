@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import path from "path";
 import {
+  WINDOWS_DISCOVERY_POWERSHELL_SCRIPT,
   buildWindowsDiscoveryPowerShell,
   collectWindowsDiscoveryPowerShell,
   WindowsDiscoveryCollectionError,
@@ -662,6 +663,18 @@ describe("discovery Windows puro", () => {
     const candidates = handleProcessRows([{ name: "discord-phoenix.exe", pid: 88, path: exe }], fs);
     expect(candidates).toHaveLength(1);
     expect(candidates[0]).toMatchObject({ flavour: "DiscordPhoenix", source: "process", exePath: exe });
+  });
+
+  it("aceita e reconhece Sunbird plano sem pasta resources", () => {
+    const exe = "C:\\Users\\a\\AppData\\Local\\Sunbird\\sunbird.exe";
+    const fs = fakeFs([exe]);
+    expect(flavourFromExecutableName("sunbird.exe")).toBe("Sunbird");
+    expect(validateWindowsProcessExecutable(exe, "Sunbird", fs)).toBe(exe);
+    const candidates = handleProcessRows([{ name: "sunbird.exe", pid: 101, path: exe }], fs);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ flavour: "Sunbird", source: "process", exePath: exe });
+    expect(WINDOWS_DISCOVERY_POWERSHELL_SCRIPT).toContain("'Sunbird'");
+    expect(WINDOWS_DISCOVERY_POWERSHELL_SCRIPT).toContain("Name = 'sunbird.exe'");
   });
 
   it("aceita o Discord Phoenix oficial em phoenix-<versao>, sem pasta resources", () => {

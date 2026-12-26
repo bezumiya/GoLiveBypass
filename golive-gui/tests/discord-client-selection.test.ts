@@ -9,6 +9,7 @@ const ALL_INSTALLED = [
   { flavour: "Discord", exePath: "C:\\Discord\\Discord.exe" },
   { flavour: "RustCord", exePath: "C:\\RustCord\\rustcord.exe" },
   { flavour: "DiscordPhoenix", exePath: "C:\\DiscordPhoenix\\discord-phoenix.exe" },
+  { flavour: "Sunbird", exePath: "C:\\Users\\a\\AppData\\Local\\Sunbird\\sunbird.exe" },
 ];
 
 describe("discord-client-selection", () => {
@@ -18,9 +19,10 @@ describe("discord-client-selection", () => {
     expect(chosen[0].flavour).toBe("Discord");
   });
 
-  it("abre apenas o cliente escolhido nas opcoes (ex.: RustCord ou DiscordPhoenix)", () => {
+  it("abre apenas o cliente escolhido nas opcoes (ex.: RustCord, DiscordPhoenix ou Sunbird)", () => {
     expect(selectLaunchInstalls(ALL_INSTALLED, "RustCord")).toEqual([ALL_INSTALLED[1]]);
     expect(selectLaunchInstalls(ALL_INSTALLED, "DiscordPhoenix")).toEqual([ALL_INSTALLED[2]]);
+    expect(selectLaunchInstalls(ALL_INSTALLED, "Sunbird")).toEqual([ALL_INSTALLED[3]]);
   });
 
   it("em modo auto prioriza o cliente que ja estava aberto antes da ativacao", () => {
@@ -34,10 +36,12 @@ describe("discord-client-selection", () => {
   });
 
   it("normaliza valores invalidos de preferencia para auto", () => {
-    const allowed = ["Discord", "RustCord", "DiscordPhoenix"];
+    const allowed = ["Discord", "RustCord", "DiscordPhoenix", "Sunbird"];
     expect(normalizePreferredDiscordClient(undefined, allowed)).toBe("auto");
     expect(normalizePreferredDiscordClient("rustcord", allowed)).toBe("RustCord");
+    expect(normalizePreferredDiscordClient("sunbird", allowed)).toBe("Sunbird");
     expect(normalizePreferredDiscordClient("desconhecido", allowed)).toBe("auto");
     expect(clientDisplayLabel("DiscordPhoenix")).toBe("Discord Phoenix");
+    expect(clientDisplayLabel("Sunbird")).toBe("Sunbird");
   });
 });

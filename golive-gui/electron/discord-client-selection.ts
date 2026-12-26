@@ -15,6 +15,7 @@ export const CLIENT_DISPLAY_LABELS: Readonly<Record<string, string>> = {
   Serein: "Serein",
   RustCord: "RustCord",
   DiscordPhoenix: "Discord Phoenix",
+  Sunbird: "Sunbird",
 };
 
 export function clientDisplayLabel(flavour: string): string {

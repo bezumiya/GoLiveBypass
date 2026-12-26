@@ -2502,7 +2502,7 @@ discord_dirs() {
     if [ -r "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" ]; then
         IFS= read -r rc_recorded < "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" || true
     fi
-    for nat_flav in rustcord discord-phoenix; do
+    for nat_flav in rustcord discord-phoenix sunbird; do
         for nat_bin in \
             "$([ "$nat_flav" = "rustcord" ] && printf '%s' "$rc_recorded" || true)" \
             "${XDG_BIN_HOME:-$_USER_HOME/.local/bin}/$nat_flav" \
@@ -3146,6 +3146,7 @@ discord_running() {
     pgrep -x discordptb >/dev/null 2>&1 && return 0
     pgrep -x rustcord >/dev/null 2>&1 && return 0
     pgrep -x discord-phoenix >/dev/null 2>&1 && return 0
+    pgrep -x sunbird >/dev/null 2>&1 && return 0
 
     # Clientes oficiais e paralelos podem usar um Electron generico, cujo nome nao identifica
     # o app. A raiz da instalacao comparada com /proc/PID/exe evita confundir
@@ -3340,6 +3341,9 @@ running_flav() {
         rustcord|discord-phoenix)
             pgrep -x "$flav" >/dev/null 2>&1
             ;;
+        sunbird)
+            pgrep -x sunbird >/dev/null 2>&1 || pgrep -x discord-phoenix >/dev/null 2>&1
+            ;;
         *) return 1 ;;
     esac
 }
@@ -3408,6 +3412,11 @@ discord_pid_flav() {
             ;;
         rustcord|discord-phoenix)
             pid="$(pgrep -x "$flav" 2>/dev/null | head -n1 || true)"
+            [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
+            ;;
+        sunbird)
+            pid="$(pgrep -x sunbird 2>/dev/null | head -n1 || true)"
+            [ -z "$pid" ] && pid="$(pgrep -x discord-phoenix 2>/dev/null | head -n1 || true)"
             [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
             ;;
     esac
@@ -3516,6 +3525,7 @@ stop_discord() {
     pkill -x discordptb 2>/dev/null || true
     pkill -x rustcord 2>/dev/null || true
     pkill -x discord-phoenix 2>/dev/null || true
+    pkill -x sunbird 2>/dev/null || true
     if have systemctl; then
         systemctl stop 'discord-vpn-*' 2>/dev/null || true
     fi
@@ -3552,6 +3562,7 @@ stop_discord() {
     pkill -9 -x discordptb 2>/dev/null || true
     pkill -9 -x rustcord 2>/dev/null || true
     pkill -9 -x discord-phoenix 2>/dev/null || true
+    pkill -9 -x sunbird 2>/dev/null || true
     kill_parallel_by_path -9
     manual_pid="$(manual_pid_for_target 2>/dev/null || true)"
     if [ -n "$manual_pid" ]; then
@@ -4380,7 +4391,7 @@ target_can_launch() {
         return 0
     fi
     case "$flav" in
-        equibop|vesktop|legcord|rustcord|discord-phoenix)
+        equibop|vesktop|legcord|rustcord|discord-phoenix|sunbird)
             if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
                 return 0
             fi
@@ -4528,7 +4539,7 @@ start_discord() {
     elif [ -n "$linha" ]; then
         flav="$(printf '%s' "$linha" | cut -d'|' -f2)"
         case "$flav" in
-            equibop|vesktop|legcord|rustcord|discord-phoenix)
+            equibop|vesktop|legcord|rustcord|discord-phoenix|sunbird)
                 if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
                     target_cmd="$resources/$flav"
                 elif have "$flav"; then
@@ -4786,6 +4797,7 @@ rotulo_flavour() {
         legcord)       printf 'Legcord' ;;
         rustcord)      printf 'RustCord' ;;
         discord-phoenix) printf 'Discord Phoenix' ;;
+        sunbird)       printf 'Sunbird' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
