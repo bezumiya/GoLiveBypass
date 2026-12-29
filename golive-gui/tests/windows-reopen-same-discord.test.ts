@@ -36,6 +36,7 @@ const LAUNCHER = `${LOCAL}\\Discord\\Discord.exe`;
 const COMMON = `${LOCAL}\\Discord\\app-1.0.9275\\Discord.exe`;
 const PHOENIX = `${LOCAL}\\Discord\\phoenix-2.0.101989\\Discord.exe`;
 const PHOENIX_OWN_FOLDER = `${LOCAL}\\DiscordPhoenix\\app\\Discord.exe`;
+const PHOENIX_NAMED_EXE = `${LOCAL}\\DiscordPhoenix\\app\\discord-phoenix.exe`;
 const PTB_LAUNCHER = `${LOCAL}\\DiscordPTB\\DiscordPTB.exe`;
 const PTB_PHOENIX = `${LOCAL}\\DiscordPTB\\phoenix-2.0.101989\\DiscordPTB.exe`;
 const CANARY_PHOENIX = `${LOCAL}\\DiscordCanary\\phoenix-2.0.101989\\DiscordCanary.exe`;
@@ -282,6 +283,34 @@ describe("Windows: o Phoenix volta quando era ele que estava aberto", () => {
       exe: SUNBIRD, args: [], options: { stdio: "ignore", detached: true, cwd: path.win32.dirname(SUNBIRD) },
     });
     expect(pc.waits).toEqual([[60, 1_000]]);
+  });
+
+  it("reabre pelo Sunbird quando discord-phoenix.exe estava rodando com phoenix.dll do Sunbird", async () => {
+    const pc = machine();
+    pc.userOpens(PHOENIX_NAMED_EXE, SUNBIRD_DLL);
+    await pc.close();
+    const installs = [
+      { flavour: "Discord", resources: "", exePath: LAUNCHER },
+      { flavour: "DiscordPhoenix", resources: "", exePath: PHOENIX_NAMED_EXE },
+      { flavour: "Sunbird", resources: "", exePath: SUNBIRD },
+    ];
+    expect(await pc.reopen(installs)).toEqual({
+      exe: SUNBIRD, args: [], options: { stdio: "ignore", detached: true, cwd: path.win32.dirname(SUNBIRD) },
+    });
+    expect(pc.waits).toEqual([[60, 1_000]]);
+  });
+
+  it("reabre discord-phoenix.exe direto quando a DLL do Sunbird nao esta em uso", async () => {
+    const pc = machine();
+    pc.userOpens(PHOENIX_NAMED_EXE);
+    await pc.close();
+    const installs = [
+      { flavour: "Discord", resources: "", exePath: LAUNCHER },
+      { flavour: "DiscordPhoenix", resources: "", exePath: PHOENIX_NAMED_EXE },
+    ];
+    expect(await pc.reopen(installs)).toEqual({
+      exe: PHOENIX_NAMED_EXE, args: [], options: { stdio: "ignore", detached: true, cwd: path.win32.dirname(PHOENIX_NAMED_EXE) },
+    });
   });
 });
 
