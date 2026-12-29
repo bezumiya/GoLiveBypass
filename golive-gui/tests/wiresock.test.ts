@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { windowsAllowedAppPaths } from "../electron/windows-allowed-apps";
 import { elevatedPowerShellFileArgs, wireSockCleanupScript, wireSockDirectScript, wireSockServiceScript } from "../electron/wiresock-service";
 import fs from "fs";
 import os from "os";
@@ -284,14 +285,16 @@ describe("WireSock no Windows", () => {
   });
 
   it("inclui o diretorio app do Discord para cobrir todos os subprocessos", () => {
-    const src = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
-    const fn = src.slice(src.indexOf("function windowsAllowedAppPaths"), src.indexOf("function stopWindowsRouteWatchdog"));
-    expect(fn).toContain("path.dirname(path.resolve(install.exePath))");
-    expect(fn).not.toContain("proton.findProtonConfgenExe()");
+    const apps = windowsAllowedAppPaths([
+      { flavour: "Discord", exePath: "C:\\Users\\Alice\\AppData\\Local\\Discord\\app-1.0.9275\\Discord.exe" },
+    ]);
+    expect(apps).toContain("C:\\Users\\Alice\\AppData\\Local\\Discord\\app-1.0.9275");
     // Nome sem barra o WireSock casa por trecho do nome do processo: "Update.exe" solto
     // poria no tunel o Update.exe de Slack/Teams, MicrosoftEdgeUpdate.exe, GoogleUpdate.exe.
-    expect(fn).toContain("windowsSquirrelUpdaterPath(path.resolve(install.exePath))");
-    expect(fn).not.toContain('apps.add("Update.exe")');
+    expect(apps).toContain("C:\\Users\\Alice\\AppData\\Local\\Discord\\Update.exe");
+    expect(apps).not.toContain("Update.exe");
+    const src = fs.readFileSync(path.resolve(process.cwd(), "electron/windows-allowed-apps.ts"), "utf8");
+    expect(src).not.toContain("proton.findProtonConfgenExe()");
   });
 
   it("fallback sem caminhos descobertos nao poe atualizadores de outros apps no tunel", () => {
