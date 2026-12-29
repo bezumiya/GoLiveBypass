@@ -1,7 +1,9 @@
 // Recria o window.golive do preload do Electron sobre o Tauri, com os mesmos canais.
 (() => {
   const T = () => window.__TAURI__;
-  const call = (channel, payload) => T().core.invoke('golive', { channel, payload: payload ?? null });
+  // O Tauri rejeita com o texto puro; a tela espera um Error, como no Electron
+  const call = (channel, payload) => T().core.invoke('golive', { channel, payload: payload ?? null })
+    .catch(e => { throw e instanceof Error ? e : new Error(String(e)); });
   const on = event => cb => { void T().event.listen(event, e => cb(e.payload)); };
   window.golive = {
     pickConf: () => call('config:pick'),

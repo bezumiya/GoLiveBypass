@@ -21,9 +21,13 @@ signal-hook = "0.3"
 tauri-plugin-dialog = "2"
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSNotification", "NSString", "NSOperation", "NSAppleEventManager", "NSAppleEventDescriptor", "NSError", "NSLocale", "block2"] }
+objc2-foundation = { version = "0.3", features = ["NSNotification", "NSString", "NSOperation", "NSAppleEventManager", "NSAppleEventDescriptor", "objc2-core-services", "NSError", "NSLocale", "block2"] }
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace"] }
 block2 = "0.6"
+
+[features]
+# Só para testar a janela numa máquina em uso: simula túnel, Discord e item de login.
+sandbox = []
 
 [dev-dependencies]
 tempfile = "3"
