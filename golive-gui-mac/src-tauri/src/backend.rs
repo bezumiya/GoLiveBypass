@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ const UPDATE: Duration = Duration::from_secs(6 * 3600);
 const PLAN_CACHE: Duration = Duration::from_secs(30 * 60);
 /// Sair espera a operação em andamento até este prazo; depois derruba o túnel assim mesmo.
 const QUIT_WAIT: Duration = Duration::from_secs(45);
+/// Prazo da saída inteira, com o pedido de senha que o macOS pode mostrar ao derrubar o túnel.
+const QUIT_TOTAL: Duration = Duration::from_secs(90);
 const APP_MANAGEMENT_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,20 +514,35 @@ impl Backend {
     }
 
     /// Derruba o túnel e bloqueia novas operações. Quem chamar de novo espera a primeira terminar.
-    pub fn shutdown(&self) {
+    pub fn shutdown(self: &Arc<Self>) {
+        self.shutdown_within(QUIT_TOTAL);
+    }
+
+    pub(crate) fn shutdown_within(self: &Arc<Self>, total: Duration) {
+        let until = Instant::now() + total;
         let mut done = lock(&self.quit);
         if *done {
             return;
         }
         self.st().deferred = false;
         let op = lock(&self.op);
-        let (mut op, _) = self.op_done.wait_timeout_while(op, QUIT_WAIT, |op| op.busy).unwrap_or_else(PoisonError::into_inner);
+        let (mut op, _) = self.op_done.wait_timeout_while(op, QUIT_WAIT.min(total), |op| op.busy).unwrap_or_else(PoisonError::into_inner);
         op.busy = true;
         op.seq += 1;
         drop(op);
-        self.bring_down_quietly();
+        let (tx, rx) = mpsc::channel();
+        let me = self.clone();
+        thread::spawn(move || {
+            me.bring_down_quietly();
+            let _ = tx.send(());
+        });
+        let in_time = rx.recv_timeout(until.saturating_duration_since(Instant::now())).is_ok();
         *done = true;
-        self.log.info("app", "encerrado", &[]);
+        if in_time {
+            self.log.info("app", "encerrado", &[]);
+        } else {
+            self.log.warn("app", "encerrado sem confirmar que o túnel caiu", &[]);
+        }
     }
 
     /// Restaura o último estado. Roda fora da thread principal.
@@ -698,8 +715,16 @@ impl Backend {
         let Some(account) = self.account() else { return };
         let Some(_slot) = Slot::take(&self.proton_busy) else { return };
         let current = self.load().get("protonServer").and_then(|s| s["server"].as_str().map(String::from));
-        self.say(format!("A rota {} parou de responder; procurando outra…", current.as_deref().unwrap_or("atual")));
+        // A sonda leva segundos: a pessoa pode ter desativado, ou o app estar saindo
+        let wanted = || {
+            let st = self.st();
+            st.active && !st.deferred
+        };
         self.exclusive(|| {
+            if !wanted() {
+                return;
+            }
+            self.say(format!("A rota {} parou de responder; procurando outra…", current.as_deref().unwrap_or("atual")));
             let opts = FetchOpts { username: account.username, exclude: current.into_iter().collect(), ..Default::default() };
             let r = self.run_fetch(opts, &|_| {});
             if !r.ok {
@@ -707,10 +732,14 @@ impl Backend {
                 self.say(format!("Troca de rota falhou: {}{detail}", r.error));
                 return;
             }
+            if !wanted() {
+                return;
+            }
             self.push_phase(Phase::Activating, None);
             let _ = self.host.tunnel(Action::Down);
             match self.host.tunnel(Action::Up) {
                 Ok(()) => {
+                    self.st().active = true;
                     let server = r.chosen.map_or("outra".into(), |c| c.server);
                     self.say(format!("Rota trocada para {server}; o Discord reconecta sozinho."));
                 }

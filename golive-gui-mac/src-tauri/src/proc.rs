@@ -73,8 +73,9 @@ pub fn run(cmd: &str, args: &[&str], stdin: Option<&str>, timeout: Duration) -> 
                 pause = (pause * 2).min(Duration::from_millis(50));
             }
             _ => {
+                // O sudo roda como root e ignora o nosso kill: recolher aqui prenderia a chamada
                 let _ = child.kill();
-                let _ = child.wait();
+                thread::spawn(move || child.wait());
                 break (None, true);
             }
         }

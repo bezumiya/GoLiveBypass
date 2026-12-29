@@ -430,6 +430,7 @@ Beta do app do Mac reescrito em Rust (Tauri 2), no lugar do Electron. Janela, da
 
 - **O app não usa mais Electron.** O DMG universal (Apple Silicon e Intel) cai para cerca de 23 MB. Na primeira ativação o app pede a senha de administrador uma vez, porque os binários do WireGuard mudaram desde a 0.8.1.
 - **O Discord só reabre quando o túnel já responde.** A frio, o servidor da Proton derruba as conexões por uns 5 segundos depois de conectar, e o Discord reabria nesse intervalo.
+- **Exige macOS 13 ou superior**, como o README já pedia. No macOS 11 e 12 esta versão não abre.
 - Se o app cair com o bypass ligado, ao reabrir ele assume o túnel que ficou no ar, sem reiniciar o Discord.
 - A troca automática de servidor não dispara quando o Mac está sem internet nenhuma.
 - Suspender ou desligar o Mac espera o túnel cair. Sair no meio de uma ativação espera ela terminar e então derruba o túnel.
@@ -437,6 +438,7 @@ Beta do app do Mac reescrito em Rust (Tauri 2), no lugar do Electron. Janela, da
 ### Corrigido
 
 - **Escolha manual de rota e conf do celular:** o servidor era recusado ("não passou no teste") quando só o medidor da Cloudflare respondia HTTP 403. Agora o teste confere o próprio Discord nesse caso.
+- Desativar no instante em que o app trocava de servidor podia religar o túnel sozinho.
 - **Vencord com a instalação nova do Discord**, em que o `Discord.app` é só o iniciador e o app de verdade fica em `~/Library/Application Support/discord` (mesma correção do #543).
 
 ## [macos-0.9.0] - não lançada

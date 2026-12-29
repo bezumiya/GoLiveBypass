@@ -36,6 +36,9 @@ struct Mac {
     /// Quantas medidas da saída já tinham sido feitas quando o Discord reabriu.
     measures: AtomicU32,
     measures_at_restart: AtomicU32,
+    /// Desativa enquanto a sonda da rota ainda espera resposta.
+    deactivate_in_probe: Mutex<Option<Arc<Backend>>>,
+    slow_down: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -57,6 +60,7 @@ impl Host for Fake {
                 self.0.routes_active.store(true, SeqCst);
             }
             Action::Down => {
+                if self.0.slow_down.load(SeqCst) { thread::sleep(Duration::from_secs(2)); }
                 if self.0.fail_down.load(SeqCst) { return Err(Failure { error: "wg_failed".into(), detail: Some("preso".into()) }); }
                 self.0.routes_active.store(false, SeqCst);
             }
@@ -79,6 +83,9 @@ impl Host for Fake {
     fn can_modify_discord(&self) -> bool { true }
     fn exit_info(&self, _: u32) -> Option<ExitInfo> {
         self.0.measures.fetch_add(1, SeqCst);
+        if let Some(b) = self.0.deactivate_in_probe.lock().unwrap().take() {
+            b.handle("tunnel:deactivate", json!({"now": true})).unwrap();
+        }
         (!self.0.route_dead.load(SeqCst)).then(|| ExitInfo { ip: "203.0.113.5".into(), country: Some("US".into()) })
     }
     fn ping(&self) -> Option<u32> { Some(42) }
@@ -347,6 +354,27 @@ fn rota_morta_troca_de_servidor_sem_reiniciar_o_discord() {
     assert_eq!(t.mac.fetches.lock().unwrap()[0].exclude, ["US-FREE#1"]);
     assert_eq!(t.settings()["protonServer"]["server"], "US-FREE#2");
     assert!(t.mac.events.lock().unwrap().iter().any(|e| e.0 == "proton:route" && e.1["server"] == "US-FREE#2"));
+}
+
+#[test]
+fn desativar_durante_a_sonda_cancela_a_troca_de_rota() {
+    let t = T::new(json!({})).login().active();
+    t.set(&t.mac.route_dead, true);
+    t.b.run_task(Task::Failover);
+    t.b.run_task(Task::Failover);
+    *t.mac.deactivate_in_probe.lock().unwrap() = Some(t.b.clone());
+    t.b.run_task(Task::Failover);
+    assert_eq!(t.did(), ["down"]);
+    assert!(!t.mac.routes_active.load(SeqCst));
+}
+
+#[test]
+fn sair_nao_espera_para_sempre_o_tunel_cair() {
+    let t = T::new(json!({})).active();
+    t.set(&t.mac.slow_down, true);
+    let start = Instant::now();
+    t.b.shutdown_within(Duration::from_millis(100));
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
