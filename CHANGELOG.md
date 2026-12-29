@@ -422,6 +422,23 @@ Versão estável que consolida a `2.0.21-beta-1` e a `2.0.21-beta-2`, sem mudan�
 
 - Relatos sem log, sem versão atual ou com causa dependente de ambiente/reputação de IP (#377, #378, #398, #403, #405, #409, #410, #414, #420, #421, #422, #424, #432, #448, #456, #457) seguem abertos para reteste ou informação do autor. As correções de login Proton 5003 (#437 a #442, #446, #458), injeção legada no Canary (#379) e "checking for updates" (#450) já vieram na 2.0.17 e não foram alteradas aqui.
 
+## [macos-0.10.0-beta-1] - não lançada
+
+Beta do app do Mac reescrito em Rust (Tauri 2), no lugar do Electron. Janela, dados, sessão Proton e helper continuam os mesmos.
+
+### Alterado
+
+- **O app não usa mais Electron.** O DMG universal (Apple Silicon e Intel) cai para cerca de 23 MB. Na primeira ativação o app pede a senha de administrador uma vez, porque os binários do WireGuard mudaram desde a 0.8.1.
+- **O Discord só reabre quando o túnel já responde.** A frio, o servidor da Proton derruba as conexões por uns 5 segundos depois de conectar, e o Discord reabria nesse intervalo.
+- Se o app cair com o bypass ligado, ao reabrir ele assume o túnel que ficou no ar, sem reiniciar o Discord.
+- A troca automática de servidor não dispara quando o Mac está sem internet nenhuma.
+- Suspender ou desligar o Mac espera o túnel cair. Sair no meio de uma ativação espera ela terminar e então derruba o túnel.
+
+### Corrigido
+
+- **Escolha manual de rota e conf do celular:** o servidor era recusado ("não passou no teste") quando só o medidor da Cloudflare respondia HTTP 403. Agora o teste confere o próprio Discord nesse caso.
+- **Vencord com a instalação nova do Discord**, em que o `Discord.app` é só o iniciador e o app de verdade fica em `~/Library/Application Support/discord` (mesma correção do #543).
+
 ## [macos-0.9.0] - não lançada
 
 Relato de bug no macOS, igual ao da GUI Windows/Linux.
