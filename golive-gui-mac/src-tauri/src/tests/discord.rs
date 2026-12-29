@@ -38,23 +38,39 @@ fn launcher_novo_usa_a_maior_versao_com_asar() {
 }
 
 #[test]
-fn fakenitro_respeita_a_escolha_da_pessoa() {
+fn fakenitro_liga_uma_vez_e_depois_respeita_a_pessoa() {
     let h = tempfile::tempdir().unwrap();
+    let mark = h.path().join("cache/fakenitro-ligado");
     let p = settings_path(h.path());
     let read = || serde_json::from_str::<Value>(&fs::read_to_string(&p).unwrap()).unwrap();
-    assert!(enable_fakenitro_if_unset(h.path()));
-    assert_eq!(read()["plugins"]["FakeNitro"]["enabled"], true);
-    fs::write(&p, json!({"plugins": {"FakeNitro": {"enabled": false, "transformEmojis": true}}}).to_string()).unwrap();
-    assert!(!enable_fakenitro_if_unset(h.path()));
-    assert_eq!(read()["plugins"]["FakeNitro"], json!({"enabled": false, "transformEmojis": true}));
-    fs::write(&p, json!({"themeLinks": ["x"], "plugins": {"Other": {"enabled": true}}}).to_string()).unwrap();
-    assert!(enable_fakenitro_if_unset(h.path()));
-    assert_eq!(read(), json!({"themeLinks": ["x"], "plugins": {"Other": {"enabled": true}, "FakeNitro": {"enabled": true}}}));
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    // Ilegível: não reescreve nem gasta a única vez
     for bad in ["{quebrado", "[]", r#"{"plugins": 3}"#] {
         fs::write(&p, bad).unwrap();
-        assert!(!enable_fakenitro_if_unset(h.path()));
+        assert!(!enable_fakenitro_once(h.path(), &mark));
         assert_eq!(fs::read_to_string(&p).unwrap(), bad);
+        assert!(!mark.exists());
     }
+    // O Vencord grava "enabled": false em todo plugin na primeira abertura: não é escolha de ninguém
+    fs::write(&p, json!({"themeLinks": ["x"], "plugins": {"Other": {"enabled": false}, "FakeNitro": {"enabled": false, "transformEmojis": true}}}).to_string()).unwrap();
+    assert!(enable_fakenitro_once(h.path(), &mark));
+    assert_eq!(read(), json!({"themeLinks": ["x"], "plugins": {"Other": {"enabled": false}, "FakeNitro": {"enabled": true, "transformEmojis": true}}}));
+    // Desligado depois disso, é escolha da pessoa
+    fs::write(&p, json!({"plugins": {"FakeNitro": {"enabled": false}}}).to_string()).unwrap();
+    assert!(!enable_fakenitro_once(h.path(), &mark));
+    assert_eq!(read()["plugins"]["FakeNitro"]["enabled"], false);
+}
+
+#[test]
+fn fakenitro_sem_configuracao_ou_ja_ligado() {
+    let h = tempfile::tempdir().unwrap();
+    let mark = h.path().join("cache/fakenitro-ligado");
+    assert!(enable_fakenitro_once(h.path(), &mark));
+    let text = fs::read_to_string(settings_path(h.path())).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["plugins"]["FakeNitro"]["enabled"], true);
+    fs::remove_file(&mark).unwrap();
+    assert!(!enable_fakenitro_once(h.path(), &mark), "já ligado: nada muda");
+    assert!(mark.exists());
 }
 
 #[test]
@@ -83,5 +99,5 @@ fn ja_injetado_nao_baixa_nada() {
     let a = app(h.path().join("Discord.app"), false);
     fs::write(a.join("Contents/Resources/_app.asar"), "").unwrap();
     assert!(inject(h.path(), &a, &h.path().join("c"), &|_| {}).is_ok());
-    assert!(!h.path().join("c").exists());
+    assert!(!h.path().join("c/VencordInstallerCli-darwin").exists());
 }

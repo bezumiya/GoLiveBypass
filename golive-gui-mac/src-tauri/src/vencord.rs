@@ -44,8 +44,13 @@ pub fn settings_path(home: &Path) -> PathBuf {
     home.join("Library/Application Support/Vencord/settings/settings.json")
 }
 
-/// Liga o FakeNitro só se a pessoa nunca escolheu nada para ele. Devolve se o arquivo mudou.
-pub fn enable_fakenitro_if_unset(home: &Path) -> bool {
+/// Liga o FakeNitro uma única vez; `mark` guarda que isso já foi feito e, daí em diante, vale o
+/// que a pessoa escolher no Vencord. O "enabled": false que já estiver lá não conta como escolha:
+/// o Vencord grava isso em todo plugin na primeira abertura. Devolve se o arquivo mudou.
+pub fn enable_fakenitro_once(home: &Path, mark: &Path) -> bool {
+    if mark.exists() {
+        return false;
+    }
     let p = settings_path(home);
     let mut s: Value = match fs::read_to_string(&p) {
         Ok(t) => serde_json::from_str(&t).unwrap_or(Value::Null),
@@ -56,12 +61,16 @@ pub fn enable_fakenitro_if_unset(home: &Path) -> bool {
     let Some(root) = s.as_object_mut() else { return false };
     let Some(plugins) = root.entry("plugins").or_insert_with(|| json!({})).as_object_mut() else { return false };
     let Some(nitro) = plugins.entry("FakeNitro").or_insert_with(|| json!({})).as_object_mut() else { return false };
-    if nitro.get("enabled").is_some_and(Value::is_boolean) {
-        return false;
+    let changed = nitro.insert("enabled".into(), true.into()) != Some(true.into());
+    if changed {
+        let _ = fs::create_dir_all(p.parent().unwrap());
+        if fs::write(&p, serde_json::to_string_pretty(&s).unwrap()).is_err() {
+            return false;
+        }
     }
-    nitro.insert("enabled".into(), true.into());
-    let _ = fs::create_dir_all(p.parent().unwrap());
-    fs::write(&p, serde_json::to_string_pretty(&s).unwrap()).is_ok()
+    let _ = fs::create_dir_all(mark.parent().unwrap());
+    let _ = fs::write(mark, "");
+    changed
 }
 
 fn installer(cache: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, InjectError> {
@@ -83,10 +92,10 @@ fn installer(cache: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, InjectError> {
     Ok(cli)
 }
 
-/// Injeta o Vencord, se ainda não estiver, e liga o FakeNitro se a pessoa nunca mexeu nele. O
+/// Injeta o Vencord, se ainda não estiver, e liga o FakeNitro na primeira vez. O
 /// app do Discord só é tocado depois de a permissão de Gerenciamento de Apps estar confirmada.
 pub fn inject(home: &Path, app: &Path, cache: &Path, log: &dyn Fn(&str)) -> Result<(), InjectError> {
-    let nitro = || match enable_fakenitro_if_unset(home) {
+    let nitro = || match enable_fakenitro_once(home, &cache.join("fakenitro-ligado")) {
         true => "FakeNitro ligado.",
         false => "FakeNitro mantido como você deixou no Vencord.",
     };
