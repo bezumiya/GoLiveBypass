@@ -1,0 +1,10 @@
+socks5://maria:***@host.com:1080
+Proxy-Authorization: ***
+x *** y
+GET https://gateway.discord.gg/?<params> HTTP
+<email> /Users/<usuario>/x /home/<usuario> C:\Users\<usuario>\App
+nome:<usuario> usuario=<usuario> usuário:<usuario>, user:<usuario>
+as another user: Not authorized
+another user: name=<usuario>
+username=<usuario>;fim
+xuser: abc

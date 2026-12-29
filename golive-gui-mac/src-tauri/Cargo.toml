@@ -10,11 +10,23 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2.13", features = ["macos-private-api", "tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+serde = { version = "1", features = ["derive"] }
+regex = "1"
+sha2 = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+qrcode = { version = "0.14", default-features = false }
+signal-hook = "0.3"
+tauri-plugin-dialog = "2"
+objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSNotification", "NSString", "NSOperation", "block2"] }
+objc2-foundation = { version = "0.3", features = ["NSNotification", "NSString", "NSOperation", "NSAppleEventManager", "NSAppleEventDescriptor", "NSError", "NSLocale", "block2"] }
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace"] }
 block2 = "0.6"
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = "s"

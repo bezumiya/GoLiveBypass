@@ -1,0 +1,11 @@
+[19/11/2026 - 12:00:00] [info][app] inicio | versao=0.9.0
+[19/11/2026 - 12:00:01] [info][app] inicio de operacao serializada | operation=proton:fetch
+[19/11/2026 - 12:00:09] [info][proton] servidor ótimo selecionado | server=US-FREE#51 ping=116
+[19/11/2026 - 12:00:09] [info][app] fim de operacao serializada | operation=proton:fetch resultado=ok duracao_ms=8123
+[19/11/2026 - 12:01:00] [info][app] inicio de operacao serializada | operation=tunnel:activate
+[19/11/2026 - 12:01:20] [warn][tunnel] ativacao falhou | erro=handshake_timeout detalhe=áááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááá
+[19/11/2026 - 12:01:20] [warn][app] Falha ao ativar: handshake_timeout (x2, ate 12:01:22)
+[19/11/2026 - 12:01:20] [warn][ui] erro.exibido | canal=tunnel:activate codigo=handshake_timeout mensagem=sem resposta codigo=1 fim (x2, ate 12:01:22)
+[19/11/2026 - 12:01:20] [info][app] fim de operacao serializada | operation=tunnel:activate resultado=erro duracao_ms=20050
+linha solta
+[19/11/2026 - 12:02:00] [info][app] inicio de operacao serializada | operation=vencord:retry

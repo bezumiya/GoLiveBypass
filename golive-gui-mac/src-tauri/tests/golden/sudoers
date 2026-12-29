@@ -1,0 +1,2 @@
+Defaults!/Library/PrivilegedHelperTools/GoLiveBypass/helper !requiretty
+%admin ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/GoLiveBypass/helper up, /Library/PrivilegedHelperTools/GoLiveBypass/helper down
