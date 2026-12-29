@@ -15,6 +15,7 @@
     "release:mac": "node scripts/release-mac.mjs"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "electron": "^33.0.0",
     "electron-builder": "^25.0.0",
     "typescript": "^5.6.0",
