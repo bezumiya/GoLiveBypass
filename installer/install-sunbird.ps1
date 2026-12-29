@@ -131,7 +131,7 @@ if ([string]::IsNullOrWhiteSpace($SunbirdDir)) {
         (Join-Path $env:LOCALAPPDATA "sunbird"),
         (Join-Path $env:APPDATA "sunbird")
     )
-    $found = $candidates | Where-Object { Test-Path (Join-Path $_ "plugins") -or (Test-Path (Join-Path $_ "plugins.json")) } | Select-Object -First 1
+    $found = $candidates | Where-Object { (Test-Path (Join-Path $_ "plugins")) -or (Test-Path (Join-Path $_ "plugins.json")) } | Select-Object -First 1
     $SunbirdDir = if ($found) { $found } else { $candidates[0] }
 }
 
