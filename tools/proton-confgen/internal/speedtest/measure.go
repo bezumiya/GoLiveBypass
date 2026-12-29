@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	downloadBytes = 4 * 1024 * 1024
-	uploadBytes   = 1024 * 1024
-	speedEndpoint = "https://speed.cloudflare.com"
+	downloadBytes      = 4 * 1024 * 1024
+	uploadBytes        = 1024 * 1024
+	speedEndpoint      = "https://speed.cloudflare.com"
+	speedTestUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 type Measurement struct {
@@ -106,6 +107,8 @@ func request(ctx context.Context, client *http.Client, method, url string, body 
 		return 0, err
 	}
 	req.Header.Set("Cache-Control", "no-store")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("User-Agent", speedTestUserAgent)
 	if method == http.MethodPost {
 		req.ContentLength = int64(len(body))
 		req.Header.Set("Content-Type", "application/octet-stream")

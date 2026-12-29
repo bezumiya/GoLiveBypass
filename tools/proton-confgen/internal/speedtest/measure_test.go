@@ -193,3 +193,23 @@ func TestSelectionDoesNotPromotePartialResultAfterGlobalDeadline(t *testing.T) {
 		t.Fatalf("partial result was promoted: %+v", got)
 	}
 }
+
+func TestRequestSetsNonGoUserAgentAndAcceptHeaders(t *testing.T) {
+	var seenUA, seenAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA = r.Header.Get("User-Agent")
+		seenAccept = r.Header.Get("Accept")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	if _, err := request(context.Background(), srv.Client(), http.MethodGet, srv.URL+"/__down?bytes=0", nil, 0); err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if seenUA == "" || seenUA != speedTestUserAgent {
+		t.Fatalf("User-Agent = %q, want %q", seenUA, speedTestUserAgent)
+	}
+	if seenAccept != "*/*" {
+		t.Fatalf("Accept = %q, want */*", seenAccept)
+	}
+}

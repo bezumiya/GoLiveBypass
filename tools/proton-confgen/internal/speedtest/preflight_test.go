@@ -199,6 +199,68 @@ func TestProbeHTTPRequiresDiscordOnlyWhenRequested(t *testing.T) {
 	}
 }
 
+func TestProbeHTTPFallsBackToDiscordGatewayOnCloudflare403Or429(t *testing.T) {
+	for _, blockStatus := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprintf("status_%d", blockStatus), func(t *testing.T) {
+			var requested []string
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requested = append(requested, req.URL.String())
+				if req.URL.String() == speedEndpoint+"/__down?bytes=0" {
+					return &http.Response{
+						StatusCode: blockStatus,
+						Body:       io.NopCloser(strings.NewReader("blocked")),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"url":"wss://gateway.discord.gg"}`)),
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			})}
+
+			if err := probeHTTP(context.Background(), client, false); err != nil {
+				t.Fatalf("preflight should pass via Discord gateway fallback on %d, got: %v", blockStatus, err)
+			}
+			if len(requested) != 2 || requested[1] != discordGatewayEndpoint {
+				t.Fatalf("expected fallback to Discord gateway, got: %v", requested)
+			}
+
+			// Com requireDiscord=true, o fallback ja valida o Discord sem requisicao duplicada.
+			requested = nil
+			if err := probeHTTP(context.Background(), client, true); err != nil {
+				t.Fatalf("Discord-required preflight failed after fallback: %v", err)
+			}
+			if len(requested) != 2 {
+				t.Fatalf("expected 2 requests without duplicate Discord call, got %d: %v", len(requested), requested)
+			}
+		})
+	}
+}
+
+func TestProbeHTTPRejectsWhenBothCloudflareAndDiscordFail(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader("blocked")),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})}
+
+	err := probeHTTP(context.Background(), client, false)
+	if class, step := FailureOf(err); class != "http_403" || step != stepPreflight {
+		t.Fatalf("generic preflight FailureOf() = %q/%q (err=%v), want http_403/preflight", class, step, err)
+	}
+
+	err = probeHTTP(context.Background(), client, true)
+	if class, step := FailureOf(err); class != "http_403" || step != stepDiscord {
+		t.Fatalf("Discord preflight FailureOf() = %q/%q (err=%v), want http_403/discord", class, step, err)
+	}
+}
+
 func TestProbeCandidateRejectsMalformedPeerBeforeOpeningTunnel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
