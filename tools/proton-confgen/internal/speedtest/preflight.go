@@ -62,11 +62,31 @@ func probeCandidate(ctx context.Context, privateKey string, server api.LogicalSe
 	return withHandshake(probeHTTP(probeCtx, client, requireDiscord), handshook)
 }
 
+func isEndpointBlockError(err error) bool {
+	class, _ := FailureOf(err)
+	return class == "http_403" || class == "http_429"
+}
+
 func probeHTTP(ctx context.Context, client *http.Client, requireDiscord bool) error {
+	discordVerified := false
 	if _, err := request(ctx, client, http.MethodGet, speedEndpoint+"/__down?bytes=0", nil, 0); err != nil {
-		return failureAt(err, stepPreflight)
+		if !isEndpointBlockError(err) {
+			return failureAt(err, stepPreflight)
+		}
+		// O WAF/rate-limit da Cloudflare em speed.cloudflare.com (403/429) em IPs
+		// gratuitos da Proton não indica túnel quebrado: confirma o túnel contra o
+		// gateway HTTPS do próprio Discord.
+		if _, discordErr := request(ctx, client, http.MethodGet, discordGatewayEndpoint, nil, -1); discordErr != nil {
+			if requireDiscord {
+				failure := failureAt(discordErr, stepDiscord)
+				failure.err = errors.New("Discord HTTPS inacessível pelo túnel")
+				return failure
+			}
+			return failureAt(err, stepPreflight)
+		}
+		discordVerified = true
 	}
-	if !requireDiscord {
+	if !requireDiscord || discordVerified {
 		return nil
 	}
 	if _, err := request(ctx, client, http.MethodGet, discordGatewayEndpoint, nil, -1); err != nil {
