@@ -4,6 +4,16 @@ Todas as mudanças notáveis deste projeto são documentadas aqui. O formato seg
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento
 segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Unreleased]
+
+### Corrigido
+
+- **"Otimizar rota" que falha com o bypass ligado volta para a rota de antes.** Para medir, o app desliga o túnel. Quando a medição falhava, ele continuava desligado até a pessoa ativar de novo. No Windows o Discord ficava fechado, e no Linux ficava aberto sem o bypass. Agora o app religa a rota que estava em uso e reabre o Discord, sem mudar a rota salva nem as preferências. Se ela também não subir, a mensagem conta as duas falhas. No Linux, a senha do `sudo` continua sendo pedida uma vez só. Cancelar o teste continua igual: quem estava com o bypass ligado fica sem ele até ativar de novo. O plugin e o app do Mac não tinham esse problema.
+- **A recusa do site de medição não vira mais erro.** No fim de dezembro, o `speed.cloudflare.com` passou a responder HTTP 403 para parte das rotas gratuitas (#542). Quando ele recusava a maioria e nenhuma rota era medida, o teste terminava em erro, mesmo com uma rota boa salva. Agora a rota salva continua valendo e a tela diz que o site recusou o teste, sem mostrar a velocidade antiga como se fosse nova. Com o bypass desligado, quem não tem uma rota salva que sirva recebe uma escolhida sem medição, como em "Continuar sem medição". No plugin e no app do Mac a recusa ainda aparece como erro.
+- **A verificação rápida não repete mais a rota recusada.** Ela testava de novo, uma por uma, todas as rotas que falhavam, até as que o site tinha acabado de recusar. Agora a rota que termina em HTTP 4xx fica fora dessa repetição, e as outras falhas continuam tendo a segunda chance. O plugin no Linux só recebe isso quando o helper embutido nele for refeito.
+- **Windows: depois da medição, a rota fica e o cliente certo reabre.** A troca automática podia passar por cima da rota que tinha acabado de entrar. Ela contava como queda o Discord aberto à mão durante o teste, e também uma falha percebida logo antes dele. Um cliente que o app só encontra enquanto está aberto, como um portátil, não voltava depois da medição. E desativar pela bandeja logo depois de clicar em "Otimizar rota" podia deixar a janela mostrando o bypass como ativo.
+- **O aviso "Nenhuma rota respondeu ao ping" só aparece quando é verdade.** Ele também aparecia quando as rotas respondiam ao ping e só a medição falhava, e tomava o lugar do resultado na tela.
+
 ## [2.0.24] - 2026-12-26
 
 Versão estável que reúne os PRs #538 e #539 e adiciona suporte nativo ao **Discord Sunbird** na GUI (Windows e Linux): reabertura correta do Discord Phoenix/Sunbird quando ele estava em uso (#530, #537), clientes paralelos (Vesktop, Equibop, Legcord, Serein, RustCord, Sunbird) abertos soltos do app no Windows, fim do spam de recusas do `sudo` no journal do Linux (#532), e detecção/seleção/isolamento do Sunbird diretamente no seletor de cliente Discord.

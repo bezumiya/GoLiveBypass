@@ -1729,6 +1729,9 @@ async function deactivateAll(options: { manterDiscordAberto?: boolean } = {}) {
       // pouco antes desta desativacao e nao pode sobreviver a ela.
       if ((hadWireSock || (await isWireSockActiveAsync())) && options.manterDiscordAberto && (await discordIsRunningAsync())) {
         clearSessionMarker();
+        pararWgStatsWatchdog();
+        stopWindowsRouteWatchdog();
+        windowsRouteStarted = false;
         windowsRouteState = "inactive";
         agendarDesativacaoAdiada();
         return;
@@ -2457,6 +2460,7 @@ async function collectProtonFailoverSample(generation: number): Promise<void> {
   const settings = readSharedSettings();
   if (settings.vpnMode === "custom" || settings.protonAutoFailover === false) return;
 
+  const routeGeneration = windowsRouteGeneration;
   let sample;
   let semRespostaSeguidos: number | undefined;
   if (IS_LINUX) {
@@ -2469,6 +2473,12 @@ async function collectProtonFailoverSample(generation: number): Promise<void> {
       statsFailureEvidence: /namespace inativo|sem peer|interface .*inativ/i.test(stats.error || ""),
     };
   } else if (IS_WINDOWS) {
+    // Com a rota parada pelo proprio app (medicao, troca manual), um Discord aberto a mao nao e
+    // queda. Sem rota no ar, a tentativa de troca descartaria as reservas a toa.
+    if (windowsRouteState !== "active" || !windowsRouteStarted) {
+      tracker.observe("unknown");
+      return;
+    }
     // Um unico tasklist responde "o Discord esta aberto" e "o WireSock esta vivo". Se ele falhar,
     // cada pergunta cai no caminho proprio, como antes.
     const imagens = await listRunningImageNamesAsync();
@@ -2496,8 +2506,7 @@ async function collectProtonFailoverSample(generation: number): Promise<void> {
       // pode estar apenas indeterminado. Só o estado explicitamente
       // desconectado deve transformar essa falha diagnóstica em uma amostra
       // negativa; assim não trocamos uma rota por causa de um timeout local.
-      tunnelActive: windowsRouteState === "active" && windowsRouteStarted &&
-        (tunnelActive || wireSock.state !== "disconnected"),
+      tunnelActive: tunnelActive || wireSock.state !== "disconnected",
       stats,
       wireSock,
       trafficIncreasing,
@@ -2518,7 +2527,11 @@ async function collectProtonFailoverSample(generation: number): Promise<void> {
     });
   }
   if (!observation.trigger || generation !== protonFailoverGeneration) return;
-  await withWireSockLifecycle("failover-proton", () => attemptProtonFailover(generation));
+  await withWireSockLifecycle("failover-proton", async () => {
+    // Na espera pela fila, uma medicao pode ter mudado a rota que falhou. A de agora conta do zero.
+    if (routeGeneration !== windowsRouteGeneration) return tracker.reset();
+    await attemptProtonFailover(generation);
+  });
 }
 
 function stopProtonFailoverMonitor(): void {
@@ -4917,11 +4930,15 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
         return { success: true, deferred: true };
       }
       sendProgress({ phase: "ping", total: 0, tested: 0, succeeded: 0 });
+      // Um cliente portatil so e achado pelo processo aberto: esta lista completa a de depois da medicao.
+      let installsBeforeClose: DiscordInstall[] = [];
       // Do not benchmark beside the active Proton tunnel: limited accounts can
       // evict the existing connection, and current traffic biases measurements.
       if (speedTest) {
         try {
           if (IS_WINDOWS && (status === "ACTIVE" || (await isWireSockActiveAsync()))) {
+            installsBeforeClose = await getDiscordInstallsAsync({ allowStale: true });
+            if (signal.aborted) return { success: false, cancelled: true };
             beginWindowsRouteOperation();
             stopWindowsRouteWatchdog();
             pararWgStatsWatchdog();
@@ -4944,36 +4961,57 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
       }
 
       if (signal.aborted) return { success: false, cancelled: true };
-      let gen: Awaited<ReturnType<typeof proton.generateOptimalProtonConfig>>;
-      try {
-        gen = await proton.generateOptimalProtonConfig(settingsDir(), {
-          username,
-          countries: country || undefined,
-          freeOnly,
-          autoPing,
-          avoidFreeMexico,
-          speedTest,
-          signal,
-          onProgress: sendProgress,
-        });
-      } catch (error) {
-        gen = { success: false, error: String((error as Error)?.message ?? error) };
-      }
-
-      if (signal.aborted) return { success: false, cancelled: true, error: status === "ACTIVE"
+      const generate = async (withSpeed: boolean): ReturnType<typeof proton.generateOptimalProtonConfig> => {
+        try {
+          return await proton.generateOptimalProtonConfig(settingsDir(), {
+            username,
+            countries: country || undefined,
+            freeOnly,
+            autoPing,
+            avoidFreeMexico,
+            speedTest: withSpeed,
+            signal,
+            onProgress: sendProgress,
+          });
+        } catch (error) {
+          return { success: false, error: String((error as Error)?.message ?? error) };
+        }
+      };
+      const cancelled = () => ({ success: false, cancelled: true, error: status === "ACTIVE"
         ? "Teste cancelado. Ative o Bypass para retomar a configuração salva."
-        : "Teste cancelado. A configuração anterior foi preservada." };
-      if (!gen.success) {
-        const paused = speedTest && status === "ACTIVE";
-        return { ...gen, error: `${gen.error || "Falha ao medir servidores."}${paused ? " O Discord permanece fechado; ative o Bypass para retomar a configuração salva." : ""}` };
-      }
+        : "Teste cancelado. A configuração anterior foi preservada." });
+      let gen = await generate(speedTest);
+      if (signal.aborted) return cancelled();
 
-      // The staged profile has been committed. Finish applying it before another lifecycle operation.
+      // Com o bypass ligado, o tunel desceu para medir. Se a medicao falhar, o bloco de
+      // reativacao abaixo religa a rota que estava em uso e reabre o Discord: o helper so
+      // troca o wireguard.conf quando da certo, e as preferencias nao mudam.
+      const resuming = !gen.success && speedTest && status === "ACTIVE";
+      const refused = gen.speedSourceRefused === true;
+      const failure = refused
+        ? "O site que mede a velocidade recusou o teste."
+        : (gen.error || "Falha ao medir servidores.").replace("; a rota anterior foi preservada", "").trim().replace(/([^.!?])$/, "$1.");
+      const quick = refused && !resuming;
+      if (quick) {
+        // O site recusou o teste, mas a rota salva continua valendo. So quem ainda nao tem
+        // uma que sirva recebe a escolha sem velocidade, a mesma do "Continuar sem medicao".
+        if (proton.canKeepSavedRoute(settingsDir(), previous, { username, country, avoidFreeMexico, plan: plan.status })) {
+          logger.info("proton", "medicao recusada pelo site; rota salva mantida", { server: previous.server });
+          return { success: true, speedSkipped: "kept" as const, server: previous.server, pingMs: previous.pingMs };
+        }
+        logger.info("proton", "medicao recusada pelo site; escolhendo sem medir", {});
+        gen = await generate(false);
+        if (signal.aborted) return cancelled();
+      }
+      if (!gen.success && !resuming) return { success: false, error: gen.error || "Falha ao medir servidores." };
+
+      // The new profile has been committed, or the previous route is coming back. Finish it before another lifecycle operation.
       operation.cancellable = false;
+      if (resuming) sendProgress({ ...lastProgress, phase: "resuming" });
       const saved = {
         ...gen,
         measurementUsername: username.trim().toLowerCase(),
-        ...(speedTest ? {
+        ...(speedTest && !quick ? {
           measurementVersion: proton.MEASUREMENT_CRITERION_VERSION,
           measuredAt: new Date().toISOString(),
           measurementCountry: country,
@@ -4981,7 +5019,7 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
           measurementAutoPing: autoPing,
         } : {}),
       };
-      if (!updateSharedSettings({
+      if (!resuming && !updateSharedSettings({
         protonCountry: country,
         protonFreeOnly: freeOnly,
         protonAutoPing: autoPing,
@@ -4992,22 +5030,23 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
       }
 
       if (status === "ACTIVE") {
-        logger.info("proton", "bypass ativo, iniciando nova rota antes de reabrir o Discord", { server: gen.server });
+        if (resuming) logger.warn("proton", "medicao falhou, voltando para a rota que estava em uso", { site_recusou: refused });
+        else logger.info("proton", "bypass ativo, iniciando nova rota antes de reabrir o Discord", { server: gen.server });
         try {
           if (IS_WINDOWS) {
-            const installs = await getDiscordInstallsAsync({ forceRefresh: true });
+            const installs = [...(await getDiscordInstallsAsync({ forceRefresh: true })), ...installsBeforeClose];
             const generation = beginWindowsRouteOperation();
             stopWindowsRouteWatchdog();
             await killDiscord();
             const recovery = await recoverWireSockNetwork();
             if (!recovery.ok) {
-              throw new Error(`a rota anterior não encerrou com segurança (${recovery.residual.join(", ") || recovery.error || "rede não validada"}). Use "Restaurar internet".`);
+              throw new Error(`${resuming ? "a rede não foi liberada" : "a rota anterior não encerrou com segurança"} (${recovery.residual.join(", ") || recovery.error || "rede não validada"}). Use "Restaurar internet".`);
             }
             assertWindowsRouteGeneration(generation);
             await startWireSockService(settingsDir(), undefined, windowsAllowedAppPaths(installs));
             await waitForWindowsRouteSettle(generation, "troca-rota-proton");
             if (!(await startDiscordAndConfirm(installs, "troca-rota-proton"))) {
-              throw new Error("a nova rota foi comprovada, mas o Discord não iniciou");
+              throw new Error(`${resuming ? "o túnel subiu" : "a nova rota foi comprovada"}, mas o Discord não iniciou`);
             }
             windowsRouteStarted = true;
             windowsRouteState = "active";
@@ -5058,11 +5097,24 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
             }
           }
           const error = String((err as Error)?.message ?? err);
+          if (resuming) {
+            logger.error("proton", "rota anterior nao voltou depois da medicao", { erro: error });
+            // O erro pode trazer a propria instrucao. Quem manda e o estado em que a rede ficou.
+            const cause = error.replace(/\s*(?:Use "?Restaurar internet"?|Feche o cliente)[^.]*\./g, "").replace(/[.\s]+$/, "");
+            const next = IS_WINDOWS && windowsRouteState === "recovery_required" ? "Use Restaurar internet." : "Ative o Bypass para tentar de novo.";
+            return { success: false, error: `${failure} A rota anterior também não voltou: ${cause}. ${next}` };
+          }
           logger.error("proton", "nova rota nao ficou pronta", { server: gen.server, erro: error });
           return { ...gen, success: false, error: `A rota ${gen.server ?? "selecionada"} nao ficou pronta: ${error}` };
         }
       }
-      return { ...saved };
+      if (resuming) {
+        if (!refused) return { success: false, resumed: true, error: `${failure} A rota anterior voltou e o Discord foi reaberto.` };
+        // Um .conf proprio tambem pode estar em uso: so da o nome quando e a rota salva.
+        const inUse = proton.matchesMeasuredProfile(settingsDir(), previous?.server, previous?.endpoint) ? previous : undefined;
+        return { success: true, resumed: true, speedSkipped: "kept" as const, server: inUse?.server, pingMs: inUse?.pingMs };
+      }
+      return { ...saved, ...(quick ? { speedSkipped: "quick" as const } : {}) };
     }).then((result) => {
     if (signal.aborted || ("cancelled" in result && result.cancelled)) {
       if (!event.sender.isDestroyed()) event.sender.send("proton-optimization-progress", { ...lastProgress, requestId, phase: "cancelled" });

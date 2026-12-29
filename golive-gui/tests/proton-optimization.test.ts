@@ -66,6 +66,7 @@ type Harness = {
   calls: Record<string, number>;
   coordinator: ProtonOptimizationCoordinator;
   sessions: Map<number, unknown>;
+  ctx: Record<string, any>;
   resolveGeneration?: () => void;
 };
 
@@ -214,7 +215,7 @@ function makeHarness(overrides: Record<string, any> = {}): Harness {
   const compiled = handlerSource();
   const factory = new Function("ctx", `with (ctx) { ${compiled}; return optimize; }`);
   const fn = factory(ctx);
-  return { run: (options = {}) => fn(event, options), settings, events, calls, coordinator, sessions };
+  return { run: (options = {}) => fn(event, options), settings, events, calls, coordinator, sessions, ctx };
 }
 
 function makeManualHarness(overrides: Record<string, any> = {}): ManualHarness {
@@ -443,6 +444,8 @@ describe("handler real de otimização Proton", () => {
     const h = makeHarness();
     const result = await h.run({ speedTest: true });
     expect(result).toMatchObject({ success: true, downloadMbps: 100, uploadMbps: 20 });
+    expect(result).not.toHaveProperty("speedSkipped");
+    expect(h.events.map(({ phase }) => phase)).not.toContain("resuming");
     expect(h.calls.generate).toBe(1);
     expect(h.settings.protonLastServer).toMatchObject({ measurementVersion: "test-v2", measurementUsername: "user@example.test" });
     expect(h.events.at(-1)).toMatchObject({ phase: "completed", requestId: expect.any(String) });
@@ -499,6 +502,301 @@ describe("handler real de otimização Proton", () => {
     expect(result.success).toBe(false);
     expect(h.settings.protonCountry).toBe("old");
     expect(h.settings.protonLastServer).toBeUndefined();
+  });
+
+  describe("medição que falha", () => {
+    const saved = {
+      server: "NL#7", endpoint: "198.51.100.7:51820", country: "NL", tier: "Free", pingMs: 200, downloadMbps: 12, uploadMbps: 6,
+      measurementUsername: "user@example.test", measurementVersion: "test-v2", measuredAt: "2026-12-20T10:00:00.000Z",
+    };
+    const settingsBefore = { protonUsername: "user@example.test", protonRoutePreference: "auto", protonLastServer: saved };
+    const timeout = { error: "nenhum candidato respondeu pelo túnel na verificação rápida (12 tempo_esgotado)" };
+    const refused = { error: "nenhum candidato respondeu pelo túnel na verificação rápida (12 http_403)", speedSourceRefused: true };
+    const resumedOrder = ["fecha-discord", "encerra-tunel", "fecha-discord", "encerra-tunel", "liga-tunel", "assenta", "abre-discord", "vigia"];
+
+    function failing(failure: Record<string, any>, overrides: Record<string, any> = {}, protonOverrides: Record<string, any> = {}) {
+      const asked: any[] = [];
+      const h = makeHarness({
+        proton: {
+          MEASUREMENT_CRITERION_VERSION: "test-v2",
+          canReuseMeasuredProfile: () => false,
+          matchesMeasuredProfile: () => true,
+          canKeepSavedRoute: () => true,
+          generateOptimalProtonConfig: async (_dir: string, { signal, onProgress, ...filters }: any) => {
+            asked.push({ ...filters, cancellable: signal instanceof AbortSignal, progress: typeof onProgress });
+            return filters.speedTest
+              ? { success: false, ...failure }
+              : { success: true, server: "US#9", endpoint: "198.51.100.9:51820", pingMs: 150 };
+          },
+          ...protonOverrides,
+        },
+        ...overrides,
+      });
+      Object.assign(h.settings, structuredClone(settingsBefore));
+      return { ...h, asked, speedTests: () => asked.map((filters) => filters.speedTest) };
+    }
+
+    function windowsActive(order: string[]) {
+      return {
+        IS_WINDOWS: true,
+        getStatusAsync: async () => "ACTIVE",
+        killDiscord: async () => { order.push("fecha-discord"); },
+        recoverWireSockNetwork: async () => { order.push("encerra-tunel"); return { ok: true, residual: [] }; },
+        startWireSockService: async () => { order.push("liga-tunel"); },
+        waitForWindowsRouteSettle: async () => { order.push("assenta"); },
+        startDiscordAndConfirm: async () => { order.push("abre-discord"); return true; },
+        startWindowsRouteWatchdog: () => { order.push("vigia"); },
+      };
+    }
+
+    it("com o bypass ligado, volta para a rota que estava em uso e reabre o Discord", async () => {
+      const order: string[] = [];
+      const h = failing(timeout, windowsActive(order));
+      await expect(h.run({ speedTest: true })).resolves.toEqual({
+        success: false,
+        resumed: true,
+        error: `${timeout.error}. A rota anterior voltou e o Discord foi reaberto.`,
+      });
+      expect(order).toEqual(resumedOrder);
+      expect([h.ctx.windowsRouteStarted, h.ctx.windowsRouteState]).toEqual([true, "active"]);
+      expect(h.speedTests()).toEqual([true]);
+      expect(h.settings).toEqual(settingsBefore);
+      expect(h.events.map(({ phase }) => phase)).toEqual(["ping", "resuming", "failed"]);
+    });
+
+    it("volta também quando o medidor estoura o tempo ou nem abre", async () => {
+      const order: string[] = [];
+      const error = "Tempo limite excedido (210s) ao executar proton-confgen.";
+      const h = failing(timeout, windowsActive(order), { generateOptimalProtonConfig: async () => { throw new Error(error); } });
+      await expect(h.run({ speedTest: true })).resolves
+        .toEqual({ success: false, resumed: true, error: `${error} A rota anterior voltou e o Discord foi reaberto.` });
+      expect(order).toEqual(resumedOrder);
+      expect(h.settings).toEqual(settingsBefore);
+    });
+
+    it("não repete que a rota anterior foi preservada", async () => {
+      const h = failing({ error: "nenhum servidor concluiu download e upload pelo túnel; a rota anterior foi preservada (6 tempo_esgotado)" }, windowsActive([]));
+      const result = await h.run({ speedTest: true });
+      expect(result.error).toBe("nenhum servidor concluiu download e upload pelo túnel (6 tempo_esgotado). A rota anterior voltou e o Discord foi reaberto.");
+    });
+
+    it("com o site recusando, volta para a mesma rota sem mostrar erro nem velocidade antiga", async () => {
+      const order: string[] = [];
+      const matches = vi.fn(() => true);
+      const h = failing(refused, windowsActive(order), { matchesMeasuredProfile: matches });
+      await expect(h.run({ speedTest: true })).resolves
+        .toEqual({ success: true, resumed: true, speedSkipped: "kept", server: "NL#7", pingMs: 200 });
+      expect(matches).toHaveBeenCalledExactlyOnceWith("/tmp/test-settings", "NL#7", "198.51.100.7:51820");
+      expect(order).toEqual(resumedOrder);
+      expect(h.speedTests()).toEqual([true]);
+      expect(h.settings).toEqual(settingsBefore);
+      expect(h.events.map(({ phase }) => phase)).toEqual(["ping", "resuming", "completed"]);
+    });
+
+    it.each([["outra rota salva", saved], ["nenhuma rota salva", undefined]])("não dá nome à rota quando o perfil em uso é um .conf próprio: %s", async (_nome, protonLastServer) => {
+      const order: string[] = [];
+      const h = failing(refused, windowsActive(order), { matchesMeasuredProfile: () => false, canKeepSavedRoute: () => false });
+      Object.assign(h.settings, { protonLastServer });
+      await expect(h.run({ speedTest: true })).resolves.toEqual({ success: true, resumed: true, speedSkipped: "kept" });
+      expect(order).toEqual(resumedOrder);
+      expect(h.speedTests()).toEqual([true]);
+    });
+
+    it.each([["a medição falha", timeout], ["o site recusa", refused], ["a medição dá certo", { success: true, server: "US#1" }]])("quando %s, reabre o cliente que só é achado enquanto está aberto", async (_nome, outcome) => {
+      const portable = { flavour: "Serein", resources: "", exePath: "D:\\Apps\\Serein\\Serein.exe" };
+      const seen: Record<string, unknown> = {};
+      let open = true;
+      const h = failing(outcome, {
+        ...windowsActive([]),
+        killDiscord: async () => { open = false; },
+        getDiscordInstallsAsync: async () => (open ? [portable] : []),
+        windowsAllowedAppPaths: (installs: unknown) => { seen.tunnel = installs; return []; },
+        startDiscordAndConfirm: async (installs: unknown) => { seen.reopened = installs; return true; },
+      });
+      await h.run({ speedTest: true });
+      expect(seen).toEqual({ tunnel: [portable], reopened: [portable] });
+    });
+
+    it("a lista lida antes de fechar só completa a de depois, que pode achar mais clientes", async () => {
+      const stable = { flavour: "Discord", resources: "", exePath: "C:\\Discord\\Discord.exe" };
+      const vesktop = { flavour: "Vesktop", resources: "", exePath: "D:\\Apps\\Vesktop\\Vesktop.exe" };
+      const readings = [[stable], [stable, vesktop]];
+      const seen: Record<string, unknown> = {};
+      const h = failing(timeout, {
+        ...windowsActive([]),
+        getDiscordInstallsAsync: async () => readings.shift() ?? [],
+        windowsAllowedAppPaths: (installs: unknown) => { seen.tunnel = installs; return []; },
+        startDiscordAndConfirm: async (installs: unknown) => { seen.reopened = installs; return true; },
+      });
+      await h.run({ speedTest: true });
+      expect(seen).toEqual({ tunnel: [stable, vesktop, stable], reopened: [stable, vesktop, stable] });
+    });
+
+    it("cancelar enquanto o app ainda lê a lista de clientes não fecha nada", async () => {
+      const order: string[] = [];
+      const h = failing(timeout, {
+        ...windowsActive(order),
+        getDiscordInstallsAsync: async () => { h.coordinator.cancel("cancela", 41); return []; },
+      });
+      await expect(h.run({ speedTest: true, requestId: "cancela" })).resolves.toMatchObject({ success: false, cancelled: true });
+      expect(order).toEqual([]);
+      expect(h.asked).toEqual([]);
+    });
+
+    // As limpezas, na ordem: antes de medir, ao religar e ao desfazer.
+    it.each([
+      ["o túnel não sobe", [true, true, true], "o túnel não subiu", true, "o túnel não subiu. Ative o Bypass para tentar de novo."],
+      ["o Discord não abre", [true, true, true], "", false, "o túnel subiu, mas o Discord não iniciou. Ative o Bypass para tentar de novo."],
+      ["a limpeza ao religar falha", [true, false, true], "", true, "a rede não foi liberada (wiresock-client.exe). Ative o Bypass para tentar de novo."],
+      ["as limpezas ao religar e ao desfazer falham", [true, false, false], "", true, "a rede não foi liberada (wiresock-client.exe). Use Restaurar internet."],
+      ["o erro do WireSock já traz instrução", [true, true, true], "Sobrou um processo. Use Restaurar internet antes de tentar novamente. [CODIGO]", true, "Sobrou um processo. [CODIGO]. Ative o Bypass para tentar de novo."],
+    ])("diz as duas falhas e uma instrução só quando a rota anterior não volta: %s", async (_nome, cleanups, startError, discordOpens, ending) => {
+      const pending = [...cleanups];
+      const h = failing(timeout, {
+        ...windowsActive([]),
+        recoverWireSockNetwork: async () => (pending.shift() ? { ok: true, residual: [] } : { ok: false, residual: ["wiresock-client.exe"] }),
+        startWireSockService: async () => { if (startError) throw new Error(startError); },
+        startDiscordAndConfirm: async () => discordOpens,
+      });
+      await expect(h.run({ speedTest: true })).resolves
+        .toEqual({ success: false, error: `${timeout.error}. A rota anterior também não voltou: ${ending}` });
+      expect(h.ctx.windowsRouteStarted).toBe(false);
+      expect(h.settings).toEqual(settingsBefore);
+    });
+
+    it("o Discord que não fecha na volta também deixa uma instrução só", async () => {
+      const closes = [true, false, false];
+      const h = failing(timeout, {
+        ...windowsActive([]),
+        killDiscord: async () => {
+          if (!closes.shift()) throw new Error("Não foi possível encerrar completamente o Discord. Feche o cliente e tente novamente antes de alterar a rota.");
+        },
+      });
+      await expect(h.run({ speedTest: true })).resolves.toEqual({
+        success: false,
+        error: `${timeout.error}. A rota anterior também não voltou: Não foi possível encerrar completamente o Discord. Use Restaurar internet.`,
+      });
+    });
+
+    it("cancelar com o bypass ligado continua sem religar nada", async () => {
+      const order: string[] = [];
+      const h = failing(timeout, windowsActive(order), {
+        generateOptimalProtonConfig: async () => {
+          h.coordinator.cancel("cancela", 41);
+          return { success: false, error: "Operação Proton cancelada." };
+        },
+      });
+      await expect(h.run({ speedTest: true, requestId: "cancela" })).resolves
+        .toEqual({ success: false, cancelled: true, error: "Teste cancelado. Ative o Bypass para retomar a configuração salva." });
+      expect(order).toEqual(["fecha-discord", "encerra-tunel"]);
+      expect(h.settings).toEqual(settingsBefore);
+      expect(h.events.map(({ phase }) => phase)).toEqual(["ping", "cancelled"]);
+    });
+
+    it("cancelar enquanto a rota anterior volta é recusado, e a volta termina", async () => {
+      const seen: unknown[] = [];
+      const h = failing(timeout, {
+        ...windowsActive([]),
+        startWireSockService: async () => { seen.push(h.coordinator.cancel("volta", 41), h.events.at(-1).phase); },
+      });
+      await expect(h.run({ speedTest: true, requestId: "volta" })).resolves.toMatchObject({ success: false, resumed: true });
+      expect(seen).toEqual([false, "resuming"]);
+      expect(h.events.at(-1)).toMatchObject({ phase: "failed" });
+    });
+
+    it("com o bypass desligado e o site recusando, a rota salva fica sem nova escolha", async () => {
+      const h = failing(refused);
+      await expect(h.run({ speedTest: true, refreshOnStartup: true })).resolves
+        .toEqual({ success: true, speedSkipped: "kept", server: "NL#7", pingMs: 200 });
+      expect(h.speedTests()).toEqual([true]);
+      expect(h.settings).toEqual(settingsBefore);
+    });
+
+    it("decide se a rota fica com a conta, os filtros e o plano de agora", async () => {
+      const keep = vi.fn(() => true);
+      const h = failing(refused, {}, { canKeepSavedRoute: keep });
+      Object.assign(h.settings, { protonUsername: "outra@example.test", protonAvoidFreeMexico: true });
+      await h.run({ speedTest: true, country: "NL" });
+      expect(keep).toHaveBeenCalledExactlyOnceWith("/tmp/test-settings", saved, {
+        username: "outra@example.test", country: "NL", avoidFreeMexico: true, plan: "free",
+      });
+    });
+
+    it("sem rota salva que sirva, escolhe sem medir e não grava como medida", async () => {
+      const h = failing(refused, {}, { canKeepSavedRoute: () => false });
+      await expect(h.run({ speedTest: true })).resolves.toMatchObject({ success: true, speedSkipped: "quick", server: "US#9" });
+      expect(h.settings.protonRoutePreference).toBe("auto");
+      expect(h.settings.protonLastServer).toEqual({
+        success: true, server: "US#9", endpoint: "198.51.100.9:51820", pingMs: 150, measurementUsername: "user@example.test",
+      });
+    });
+
+    it("a medição e a escolha sem medição usam os mesmos filtros", async () => {
+      const h = failing(refused, { resolveProtonPlan: async () => ({ success: true, status: "premium", maxTier: 2 }) }, { canKeepSavedRoute: () => false });
+      Object.assign(h.settings, { protonAvoidFreeMexico: true, protonAutoPing: false });
+      await h.run({ speedTest: true, country: "US" });
+      const filters = { username: "user@example.test", countries: "US", freeOnly: false, autoPing: false, avoidFreeMexico: true, cancellable: true, progress: "function" };
+      expect(h.asked).toEqual([{ ...filters, speedTest: true }, { ...filters, speedTest: false }]);
+    });
+
+    it("mostra o erro da escolha sem medição quando ela também falha", async () => {
+      const h = failing(refused, {}, {
+        canKeepSavedRoute: () => false,
+        generateOptimalProtonConfig: async (_dir: string, opts: any) => {
+          if (opts.speedTest) return { success: false, ...refused };
+          throw new Error("sem internet");
+        },
+      });
+      await expect(h.run({ speedTest: true })).resolves.toEqual({ success: false, error: "sem internet" });
+      expect(h.settings).toEqual(settingsBefore);
+    });
+
+    it("cancelar durante a escolha sem medição não troca a rota salva", async () => {
+      const h = failing(refused, {}, {
+        canKeepSavedRoute: () => false,
+        generateOptimalProtonConfig: async (_dir: string, opts: any) => {
+          if (opts.speedTest) return { success: false, ...refused };
+          h.coordinator.cancel("cancela", 41);
+          throw new Error("Operação Proton cancelada.");
+        },
+      });
+      await expect(h.run({ speedTest: true, requestId: "cancela" })).resolves
+        .toEqual({ success: false, cancelled: true, error: "Teste cancelado. A configuração anterior foi preservada." });
+      expect(h.settings).toEqual(settingsBefore);
+    });
+
+    it("com o bypass desligado e outra falha, só mostra o erro, como antes", async () => {
+      const h = failing(timeout);
+      await expect(h.run({ speedTest: true })).resolves.toEqual({ success: false, error: timeout.error });
+      expect(h.speedTests()).toEqual([true]);
+      expect(h.settings).toEqual(settingsBefore);
+    });
+
+    it.each([
+      ["a rota salva fica", refused, true],
+      ["a rota é escolhida sem medição", refused, false],
+      ["outra falha", timeout, true],
+    ])("com o bypass desligado no Windows, não abre nem fecha nada: %s", async (_nome, failure, keep) => {
+      const order: string[] = [];
+      const h = failing(failure, { ...windowsActive(order), getStatusAsync: async () => "INACTIVE" }, { canKeepSavedRoute: () => keep });
+      await h.run({ speedTest: true });
+      expect(order).toEqual([]);
+    });
+
+    it("'Continuar sem medição' que falha com o bypass ligado não mexe no Discord nem no túnel", async () => {
+      const order: string[] = [];
+      const h = failing(timeout, windowsActive(order), { generateOptimalProtonConfig: async () => ({ success: false, error: "sem internet" }) });
+      await expect(h.run({ speedTest: false })).resolves.toEqual({ success: false, error: "sem internet" });
+      expect(order).toEqual([]);
+    });
+
+    it("'Continuar sem medição' que dá certo não diz que o site recusou nem grava como medida", async () => {
+      const h = failing(timeout);
+      const result = await h.run({ speedTest: false });
+      expect(h.speedTests()).toEqual([false]);
+      expect(result).not.toHaveProperty("speedSkipped");
+      expect(h.settings.protonLastServer).not.toHaveProperty("measuredAt");
+    });
   });
 
   it("cancelamento por requestId aborta a geração e conserva candidatas para seleção manual", async () => {

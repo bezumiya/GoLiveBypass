@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fs from "fs";
 import path from "path";
+import ts from "typescript";
 
 // A decisao da guarda vive no main.ts com estado de modulo (ativacaoCorrente /
 // assinaturaUltimaAtivacao), entao o que se testa aqui e a logica de decisao,
@@ -108,6 +109,30 @@ describe("guarda de ativacao duplicada", () => {
     expect(src).toContain("? deactivateAll()");
     expect(src).not.toContain('withWireSockLifecycle("encerrar-windows"');
     expect(src.split("deactivateAll({ manterDiscordAberto: true })").length - 1).toBe(2);
+  });
+
+  it("desativar desliga tambem a rota que voltou enquanto a desativacao esperava na fila", async () => {
+    const src = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
+    const fn = src.slice(src.indexOf("async function deactivateAll("), src.indexOf("// O status do Windows e sempre lido"));
+    const ligados = new Set<string>();
+    const ctx: Record<string, any> = {
+      IS_WINDOWS: true, isMac: false, windowsRouteStarted: false, windowsRouteState: "inactive", windowsRouteGeneration: 1,
+      pararDesativacaoAdiada: () => {}, stopProtonFailoverMonitor: () => {}, clearSessionMarker: () => {},
+      pararWgStatsWatchdog: () => { ligados.delete("trafego"); },
+      stopWindowsRouteWatchdog: () => { ligados.delete("rota"); },
+      agendarDesativacaoAdiada: () => { ligados.add("espera o Discord fechar"); },
+      isWireSockActiveAsync: async () => true, discordIsRunningAsync: async () => true, getDiscordInstallsAsync: async () => [],
+      withWireSockLifecycle: async (_operacao: string, tarefa: () => Promise<void>) => {
+        // A medicao estava na frente da fila e religou a rota de antes.
+        Object.assign(ctx, { windowsRouteStarted: true, windowsRouteState: "active" });
+        ligados.add("trafego").add("rota");
+        await tarefa();
+      },
+    };
+    const js = ts.transpileModule(fn, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+    await new Function("ctx", `with (ctx) { ${js}; return deactivateAll({ manterDiscordAberto: true }); }`)(ctx);
+    expect([ctx.windowsRouteStarted, ctx.windowsRouteState]).toEqual([false, "inactive"]);
+    expect([...ligados]).toEqual(["espera o Discord fechar"]);
   });
 
   it("nao relanca o Discord enquanto a restauracao do WireSock ou da rede falhou", () => {

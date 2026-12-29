@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import ts from "typescript";
 import {
   classifyFailoverHealth,
   FailoverHealthTracker,
@@ -72,6 +73,68 @@ describe("failover Proton", () => {
     expect(main).toMatch(/respostaNaSessaoAtual\(lerResumoLogWireSock\(caminhoLog\)\)\)\s*\{\s*return finish\(\{ verified: true, state: "connected", source: "log"/);
   });
 
+  // Roda a amostra real do main.ts no Windows, com o Discord aberto e o túnel caído.
+  function monitorSemTunel(rota: { windowsRouteState: string; windowsRouteStarted: boolean }) {
+    const main = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
+    const amostra = main.slice(main.indexOf("async function collectProtonFailoverSample"), main.indexOf("function stopProtonFailoverMonitor"));
+    const tracker = new FailoverHealthTracker(FAILOVER_FAILURE_THRESHOLD, 0);
+    const visto = { trocas: 0 };
+    const ctx: Record<string, any> = {
+      ...rota, windowsRouteGeneration: 1, classifyFailoverHealth,
+      IS_LINUX: false, IS_WINDOWS: true, quitting: false, protonFailoverDisabled: false, protonFailoverGeneration: 1,
+      protonFailoverTracker: tracker, protonFailoverPreviousAdapterTraffic: null, ALL_APPS: ["Discord"],
+      readSharedSettings: () => ({ vpnMode: "proton" }),
+      listRunningImageNamesAsync: async () => new Set(["discord.exe"]),
+      isFlavourRunningInImages: () => true,
+      getWireSockAdapterTrafficAsync: async () => null,
+      getWgStatsAsync: async () => ({ ok: false }),
+      isWireSockActiveAsync: async () => false,
+      getWireSockConnectionStatusAsync: async () => ({ state: "disconnected" }),
+      hasWireSockAdapterTrafficIncrease: () => false,
+      caminhoLogWireSock: () => null,
+      logger: { warn: () => {} },
+      withWireSockLifecycle: (_operacao: string, tarefa: () => Promise<void>) => tarefa(),
+      attemptProtonFailover: async () => { visto.trocas += 1; },
+    };
+    const js = ts.transpileModule(amostra, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+    const collect = new Function("ctx", `with (ctx) { ${js}; return collectProtonFailoverSample; }`)(ctx) as (generation: number) => Promise<void>;
+    const amostras = async (quantas: number) => { for (let i = 0; i < quantas; i++) await collect(1); };
+    return { ctx, visto, amostras };
+  }
+
+  it("com o túnel parado pelo próprio app, o Discord aberto à mão não dispara a troca", async () => {
+    const trocas = async (rota: { windowsRouteState: string; windowsRouteStarted: boolean }) => {
+      const monitor = monitorSemTunel(rota);
+      await monitor.amostras(FAILOVER_FAILURE_THRESHOLD);
+      return monitor.visto.trocas;
+    };
+    expect(await trocas({ windowsRouteState: "active", windowsRouteStarted: true })).toBe(1);
+    // Durante a medição (rota encerrada) e durante a volta dela.
+    expect(await trocas({ windowsRouteState: "inactive", windowsRouteStarted: false })).toBe(0);
+    expect(await trocas({ windowsRouteState: "preparing", windowsRouteStarted: false })).toBe(0);
+  });
+
+  it.each([
+    ["na fila, atrás da medição", "withWireSockLifecycle"],
+    ["no meio da quarta amostra", "getWgStatsAsync"],
+  ])("a troca automática não passa por cima da rota que uma medição acabou de colocar: %s", async (_nome, espera) => {
+    const { ctx, visto, amostras } = monitorSemTunel({ windowsRouteState: "active", windowsRouteStarted: true });
+    await amostras(FAILOVER_FAILURE_THRESHOLD - 1);
+    const original = ctx[espera];
+    ctx[espera] = async (...args: unknown[]) => {
+      ctx.windowsRouteGeneration += 1;
+      ctx[espera] = original;
+      return original(...args);
+    };
+    await amostras(1);
+    expect(visto.trocas).toBe(0);
+    // A rota nova conta do zero: só troca se ela mesma falhar as quatro vezes.
+    await amostras(FAILOVER_FAILURE_THRESHOLD - 1);
+    expect(visto.trocas).toBe(0);
+    await amostras(1);
+    expect(visto.trocas).toBe(1);
+  });
+
   it("depois da troca automática, a tela recarrega o cartão da rota", () => {
     const main = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
     const preload = fs.readFileSync(path.resolve(process.cwd(), "electron/preload.ts"), "utf8");
@@ -114,6 +177,8 @@ describe("failover Proton", () => {
       expect(readRoutePoolManifest(root)?.reserves).toHaveLength(1);
       expect(routePoolMatches(readRoutePoolManifest(root), { username: "user", country: "", freeOnly: true, autoPing: true })).toBe(true);
       expect(routeCandidateUsable(manifest.reserves[0])).toBe(true);
+      expect(routeCandidateUsable({ ...manifest.reserves[0], expiresAt: Math.floor(Date.now() / 1000) + 60 })).toBe(false);
+      expect(routeCandidateUsable({ ...manifest.reserves[0], expiresAt: undefined })).toBe(true);
       expect(safeRoutePoolPath(pool, route)).toBe(path.resolve(route));
       expect(safeRoutePoolPath(pool, path.join(root, "wireguard.conf"))).toBeNull();
     } finally {

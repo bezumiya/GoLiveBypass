@@ -8,7 +8,7 @@ import * as logger from './logger';
 import { randomUUID } from 'crypto';
 import { StringDecoder } from 'string_decoder';
 import type { RouteProbeResult } from './route-proof';
-import { automaticExcludedCountries, type ProtonRouteMetadata } from './route-failover';
+import { automaticExcludedCountries, routeExpired, type ProtonRouteMetadata } from './route-failover';
 import {
   ensureProtonConfgen as ensureProtonConfgenRuntime,
   findProtonConfgenPath,
@@ -123,7 +123,7 @@ export interface RunConfgenOptions {
 export const MEASUREMENT_CRITERION_VERSION = 5;
 
 export interface ProtonOptimizationProgress {
-  phase: 'ping' | 'catalog' | 'preparing' | 'testing' | 'finalizing' | 'completed' | 'failed' | 'cancelled';
+  phase: 'ping' | 'catalog' | 'preparing' | 'testing' | 'finalizing' | 'resuming' | 'completed' | 'failed' | 'cancelled';
   total: number;
   tested: number;
   succeeded: number;
@@ -848,6 +848,8 @@ export async function generateOptimalProtonConfig(
   endpoint?: string;
   confFile?: string;
   error?: string;
+  /** Falhou porque o site de medição recusou a maioria das rotas que falharam. */
+  speedSourceRefused?: boolean;
 }> {
   const sessionFile = getProtonSessionFile(installDir);
   const outputFile = path.join(installDir, 'wireguard.conf');
@@ -891,8 +893,18 @@ export async function generateOptimalProtonConfig(
     autoPing: options.autoPing !== false,
   });
 
+  // Última falha de cada rota: foi recusa do site de medição? Uma resposta HTTP que não é 200
+  // (403, 429...) veio dele, pelo túnel. A falha do ping chega sem classe e não entra na conta.
+  const failedRoutes = new Map<string, boolean>();
+  let measured = false;
   const onProgress = (progress: ProtonOptimizationProgress) => {
     logFailedCandidate(progress);
+    if (progress.server && progress.status === 'failed' && progress.errorClass) {
+      failedRoutes.set(progress.server, progress.errorClass.startsWith('http_'));
+    } else if (progress.server && progress.status === 'success') {
+      failedRoutes.delete(progress.server);
+      if (progress.phase === 'testing') measured = true;
+    }
     options.onProgress?.(progress);
   };
 
@@ -961,7 +973,11 @@ export async function generateOptimalProtonConfig(
     medicao_valida: options.speedTest ? measuredResultValid : undefined,
     erro: errMsg.replace(/\s+/g, ' ').trim().slice(0, 300),
   });
-  return { success: false, error: appVersionRouteError(res.json, errMsg) ?? errMsg };
+  // A recusa só explica a falha quando atingiu a maioria das rotas que falharam e nenhuma foi medida.
+  // Um 403 solto não pode esconder uma internet lenta ou um erro ao gravar o perfil.
+  const refused = [...failedRoutes.values()].filter(Boolean).length;
+  const speedSourceRefused = !measured && refused * 2 > failedRoutes.size;
+  return { success: false, error: appVersionRouteError(res.json, errMsg) ?? errMsg, ...(speedSourceRefused ? { speedSourceRefused } : {}) };
 }
 
 export interface ProtonManualRouteOptions {
@@ -1376,6 +1392,28 @@ export function canReuseMeasuredProfile(
   if (typeof name !== 'string' || typeof endpoint !== 'string' || !name || !endpoint) return false;
   if (!finitePositive(previous.downloadMbps ?? server.downloadMbps) || !finitePositive(previous.uploadMbps ?? server.uploadMbps) || !finitePositive(previous.pingMs ?? server.pingMs)) return false;
   return matchesMeasuredProfile(installDir, name, endpoint);
+}
+
+/**
+ * O site de medição recusou o teste: a rota salva pode ficar, medida ou não, se for desta conta,
+ * se for a que está no wireguard.conf e se não venceu. A escolhida à mão fica sempre. A automática
+ * precisa caber nos filtros e no plano de agora. Sem o plano confirmado, vale o tipo da rota: uma
+ * consulta que falhou não pode tirar o assinante da rota dele.
+ */
+export function canKeepSavedRoute(
+  installDir: string,
+  saved: any,
+  filter: { username: string; country?: string; avoidFreeMexico?: boolean; plan: ProtonPlanStatus },
+): boolean {
+  if (!saved || !protonIdentityMatches(String(saved.measurementUsername || ''), filter.username)) return false;
+  if (!matchesMeasuredProfile(installDir, saved.server, saved.endpoint) || routeExpired(saved.expiresAt)) return false;
+  if (saved.manual === true) return true;
+  const freeRoute = saved.tier ? saved.tier === 'Free' : filter.plan !== 'premium';
+  if (filter.plan === (freeRoute ? 'premium' : 'free')) return false;
+  const country = String(saved.country ?? '').toUpperCase();
+  const wanted = (filter.country ?? '').split(',').map((item) => item.trim().toUpperCase()).filter(Boolean);
+  const excluded = automaticExcludedCountries({ countries: filter.country, freeOnly: freeRoute, avoidFreeMexico: filter.avoidFreeMexico }).split(',');
+  return !excluded.includes(country) && (wanted.length === 0 || wanted.includes(country));
 }
 
 export function matchesMeasuredProfile(installDir: string, server: string, endpoint: string): boolean {
