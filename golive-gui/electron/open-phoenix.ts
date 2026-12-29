@@ -5,7 +5,7 @@ import path from "path";
 // Discord\phoenix-<versao>\ ou, pelo instalador proprio, DiscordPhoenix\app\ (#513). O Sunbird e um mod
 // do Phoenix, e so entra nele quando quem abre e o sunbird.exe.
 export function opensPhoenix(exePath: string): boolean {
-  return /\\(?:phoenix-\d[^\\]*|DiscordPhoenix\\app|Sunbird)\\[^\\]+\.exe$/i.test(exePath);
+  return /\\(?:phoenix-\d[^\\]*|DiscordPhoenix(?:\\app)?|Sunbird)\\[^\\]+\.exe$/i.test(exePath);
 }
 
 // O Windows nega abrir para escrita o exe ou a DLL de um processo vivo, e o Node devolve EBUSY. Nada e gravado.
@@ -48,6 +48,16 @@ export async function findOpenDiscords(
     if (running.length === 0) continue;
     if (!running.every(opensPhoenix)) open.push({ flavour });
     else open.push({ flavour, phoenix: sunbirdInUse ? path.win32.join(sunbird, "sunbird.exe") : running[0] });
+  }
+  const phoenixOwnCandidates = [
+    path.win32.join(localAppData, "DiscordPhoenix", "app", "discord-phoenix.exe"),
+    path.win32.join(localAppData, "DiscordPhoenix", "discord-phoenix.exe"),
+  ];
+  for (const exePath of phoenixOwnCandidates) {
+    if (await disk.isInUse(exePath)) {
+      open.push({ flavour: "DiscordPhoenix", phoenix: sunbirdInUse ? path.win32.join(sunbird, "sunbird.exe") : exePath });
+      break;
+    }
   }
   return open;
 }

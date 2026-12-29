@@ -46,7 +46,8 @@ import { restoreBypassOnStartup, type StartupOptimizationResult } from "./startu
 import { findWindowsDiscordInstall } from "./windows-discord-install";
 import { clientDisplayLabel, normalizePreferredDiscordClient, selectLaunchInstalls } from "./discord-client-selection";
 import { findOpenDiscords, opensPhoenix } from "./open-phoenix";
-import { assembleWindowsDiscoverySnapshotFromRaw, collectWindowsDiscoveryPowerShell, collectWindowsDiscoveryPowerShellAsync, collectWindowsDiscoverySnapshot, createWindowsDiscoveryCache, failedWindowsDiscoveryRawFor, rootsForEnvironment, toPublicWindowsDiscoveryInstall, windowsSquirrelUpdaterPath, type WindowsDiscoveryEnvironment, type WindowsDiscoveryRaw, type WindowsDiscoverySnapshot, type WindowsDiscoverySnapshotCollectors } from "./windows-discord-discovery";
+import { windowsAllowedAppPaths } from "./windows-allowed-apps";
+import { assembleWindowsDiscoverySnapshotFromRaw, collectWindowsDiscoveryPowerShell, collectWindowsDiscoveryPowerShellAsync, collectWindowsDiscoverySnapshot, createWindowsDiscoveryCache, failedWindowsDiscoveryRawFor, rootsForEnvironment, toPublicWindowsDiscoveryInstall, type WindowsDiscoveryEnvironment, type WindowsDiscoveryRaw, type WindowsDiscoverySnapshot, type WindowsDiscoverySnapshotCollectors } from "./windows-discord-discovery";
 import { shouldAskRoutePreference } from "./route-preference-prompt";
 import { argsExperimentaisDoDiscord } from "./discord-args";
 import { settlesWithin, trafficMonitorPlan, runningImageNames, waitForProcessRunning, waitForProcessStopped, whenProcessStops, type ProcessProbeState } from "./wait-condition";
@@ -1330,29 +1331,6 @@ function startDiscord(install: DiscordInstall) {
   } catch {}
 }
 
-function windowsAllowedAppPaths(installs: DiscordInstall[]): string[] {
-  const apps = new Set<string>();
-  for (const install of installs) {
-    if (!install.exePath) continue;
-    apps.add(path.resolve(install.exePath));
-    // WireSock interpreta caminho de diretorio como todos os executaveis
-    // contidos nele. A prova co-localizada abaixo valida exatamente esta regra.
-    apps.add(path.dirname(path.resolve(install.exePath)));
-    apps.add(path.basename(install.exePath));
-    // So o Update.exe desta instalacao: nome sem barra o WireSock casa por trecho do nome
-    // do processo, e "Update.exe" solto pegava o Squirrel de outros apps e *Update.exe.
-    apps.add(windowsSquirrelUpdaterPath(path.resolve(install.exePath)));
-    // O sunbird.exe inicia o Discord Phoenix (Discord.exe / discord-phoenix.exe): garante que
-    // o processo filho tambem entre no AllowedApps mesmo quando so o Sunbird foi descoberto.
-    if (install.flavour === "Sunbird" || /\\sunbird\.exe$/i.test(install.exePath)) {
-      apps.add("Discord.exe");
-      apps.add("discord-phoenix.exe");
-    }
-  }
-  // Controle da conta Proton usa a rede do host. Somente o probe copiado
-  // para o diretorio do Discord acompanha a regra de tunel desse aplicativo.
-  return [...apps];
-}
 
 // Card de trafego da janela + log do modo desenvolvedor: contadores do adaptador do tunel
 // a cada 2s e o ping ate o servidor da VPN. So amostra com alguma janela visivel.
