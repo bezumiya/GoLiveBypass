@@ -46,3 +46,29 @@ jobs:
           second=$(node -p 'require("./resources/extra/proton-confgen/proton-confgen-manifest.json").universal.sha256')
           test "$first" = "$second"
           test "$(shasum -a 256 resources/extra/proton-confgen/proton-confgen | cut -c1-64)" = "$second"
+
+  # App novo em Rust/Tauri. O runner é Apple Silicon: cobre a arquitetura arm64 de verdade.
+  rust:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: golive-gui-mac
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tools/proton-confgen/go.mod
+          cache-dependency-path: tools/proton-confgen/go.sum
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - run: npm ci
+      # O Tauri só compila com a janela e os recursos no lugar
+      - run: npm run build:proton && npm run build:ts
+      - run: cargo test --locked
+        working-directory: golive-gui-mac/src-tauri
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        working-directory: golive-gui-mac/src-tauri
+      # Gera e confere o DMG universal: arquiteturas, assinaturas, manifesto e versão
+      - run: npm run build:tauri

@@ -63,6 +63,25 @@ npm run build:mac   # proton-confgen da fonte + TypeScript + DMG universal em di
 - `npm run build:icons` regenera `build/icon.icns` e `resources/tray/` (já commitados).
 - Os binários WireGuard de `resources/bin/` estão fixados por `resources/bin/SHA256SUMS`.
 
+### App novo em Rust/Tauri (`src-tauri/`)
+
+```bash
+npm ci
+rustup target add x86_64-apple-darwin aarch64-apple-darwin
+npm run build:tauri   # mesmo DMG universal em dist-build/, conferido ao final
+cd src-tauri && cargo test
+```
+
+- Mesma janela (`src/renderer/`), mesmo identificador, pasta de dados, sessão e nome de
+  DMG do Electron: quem já usa o app atualiza sem refazer login nem configuração.
+- O núcleo fica em `src-tauri/src/`; tudo que mexe no sistema passa pelo trait `Host`
+  (`backend.rs`), que os testes trocam por um Mac falso.
+- Fork: `GOLIVE_UPDATE_REPO=dono/repo npm run build:tauri` faz o app buscar atualizações no
+  fork. Confira com `GoLiveBypass.app/Contents/MacOS/golivebypass-mac --build-info`.
+- `cargo run --features sandbox` abre a janela com túnel e Discord simulados. Use com `HOME`
+  apontando para uma pasta temporária.
+- O app em Electron (`src/main/`) continua no repositório até o novo provar paridade em beta.
+
 O build sai assinado ad-hoc. Depois de um build local, use o `xattr` acima.
 
 ## Release

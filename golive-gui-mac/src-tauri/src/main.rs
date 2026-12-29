@@ -23,6 +23,18 @@ const SLEEP_WAIT: Duration = Duration::from_secs(15);
 
 #[tauri::command]
 async fn golive(backend: State<'_, Arc<Backend>>, channel: String, payload: Value) -> Result<Value, String> {
+    #[cfg(feature = "sandbox")]
+    if channel == "sandbox:log" {
+        println!("{}", payload.as_str().unwrap_or_default());
+        return Ok(Value::Null);
+    }
+    // Senha do roteiro: só pela entrada padrão, nunca em arquivo ou argumento
+    #[cfg(feature = "sandbox")]
+    if channel == "sandbox:secret" {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        return Ok(line.trim_end().into());
+    }
     let backend = backend.inner().clone();
     tauri::async_runtime::spawn_blocking(move || backend.handle(&channel, payload)).await.map_err(|e| e.to_string())?
 }
@@ -43,8 +55,9 @@ fn quit(app: &AppHandle) {
     });
 }
 
-fn on_power(backend: &Arc<Backend>, event: PowerEvent) {
-    let backend = backend.clone();
+fn on_power(app: &AppHandle, event: PowerEvent) {
+    let app = app.clone();
+    let backend = app.state::<Arc<Backend>>().inner().clone();
     let (tx, rx) = mpsc::channel();
     let wait = event != PowerEvent::Resume;
     thread::spawn(move || {
@@ -54,6 +67,10 @@ fn on_power(backend: &Arc<Backend>, event: PowerEvent) {
             PowerEvent::Shutdown => backend.shutdown(),
         }
         let _ = tx.send(());
+        // Se outro app cancelar o desligamento, este não pode ficar aberto recusando comandos
+        if event == PowerEvent::Shutdown {
+            app.exit(0);
+        }
     });
     // Segura a suspensão até o túnel cair: sem isto o Mac dorme no meio
     if wait {
@@ -113,7 +130,9 @@ fn create_window(app: &AppHandle) -> tauri::Result<()> {
         .on_navigation(|url| url.scheme() == "tauri")
         // Links externos (créditos, CAPTCHA) abrem no navegador, nunca numa janela do app
         .on_new_window(|url, _| {
-            if url.scheme() == "https" {
+            if cfg!(feature = "sandbox") {
+                println!("ABRIRIA {url}");
+            } else if url.scheme() == "https" {
                 let _ = std::process::Command::new("/usr/bin/open").arg(url.as_str()).spawn();
             }
             NewWindowResponse::Deny
@@ -144,7 +163,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     create_tray(app)?;
     create_window(app)?;
 
-    let on_event = backend.clone();
+    let on_event = app.clone();
     power::observe(move |e| on_power(&on_event, e));
 
     // kill e encerramento de sessão mandam SIGTERM: sem isto o túnel fica no ar
@@ -156,6 +175,16 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Roteiro de teste da janela: GLB_SCRIPT aponta para um arquivo JavaScript
+    #[cfg(feature = "sandbox")]
+    if let Some(script) = std::env::var_os("GLB_SCRIPT").and_then(|p| std::fs::read_to_string(p).ok()) {
+        let window = app.get_webview_window("main").unwrap();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(3));
+            window.eval(script).unwrap();
+        });
+    }
+
     let timers = backend.clone();
     thread::spawn(move || timers.run_timers());
     thread::spawn(move || backend.startup(Duration::from_millis(1500)));
@@ -163,6 +192,17 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    let context: tauri::Context = tauri::generate_context!();
+    // Lido por scripts/release-mac.mjs e scripts/build-tauri.mjs para conferir o que foi empacotado
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        let info = serde_json::json!({
+            "version": context.config().version,
+            "updateRepo": golivebypass_mac::updater::repo(option_env!("GOLIVE_UPDATE_REPO")),
+            "sandbox": cfg!(feature = "sandbox"),
+        });
+        println!("{info}");
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_dialog::init())
@@ -180,7 +220,7 @@ fn main() {
                 let _ = w.hide();
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("falha ao iniciar o GoLiveBypass")
         .run(|app, event| match event {
             RunEvent::Reopen { .. } => show(app),

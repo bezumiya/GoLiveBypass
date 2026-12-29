@@ -11,6 +11,7 @@
     "build:proton": "node scripts/build-proton.mjs",
     "build:icons": "swift scripts/make-icons.swift",
     "build:mac": "npm run build:proton && npm run build:ts && electron-builder --mac --universal --publish never",
+    "build:tauri": "npm run build:proton && npm run build:ts && node scripts/build-tauri.mjs",
     "dist:mac": "npm run build:mac",
     "release:mac": "node scripts/release-mac.mjs"
   },
