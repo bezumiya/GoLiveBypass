@@ -8,7 +8,7 @@ use crate::paths;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +33,9 @@ struct Mac {
     slow_up: AtomicBool,
     update: Mutex<Option<Update>>,
     save_to: Mutex<Option<PathBuf>>,
+    /// Quantas medidas da saída já tinham sido feitas quando o Discord reabriu.
+    measures: AtomicU32,
+    measures_at_restart: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -65,13 +68,17 @@ impl Host for Fake {
     fn online(&self) -> bool { !self.0.offline.load(SeqCst) }
     fn wait_network(&self) { self.note("espera-rede"); }
     fn discord_running(&self) -> bool { self.0.discord.load(SeqCst) }
-    fn restart_discord(&self) { self.note("reinicia-discord"); }
+    fn restart_discord(&self) {
+        self.note("reinicia-discord");
+        self.0.measures_at_restart.store(self.0.measures.load(SeqCst), SeqCst);
+    }
     fn inject_vencord(&self, _: &dyn Fn(&str)) -> Option<Result<(), InjectError>> {
         self.note("vencord");
         Some(self.0.inject.lock().unwrap().take().map_or(Ok(()), Err))
     }
     fn can_modify_discord(&self) -> bool { true }
     fn exit_info(&self, _: u32) -> Option<ExitInfo> {
+        self.0.measures.fetch_add(1, SeqCst);
         (!self.0.route_dead.load(SeqCst)).then(|| ExitInfo { ip: "203.0.113.5".into(), country: Some("US".into()) })
     }
     fn ping(&self) -> Option<u32> { Some(42) }
@@ -135,6 +142,23 @@ fn ativar_reinicia_o_discord_e_guarda_a_intencao() {
     assert_eq!(t.states(), ["activating", "active"]);
     assert_eq!(t.settings(), json!({"outra": 1, "lastTunnelState": "active"}));
     assert_eq!(t.call("tunnel:status", Value::Null), json!({"state": "active", "hasConfig": true, "busy": false}));
+}
+
+/// A frio, o servidor da Proton derruba as conexões por uns 5 s depois do handshake.
+#[test]
+fn discord_so_reabre_depois_de_o_tunel_responder() {
+    let t = T::new(json!({}));
+    t.call("tunnel:activate", Value::Null);
+    assert_eq!(t.mac.measures_at_restart.load(SeqCst), 1);
+}
+
+#[test]
+fn tunel_que_nao_responde_avisa_e_reabre_o_discord_assim_mesmo() {
+    let t = T::new(json!({}));
+    t.set(&t.mac.route_dead, true);
+    assert_eq!(t.call("tunnel:activate", Value::Null), json!({"state": "active", "publicIp": null}));
+    assert_eq!(t.did(), ["up", "reinicia-discord"]);
+    assert!(t.logs().contains("O túnel subiu, mas ainda não responde"));
 }
 
 #[test]

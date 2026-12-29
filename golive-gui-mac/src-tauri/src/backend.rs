@@ -309,8 +309,13 @@ impl Backend {
         if self.vencord_opt_in() {
             self.inject_vencord();
         }
+        // A frio, o servidor da Proton derruba as conexões por uns 5 s depois do handshake:
+        // reabrir o Discord nesse intervalo faz ele começar com erro de rede
+        let ip = self.host.exit_info(4).map(|e| e.ip);
+        if ip.is_none() {
+            self.say("O túnel subiu, mas ainda não responde; reabrindo o Discord assim mesmo.");
+        }
         self.host.restart_discord();
-        let ip = self.host.exit_info(3).map(|e| e.ip);
         Ok(json!({ "state": "active", "publicIp": ip }))
     }
 
