@@ -439,6 +439,7 @@ Beta do app do Mac reescrito em Rust (Tauri 2), no lugar do Electron. Janela, da
 
 - **Escolha manual de rota e conf do celular:** o servidor era recusado ("não passou no teste") quando só o medidor da Cloudflare respondia HTTP 403. Agora o teste confere o próprio Discord nesse caso.
 - Desativar no instante em que o app trocava de servidor podia religar o túnel sozinho.
+- Ao acordar o Mac, o bypass ficava desligado se a primeira tentativa de religar falhasse. Agora ele tenta até três vezes.
 - **Vencord com a instalação nova do Discord**, em que o `Discord.app` é só o iniciador e o app de verdade fica em `~/Library/Application Support/discord` (mesma correção do #543).
 - **FakeNitro não ligava em quem já tinha aberto o Vencord antes.** O Vencord grava todo plugin como desligado na primeira abertura, e o app entendia isso como escolha da pessoa. Agora ele liga o FakeNitro uma vez; se você desligar depois, continua desligado.
 

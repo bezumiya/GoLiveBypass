@@ -24,6 +24,8 @@ struct Mac {
     routes_active: AtomicBool,
     discord: AtomicBool,
     fail_up: Mutex<Option<Failure>>,
+    /// Sem limite quando None.
+    fail_up_times: Mutex<Option<u32>>,
     fail_down: AtomicBool,
     route_dead: AtomicBool,
     offline: AtomicBool,
@@ -56,7 +58,13 @@ impl Host for Fake {
         match a {
             Action::Up => {
                 if self.0.slow_up.load(SeqCst) { thread::sleep(Duration::from_millis(150)); }
-                if let Some(f) = self.0.fail_up.lock().unwrap().clone() { return Err(f); }
+                if let Some(f) = self.0.fail_up.lock().unwrap().clone() {
+                    let mut left = self.0.fail_up_times.lock().unwrap();
+                    if *left != Some(0) {
+                        *left = left.map(|n| n - 1);
+                        return Err(f);
+                    }
+                }
                 self.0.routes_active.store(true, SeqCst);
             }
             Action::Down => {
@@ -261,6 +269,36 @@ fn dormir_derruba_e_acordar_religa_sem_reiniciar_o_discord() {
     assert_eq!(t.did(), ["espera-rede", "up"]);
     t.b.resume();
     assert!(t.did().is_empty(), "só uma vez");
+}
+
+/// O Wi-Fi volta aos poucos: o primeiro handshake depois de acordar pode falhar.
+#[test]
+fn acordar_tenta_de_novo_se_o_tunel_nao_responder() {
+    let t = T::new(json!({})).active();
+    t.b.suspend();
+    t.did();
+    *t.mac.fail_up.lock().unwrap() = Some(Failure { error: "handshake_timeout".into(), detail: None });
+    *t.mac.fail_up_times.lock().unwrap() = Some(2);
+    t.b.resume();
+    assert_eq!(t.did(), ["espera-rede", "up", "espera-rede", "up", "espera-rede", "up"]);
+    assert_eq!(t.call("tunnel:status", Value::Null)["state"], "active");
+}
+
+#[test]
+fn acordar_desiste_depois_de_tres_tentativas_e_nao_repete_outros_erros() {
+    // Repetir um pedido de senha recusado abriria a janela de novo
+    for (error, ups) in [("handshake_timeout", 3), ("user_cancelled", 1), ("wg_failed", 1)] {
+        let t = T::new(json!({})).active();
+        t.b.suspend();
+        t.did();
+        *t.mac.fail_up.lock().unwrap() = Some(Failure { error: error.into(), detail: None });
+        t.b.resume();
+        assert_eq!(t.did().iter().filter(|d| *d == "up").count(), ups, "{error}");
+        assert_eq!(t.states().last().unwrap(), "inactive");
+        assert!(t.logs().contains("Falha ao reativar após suspensão"));
+        t.b.resume();
+        assert!(t.did().is_empty(), "desistiu de vez");
+    }
 }
 
 #[test]

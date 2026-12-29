@@ -27,6 +27,8 @@ const UPDATE: Duration = Duration::from_secs(6 * 3600);
 const PLAN_CACHE: Duration = Duration::from_secs(30 * 60);
 /// Sair espera a operação em andamento até este prazo; depois derruba o túnel assim mesmo.
 const QUIT_WAIT: Duration = Duration::from_secs(45);
+/// Tentativas de religar ao acordar: o Wi-Fi volta aos poucos.
+const WAKE_TRIES: u32 = 3;
 /// Prazo da saída inteira, com o pedido de senha que o macOS pode mostrar ao derrubar o túnel.
 const QUIT_TOTAL: Duration = Duration::from_secs(90);
 const APP_MANAGEMENT_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
@@ -494,23 +496,48 @@ impl Backend {
     }
 
     pub fn resume(&self) {
-        if !std::mem::take(&mut self.st().resume) {
+        if !self.st().resume {
             return;
         }
         self.say("Mac acordou; reativando o bypass…");
-        self.host.wait_network();
-        self.exclusive(|| {
-            if self.st().active {
+        for left in (0..WAKE_TRIES).rev() {
+            self.host.wait_network();
+            // Com outra operação no meio, a próxima volta confere de novo
+            let done = self.exclusive(|| self.wake_up(left == 0)).unwrap_or(false);
+            if done {
                 return;
             }
-            self.push_phase(Phase::Activating, None);
-            // Sem reiniciar o Discord: as conexões dele caíram na suspensão e voltam pelo túnel
-            match self.host.tunnel(Action::Up) {
-                Ok(()) => self.st().active = true,
-                Err(e) => self.say(format!("Falha ao reativar após suspensão: {e}")),
+        }
+        self.st().resume = false;
+    }
+
+    /// Uma tentativa de religar ao acordar. Devolve true quando não há mais o que tentar.
+    fn wake_up(&self, last: bool) -> bool {
+        {
+            let mut st = self.st();
+            // Ativar ou desativar entre as tentativas ganha
+            if st.active || !st.resume {
+                st.resume = false;
+                return true;
             }
-            self.push();
-        });
+        }
+        self.push_phase(Phase::Activating, None);
+        // Sem reiniciar o Discord: as conexões dele caíram na suspensão e voltam pelo túnel
+        let r = self.host.tunnel(Action::Up);
+        // Só a falta de resposta passa sozinha; repetir outro erro poderia pedir a senha de novo
+        let retry = !last && r.as_ref().is_err_and(|e| e.error == "handshake_timeout");
+        {
+            let mut st = self.st();
+            st.active = r.is_ok();
+            st.resume = retry;
+        }
+        match r {
+            Err(_) if retry => self.say("O túnel ainda não respondeu depois da suspensão; tentando de novo…"),
+            Err(e) => self.say(format!("Falha ao reativar após suspensão: {e}")),
+            Ok(()) => {}
+        }
+        self.push();
+        !retry
     }
 
     /// Derruba o túnel e bloqueia novas operações. Quem chamar de novo espera a primeira terminar.
