@@ -4,8 +4,22 @@ import { describe, expect, it } from 'vitest'
 const source = readFileSync(new URL('../components/GuiViewer.vue', import.meta.url), 'utf8')
 
 describe('réplica da GUI v2', () => {
-  it('expõe os controles e textos da arquitetura atual', () => {
-    for (const phrase of ['Ação principal', 'Só o Discord usa o túnel', 'Proton Otimizado', 'Arquivo .conf', 'Otimizar rota', 'Troca automática de rota', 'Canal beta']) {
+  it('expõe os controles e textos da arquitetura atual e paridade com a GUI real', () => {
+    for (const phrase of [
+      'Ação principal',
+      'Só o Discord usa o túnel',
+      'Proton Otimizado',
+      'Arquivo .conf',
+      'Otimizar rota',
+      'Troca automática de rota',
+      'Canal beta',
+      'Velocidade atual',
+      'Desativar',
+      'Janela compacta',
+      'Modo desenvolvedor',
+      'Evitar rotas grátis do México',
+      'Como funciona',
+    ]) {
       expect(source).toContain(phrase)
     }
   })

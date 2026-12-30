@@ -1,0 +1,75 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+
+const motionGuide = readFileSync(new URL('../MOTION.md', import.meta.url), 'utf8')
+const mainCss = readFileSync(new URL('../assets/css/main.css', import.meta.url), 'utf8')
+const guiViewer = readFileSync(new URL('../components/GuiViewer.vue', import.meta.url), 'utf8')
+const faqAccordion = readFileSync(new URL('../components/FaqAccordion.vue', import.meta.url), 'utf8')
+const platformTabs = readFileSync(new URL('../components/PlatformTabs.vue', import.meta.url), 'utf8')
+const installCommand = readFileSync(new URL('../components/InstallCommand.vue', import.meta.url), 'utf8')
+const rollingNumber = readFileSync(new URL('../components/RollingNumber.vue', import.meta.url), 'utf8')
+const blurText = readFileSync(new URL('../components/BlurText.vue', import.meta.url), 'utf8')
+const scrollProgress = readFileSync(new URL('../components/ScrollProgress.vue', import.meta.url), 'utf8')
+const appHeader = readFileSync(new URL('../components/AppHeader.vue', import.meta.url), 'utf8')
+const downloadsPage = readFileSync(new URL('../pages/downloads.vue', import.meta.url), 'utf8')
+const comoFuncionaPage = readFileSync(new URL('../pages/como-funciona.vue', import.meta.url), 'utf8')
+const tunnelVisualizer = readFileSync(new URL('../components/TunnelFlowVisualizer.vue', import.meta.url), 'utf8')
+const indexPage = readFileSync(new URL('../pages/index.vue', import.meta.url), 'utf8')
+
+describe('guia de animações e superfícies limpas', () => {
+  it('documenta a escala 32/40/48px e o gap mínimo de 8px', () => {
+    for (const token of ['--control-sm', '--control-md', '--control-lg', '--control-gap']) {
+      expect(motionGuide).toContain(token)
+      expect(mainCss).toContain(token)
+    }
+    expect(mainCss).toContain('--control-sm: 32px;')
+    expect(mainCss).toContain('--control-md: 40px;')
+    expect(mainCss).toContain('--control-lg: 48px;')
+    expect(mainCss).toContain('--control-gap: 8px;')
+  })
+
+  it('mantém física assimétrica sutil, prefers-reduced-motion e sem glow neon', () => {
+    expect(mainCss).toContain('--ease-apple:')
+    expect(mainCss).toContain('--ease-spring:')
+    expect(mainCss).toContain('scale(1.03, 0.94)')
+    expect(mainCss).toContain('--glass-bg:')
+    expect(mainCss).toContain('--glass-specular:')
+    expect(mainCss).toContain('backdrop-filter: blur(28px) saturate(210%)')
+    expect(mainCss).toContain('prefers-reduced-motion: reduce')
+    expect(mainCss).not.toContain('rgba(88, 101, 242, 0.12)')
+  })
+
+  it('usa transições fluidas no GuiViewer e no FaqAccordion', () => {
+    expect(guiViewer).toContain('<Transition name="gui-panel"')
+    expect(guiViewer).toContain('<Transition name="gui-modal"')
+    expect(guiViewer).toContain('gui-viewer__tab-indicator')
+    expect(guiViewer).toContain('gui-viewer__spinner')
+    expect(guiViewer).toContain('Conectando…')
+    expect(faqAccordion).toContain('faq-collapse')
+    expect(mainCss).toContain('grid-template-rows: 0fr;')
+    expect(mainCss).toContain('grid-template-rows: 1fr;')
+  })
+
+  it('integra números rolantes, tabs deslizantes e microinteração de cópia sem deps React', () => {
+    expect(rollingNumber).toContain('rolling-number__reel')
+    expect(indexPage).toContain('<RollingNumber')
+    expect(platformTabs).toContain('platform-tabs__indicator')
+    expect(installCommand).toContain('copy-button--copied')
+    expect(installCommand).toContain('<Transition name="icon-pop"')
+    expect(mainCss).toContain('--ease-exit:')
+    expect(mainCss).toContain('.rolling-number__reel')
+    expect(mainCss).toContain('url(#liquid-glass-refract)')
+    expect(blurText).toContain('blur-text__word')
+    expect(scrollProgress).toContain('scroll-progress__bar')
+    expect(appHeader).toContain('nav-pill-indicator')
+    expect(appHeader).toContain('<Transition name="theme-spin"')
+    expect(downloadsPage).toContain('<Transition name="panel-fade"')
+    expect(downloadsPage).toContain('platform-note__body')
+    expect(mainCss).toContain('grid-template-columns: repeat(2, minmax(0, 1fr));')
+    expect(mainCss).toContain('margin-bottom: clamp(48px, 6.5vw, 72px);')
+    expect(comoFuncionaPage).toContain('<TunnelFlowVisualizer />')
+    expect(tunnelVisualizer).toContain('animateMotion')
+    expect(tunnelVisualizer).toContain('tunnel-viz__mode-pill')
+    expect(tunnelVisualizer).toContain('<RollingNumber')
+  })
+})

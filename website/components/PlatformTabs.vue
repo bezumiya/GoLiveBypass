@@ -24,10 +24,20 @@ const platforms: Array<{ id: Platform; label: string; icon: IconName }> = [
   { id: 'macos', label: 'macOS', icon: 'apple' },
   { id: 'linux', label: 'Linux', icon: 'linux' },
 ]
+
+const activeIndex = computed(() =>
+  Math.max(0, platforms.findIndex((platform) => platform.id === props.modelValue)),
+)
 </script>
 
 <template>
-  <div class="platform-tabs" role="tablist" :aria-label="props.ariaLabel">
+  <div
+    class="platform-tabs"
+    role="tablist"
+    :aria-label="props.ariaLabel"
+    :style="{ '--tab-count': platforms.length, '--active-index': activeIndex }"
+  >
+    <span class="platform-tabs__indicator" aria-hidden="true"></span>
     <button
       v-for="platform in platforms"
       :id="`${props.idPrefix}-tab-${platform.id}`"

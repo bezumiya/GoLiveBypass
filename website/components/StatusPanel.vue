@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { catalog } = useRelease()
+const { versionLabel } = useRelease()
 </script>
 
 <template>
@@ -12,13 +12,13 @@ const { catalog } = useRelease()
     <div class="status-panel__body">
       <div class="status-panel__heading">
         <div class="status-panel__identity">
-          <img src="/logo.svg" alt="" aria-hidden="true" />
+          <img src="/logo.png" alt="" aria-hidden="true" />
           <div>
             <strong>GoLiveBypass</strong>
             <span>GO LIVE · BRASIL</span>
           </div>
         </div>
-        <span class="status-panel__version">v{{ catalog.version }}</span>
+        <span class="status-panel__version">{{ versionLabel }}</span>
       </div>
 
       <div class="status-line">

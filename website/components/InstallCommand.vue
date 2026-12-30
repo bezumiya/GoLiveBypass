@@ -53,8 +53,16 @@ onBeforeUnmount(() => {
         <span class="command-block__label">{{ label }}</span>
         <span class="command-block__platform">{{ platform }}</span>
       </div>
-      <button class="copy-button" type="button" :aria-label="copyMessage" @click="copyCommand">
-        <BaseIcon :name="copied ? 'check' : 'copy'" :size="15" />
+      <button
+        class="copy-button"
+        :class="{ 'copy-button--copied': copied }"
+        type="button"
+        :aria-label="copyMessage"
+        @click="copyCommand"
+      >
+        <Transition name="icon-pop" mode="out-in">
+          <BaseIcon :key="copied ? 'check' : 'copy'" :name="copied ? 'check' : 'copy'" :size="15" />
+        </Transition>
         <span>{{ copyMessage }}</span>
       </button>
     </div>

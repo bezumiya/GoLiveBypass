@@ -7,15 +7,6 @@ export type ReleaseAlias =
   | 'standalone'
   | 'standalone-sha'
 
-export type ReleaseAssetKey =
-  | 'windowsGui'
-  | 'macDmg'
-  | 'linuxGui'
-  | 'plugin'
-  | 'pluginSha'
-  | 'standaloneJs'
-  | 'standaloneSha'
-
 export type ReleaseStatus = 'fallback' | 'loading' | 'ready' | 'stale' | 'error'
 
 export interface ReleaseAsset {
@@ -44,47 +35,20 @@ export interface ReleaseCatalog {
 
 const owner = 'bezumiya'
 const repo = 'GoLiveBypass'
-const fallbackTag = 'v2.0.4'
-const fallbackVersion = '2.0.4'
-// O cliente macOS é outra aplicação, com release própria (macos-vX.Y.Z) e
-// make_latest=false: ele não aparece na estável da GUI. O fallback do site
-// precisa apontar para essa tag, senão oferece um arquivo que não existe.
-const macReleaseTag = 'macos-v0.6.0'
-const macReleaseVersion = '0.6.0'
-const macDmgAssetName = `GoLiveBypass-macos-${macReleaseVersion}-universal.dmg`
 const repositoryUrl = `https://github.com/${owner}/${repo}`
 
-export const release = {
-  owner,
-  repo,
-  tag: fallbackTag,
-  version: fallbackVersion,
-  channel: 'stable',
-  assets: {
-    windowsGui: `GoLiveBypass-${fallbackVersion}.exe`,
-    macDmg: macDmgAssetName,
-    linuxGui: `GoLiveBypass-${fallbackVersion}.AppImage`,
-    plugin: 'goLiveBypass-vencord.zip',
-    pluginSha: 'goLiveBypass-vencord.zip.sha256',
-    standaloneJs: `GoLiveBypass-${fallbackVersion}-bypass.js`,
-    standaloneSha: `GoLiveBypass-${fallbackVersion}-bypass.js.sha256`,
-  } satisfies Record<ReleaseAssetKey, string>,
-} as const
+// Base pública do catálogo. Os botões de download apontam para
+// /v1/releases/latest/download/<alias>: a API resolve o asset da stable no
+// momento do clique, então o site nunca precisa carregar uma versão no bundle.
+export const defaultReleaseApiBaseUrl = 'https://bugs.golivebypass.dev/bugs'
+export const latestReleasePageUrl = `${repositoryUrl}/releases/latest`
 
-export const macRelease = {
-  tag: macReleaseTag,
-  version: macReleaseVersion,
-  pageUrl: `${repositoryUrl}/releases/tag/${macReleaseTag}`,
-} as const
+// Valores apenas para a primeira renderização quando a API não responde.
+// Eles não são exibidos como versão e os links continuam sendo os aliases.
+const fallbackTag = 'v0.0.0'
+const fallbackVersion = '0.0.0'
 
 export const githubRepositoryUrl = repositoryUrl
-export const githubReleasePageUrl = `${repositoryUrl}/releases/tag/${release.tag}`
-
-export function githubReleaseAssetUrl(asset: string, tag: string = release.tag) {
-  return `${repositoryUrl}/releases/download/${tag}/${encodeURIComponent(asset)}`
-}
-
-export { macDmgAssetName, macReleaseTag, macReleaseVersion }
 
 export function githubRawUrl(path: string) {
   const encodedPath = path
@@ -103,50 +67,37 @@ export function releaseApiDownloadUrl(apiBaseUrl: string, alias: ReleaseAlias) {
   return `${apiBaseUrl.replace(/\/$/, '')}/v1/releases/latest/download/${encodeURIComponent(alias)}`
 }
 
-const fallbackAssets: Record<ReleaseAlias, ReleaseAsset> = {
-  windows: { name: release.assets.windowsGui, url: githubReleaseAssetUrl(release.assets.windowsGui) },
-  linux: { name: release.assets.linuxGui, url: githubReleaseAssetUrl(release.assets.linuxGui) },
-  'mac-dmg': { name: macDmgAssetName, url: githubReleaseAssetUrl(macDmgAssetName, macReleaseTag) },
-  plugin: { name: release.assets.plugin, url: githubReleaseAssetUrl(release.assets.plugin) },
-  'plugin-sha': { name: release.assets.pluginSha, url: githubReleaseAssetUrl(release.assets.pluginSha) },
-  standalone: { name: release.assets.standaloneJs, url: githubReleaseAssetUrl(release.assets.standaloneJs) },
-  'standalone-sha': { name: release.assets.standaloneSha, url: githubReleaseAssetUrl(release.assets.standaloneSha) },
+const aliases: ReleaseAlias[] = ['windows', 'linux', 'mac-dmg', 'plugin', 'plugin-sha', 'standalone', 'standalone-sha']
+
+const fallbackAssetNames: Record<ReleaseAlias, string> = {
+  windows: 'GoLiveBypass.exe',
+  linux: 'GoLiveBypass.AppImage',
+  'mac-dmg': 'GoLiveBypass-macos-universal.dmg',
+  plugin: 'goLiveBypass-vencord.zip',
+  'plugin-sha': 'goLiveBypass-vencord.zip.sha256',
+  standalone: 'GoLiveBypass-bypass.js',
+  'standalone-sha': 'GoLiveBypass-bypass.js.sha256',
 }
 
+const fallbackAssets = Object.fromEntries(
+  aliases.map((alias) => [
+    alias,
+    { name: fallbackAssetNames[alias], url: releaseApiDownloadUrl(defaultReleaseApiBaseUrl, alias) },
+  ]),
+) as Record<ReleaseAlias, ReleaseAsset>
+
 export const fallbackReleaseCatalog: ReleaseCatalog = {
-  tag: release.tag,
-  version: release.version,
-  name: `GoLiveBypass ${release.version}`,
+  tag: fallbackTag,
+  version: fallbackVersion,
+  name: 'GoLiveBypass',
   channel: 'stable',
   publishedAt: '',
-  pageUrl: githubReleasePageUrl,
+  pageUrl: latestReleasePageUrl,
   stale: false,
-  macos: {
-    tag: macRelease.tag,
-    version: macRelease.version,
-    publishedAt: '',
-    pageUrl: macRelease.pageUrl,
-  },
   assets: fallbackAssets,
 }
 
-export const downloads = {
-  windowsGui: fallbackAssets.windows.url,
-  macDmg: fallbackAssets['mac-dmg'].url,
-  linuxGui: fallbackAssets.linux.url,
-  plugin: fallbackAssets.plugin.url,
-  pluginSha: fallbackAssets['plugin-sha'].url,
-  standaloneJs: fallbackAssets.standalone.url,
-  standaloneSha: fallbackAssets['standalone-sha'].url,
-  installerWindows: githubRawUrl('installer/GoLiveBypass-Installer.ps1'),
-  installerPosix: githubRawUrl('installer/golivebypass-installer.sh'),
-  standaloneWindows: githubRawUrl('standalone/GoLiveBypass-Standalone.ps1'),
-  standaloneWindowsBat: githubRawUrl('standalone/GoLiveBypass-Standalone.bat'),
-  standalonePosix: githubRawUrl('standalone/golivebypass-standalone.sh'),
-}
-
 const semver = /^\d+\.\d+\.\d+$/
-const aliases: ReleaseAlias[] = ['windows', 'linux', 'mac-dmg', 'plugin', 'plugin-sha', 'standalone', 'standalone-sha']
 
 export function parseReleaseCatalog(input: unknown): ReleaseCatalog | null {
   if (!input || typeof input !== 'object') return null

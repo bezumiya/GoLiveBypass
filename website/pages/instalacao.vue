@@ -1,11 +1,11 @@
 <script setup lang="ts">
-const { catalog, downloadUrl, asset } = useRelease()
+const { catalog, versionLabel } = useRelease()
 
 useSeoMeta({
   title: 'Instalação',
-  description: 'Instale a GUI v2 do GoLiveBypass com WireGuard por aplicativo e escolha Proton Otimizado ou um arquivo .conf.',
+  description: 'Instale o GoLiveBypass em 3 passos: GUI v2 para Discord Electron/mods ou Sunbird para o Discord Phoenix nativo.',
   ogTitle: 'Instalação — GoLiveBypass',
-  ogDescription: 'O caminho atual para instalar e configurar a GUI do GoLiveBypass.',
+  ogDescription: 'Escolha seu Discord e siga 3 passos diretos para liberar o Go Live.',
   ogUrl: 'https://golivebypass.dev/instalacao',
 })
 </script>
@@ -13,95 +13,146 @@ useSeoMeta({
 <template>
   <div class="page-wrap site-container">
     <PageIntro
-      eyebrow="GUIA DE INSTALAÇÃO"
-      title="Instale a GUI v2 sem escolher no escuro."
-      description="Baixe a release estável mais recente, abra a GUI e escolha como o Discord deve usar o túnel WireGuard. Os caminhos legados ficam separados para não misturar arquiteturas."
+      eyebrow="INSTALAÇÃO SEM COMPLICAÇÃO"
+      title="Escolha seu Discord e siga 3 passos."
+      description="Não precisa escolher entre várias versões: para quase todo mundo é a GUI v2. Quem já testa o Discord Phoenix (nativo em Rust) usa o Sunbird."
     />
 
-    <section class="decision-panel reveal reveal--first" aria-labelledby="decision-title">
-      <div class="decision-panel__heading">
-        <div><span class="eyebrow">DECISÃO RÁPIDA</span><h2 id="decision-title">Qual caminho descreve você?</h2></div>
-        <BaseIcon name="route" :size="25" />
-      </div>
-      <div class="decision-grid">
-        <NuxtLink class="decision-card" to="#gui"><span class="decision-card__index">01</span><strong>Quero uma janela para ativar</strong><span>Use a GUI v2 para Windows, macOS ou Linux.</span><BaseIcon name="arrow-right" :size="16" /></NuxtLink>
-        <NuxtLink class="decision-card" to="#rota"><span class="decision-card__index">02</span><strong>Quero uma rota automática</strong><span>Conecte o Proton Otimizado e deixe a GUI medir a rota.</span><BaseIcon name="arrow-right" :size="16" /></NuxtLink>
-        <NuxtLink class="decision-card" to="#rota"><span class="decision-card__index">03</span><strong>Tenho um arquivo .conf</strong><span>Importe um perfil WireGuard próprio na GUI.</span><BaseIcon name="arrow-right" :size="16" /></NuxtLink>
-        <NuxtLink class="decision-card" to="#legado"><span class="decision-card__index">04</span><strong>Já uso um caminho legado</strong><span>Veja a compatibilidade do plugin e do standalone.</span><BaseIcon name="arrow-right" :size="16" /></NuxtLink>
+    <!-- Escolha óbvia em 2 segundos (Don't Make Me Think) -->
+    <section class="krug-choice reveal reveal--first" aria-labelledby="choice-title">
+      <h2 id="choice-title" class="sr-only">Qual opção você precisa?</h2>
+      <div class="krug-choice__grid">
+        <article class="krug-choice__card krug-choice__card--primary">
+          <div class="krug-choice__top">
+            <span class="icon-frame icon-frame--success"><BaseIcon name="layers" :size="20" /></span>
+            <span class="krug-badge krug-badge--ok">Recomendado · 95% dos casos</span>
+          </div>
+          <h3>Uso Discord oficial, Vencord, Equicord ou Vesktop</h3>
+          <p>Baixe a <strong>GUI v2</strong>. Ela isola só o Discord no túnel WireGuard sem mexer no restante da sua internet.</p>
+          <div class="krug-choice__actions">
+            <NuxtLink class="button button--primary" to="/downloads#gui">
+              <BaseIcon name="download" :size="16" />
+              Baixar GUI {{ versionLabel }}
+            </NuxtLink>
+            <a class="text-link" href="#gui">Ver os 3 passos <BaseIcon name="arrow-right" :size="15" /></a>
+          </div>
+        </article>
+
+        <article class="krug-choice__card">
+          <div class="krug-choice__top">
+            <span class="icon-frame"><BaseIcon name="sun" :size="20" /></span>
+            <span class="krug-badge">Discord Phoenix · Nativo Rust</span>
+          </div>
+          <h3>Uso o Discord Phoenix (cliente nativo)</h3>
+          <p>Instale o plugin <strong>Sunbird</strong> com 1 comando no PowerShell ou Terminal. Motor nativo em Rust para Windows e Linux.</p>
+          <div class="krug-choice__actions">
+            <NuxtLink class="button button--secondary" to="/downloads#sunbird">
+              <BaseIcon name="terminal" :size="16" />
+              Copiar comando Sunbird
+            </NuxtLink>
+          </div>
+        </article>
       </div>
     </section>
 
+    <!-- Os 3 passos da GUI v2 -->
     <section id="gui" class="section section--page-section reveal reveal--second" aria-labelledby="install-gui-title">
       <div class="section-heading">
-        <div><span class="eyebrow">CAMINHO PRINCIPAL · GUI V2</span><h2 id="install-gui-title">Uma instalação por sistema.</h2></div>
-        <p>O aplicativo vanilla mantém o app.asar original e concentra a lógica de rede no túnel por aplicativo.</p>
-      </div>
-      <div class="prose-grid">
-        <div class="prose-block">
-          <h3>Passo a passo</h3>
-          <ol class="numbered-list">
-            <li><span>01</span><p>Baixe o instalador correspondente na <NuxtLink to="/downloads#gui">página de downloads</NuxtLink>. A página sempre resolve a stable atual.</p></li>
-            <li><span>02</span><p>Abra a GUI e aguarde a detecção do Discord. O status mostra quando o processo está pronto.</p></li>
-            <li><span>03</span><p>Escolha Proton Otimizado ou Arquivo .conf e configure a rota.</p></li>
-            <li><span>04</span><p>Clique em Ativar Go Live. Só o Discord usa o túnel; o restante do computador mantém a rede normal.</p></li>
-          </ol>
+        <div>
+          <span class="eyebrow">GUI V2 · PASSO A PASSO</span>
+          <h2 id="install-gui-title">Do download ao Go Live em 3 passos.</h2>
         </div>
-        <div id="gui-linux" class="prose-block prose-block--note">
-          <span class="icon-frame icon-frame--success"><BaseIcon name="check" :size="19" /></span>
-          <h3>Detalhes por sistema</h3>
-          <p><strong>Windows:</strong> o WireSock fornece o túnel por aplicativo. O SmartScreen pode pedir confirmação na primeira execução.</p>
-          <p><strong>macOS:</strong> use o DMG ou o ZIP da release e revise a autorização solicitada pelo sistema.</p>
-          <p><strong>Linux:</strong> torne o AppImage executável. O helper Linux aplica o isolamento suportado pela instalação.</p>
-          <a class="text-link" :href="catalog.pageUrl" target="_blank" rel="noopener noreferrer">Ver notas da release <BaseIcon name="external" :size="15" /></a>
+        <p>O app.asar permanece vanilla: nada é injetado no Discord.</p>
+      </div>
+
+      <div class="krug-steps">
+        <article class="krug-step">
+          <span class="krug-step__num">01</span>
+          <h3>Baixe e abra a GUI</h3>
+          <p>Escolha Windows, macOS ou Linux em <NuxtLink to="/downloads#gui">Downloads</NuxtLink> e abra o app. Ele detecta o Discord automaticamente.</p>
+        </article>
+        <article class="krug-step">
+          <span class="krug-step__num">02</span>
+          <h3>Escolha a rota</h3>
+          <p>Entre com uma conta <strong>Proton grátis</strong> na aba <em>Proton Otimizado</em> — ou arraste seu arquivo <code>.conf</code> WireGuard.</p>
+        </article>
+        <article class="krug-step">
+          <span class="krug-step__num">03</span>
+          <h3>Clique em Ativar Go Live</h3>
+          <p>Pronto. <strong>Só o Discord usa o túnel</strong>; jogos, navegador e resto do PC continuam na sua rede normal.</p>
+        </article>
+      </div>
+
+      <div id="gui-linux" class="krug-os-strip" aria-label="Observações rápidas por sistema">
+        <div>
+          <strong>Windows</strong>
+          <span>Usa WireSock automaticamente. Se o SmartScreen avisar, confirme na primeira abertura.</span>
+        </div>
+        <div>
+          <strong>macOS</strong>
+          <span>Abra o DMG universal da release dedicada e aceite a permissão do sistema.</span>
+        </div>
+        <div>
+          <strong>Linux</strong>
+          <span>Rode <code>chmod +x GoLiveBypass-*.AppImage</code> e execute. O helper pede sudo só 1 vez.</span>
         </div>
       </div>
     </section>
 
+    <!-- Qual aba escolher dentro da GUI -->
     <section id="rota" class="section section--page-section reveal reveal--third" aria-labelledby="route-install-title">
       <div class="section-heading">
-        <div><span class="eyebrow">DENTRO DA GUI</span><h2 id="route-install-title">Escolha a fonte da conexão.</h2></div>
-        <p>As duas abas aparecem na GUI v2 e têm finalidades diferentes.</p>
+        <div>
+          <span class="eyebrow">QUAL ABA ESCOLHER?</span>
+          <h2 id="route-install-title">Proton grátis ou arquivo .conf.</h2>
+        </div>
+        <p>Na dúvida, vá de Proton Otimizado: não custa nada e já escolhe o servidor mais rápido.</p>
       </div>
+
       <div class="comparison-grid">
         <article class="comparison-card comparison-card--yes">
-          <div class="comparison-card__title"><span class="icon-frame icon-frame--success"><BaseIcon name="bolt" :size="18" /></span><h3>Proton Otimizado</h3></div>
-          <ul class="feature-list"><li>Conecta uma conta Proton, inclusive gratuita</li><li>Mede as rotas disponíveis</li><li>Permite otimizar o servidor durante a sessão</li></ul>
+          <div class="comparison-card__title">
+            <span class="icon-frame icon-frame--success"><BaseIcon name="bolt" :size="18" /></span>
+            <h3>Proton Otimizado</h3>
+            <span class="krug-badge krug-badge--ok">Mais fácil</span>
+          </div>
+          <ul class="feature-list">
+            <li>Funciona com conta <strong>gratuita</strong> da Proton</li>
+            <li>Testa ping e velocidade sozinho</li>
+            <li>Troca de rota automática se o servidor cair</li>
+          </ul>
         </article>
         <article class="comparison-card comparison-card--no">
-          <div class="comparison-card__title"><span class="icon-frame icon-frame--muted"><BaseIcon name="file" :size="18" /></span><h3>Arquivo .conf</h3></div>
-          <ul class="feature-list"><li>Importa seu perfil WireGuard</li><li>Testa a configuração antes de ativar</li><li>Não exige conta Proton na GUI</li></ul>
+          <div class="comparison-card__title">
+            <span class="icon-frame icon-frame--muted"><BaseIcon name="file" :size="18" /></span>
+            <h3>Arquivo .conf</h3>
+            <span class="krug-badge">Avançado</span>
+          </div>
+          <ul class="feature-list">
+            <li>Usa seu próprio servidor WireGuard</li>
+            <li>Não precisa de conta Proton</li>
+            <li>Arraste o arquivo e clique em <em>Testar</em></li>
+          </ul>
         </article>
       </div>
-      <div class="info-note info-note--dark"><span class="icon-frame icon-frame--muted"><BaseIcon name="lock" :size="18" /></span><div><strong>A prévia do site é apenas visual.</strong><p>Os controles da réplica no index demonstram a GUI e não ativam rede, não coletam credenciais e não enviam arquivos.</p></div></div>
     </section>
 
-    <section id="legado" class="section section--page-section reveal reveal--third" aria-labelledby="legacy-title">
-      <div class="section-heading">
-        <div><span class="eyebrow">COMPATIBILIDADE</span><h2 id="legacy-title">Caminhos legados, sem confusão.</h2></div>
-        <p>O plugin e o standalone têm ciclos e estados próprios. Eles não são a GUI v2 e não compartilham o estado do WireSock.</p>
-      </div>
-      <div class="plugin-layout">
-        <div class="prose-block">
-          <h3>Plugin Vencord / Equicord</h3>
-          <p>O transporte WireGuard autônomo é voltado para Windows x64 e para quem já usa um mod compatível. Baixe o ZIP diretamente da release estável e siga o README do próprio plugin.</p>
-          <a v-if="asset('plugin')" class="text-link" :href="downloadUrl('plugin')" target="_blank" rel="noopener noreferrer">Baixar {{ asset('plugin')?.name }} <BaseIcon name="download" :size="15" /></a>
-        </div>
-        <div class="warning-card">
-          <BaseIcon name="alert" :size="20" />
-          <div><strong>Standalone é histórico.</strong><p>Use somente se você já precisa desse caminho. Não o trate como equivalente à GUI v2 e não o execute junto com outro transporte ativo.</p><a class="text-link" :href="catalog.pageUrl" target="_blank" rel="noopener noreferrer">Ver release e checksums <BaseIcon name="external" :size="15" /></a></div>
-        </div>
+    <!-- Nota discreta para caminhos descontinuados -->
+    <section id="legado" class="info-note krug-legacy-note reveal reveal--third" aria-labelledby="legacy-title">
+      <span class="icon-frame icon-frame--muted"><BaseIcon name="alert" :size="18" /></span>
+      <div>
+        <strong id="legacy-title">Plugin Vencord / Equicord e Standalone foram descontinuados</strong>
+        <p>
+          Você não precisa mais instalar plugin em Vencord/Equicord nem rodar script standalone — a <strong>GUI v2</strong> já atende todos os clientes Electron, e o <strong>Sunbird</strong> atende o Discord Phoenix nativo.
+          <a class="text-link" :href="catalog.pageUrl" target="_blank" rel="noopener noreferrer">
+            Ver histórico no GitHub <BaseIcon name="external" :size="14" />
+          </a>
+        </p>
       </div>
     </section>
 
-    <section class="section section--aftercare" aria-labelledby="aftercare-title">
-      <div class="section-heading section-heading--compact"><div><span class="eyebrow">DEPOIS DA INSTALAÇÃO</span><h2 id="aftercare-title">O que esperar na primeira abertura.</h2></div><NuxtLink class="text-link text-link--standalone" to="/faq">Ir para a FAQ <BaseIcon name="arrow-right" :size="16" /></NuxtLink></div>
-      <div class="aftercare-grid">
-        <article><span class="icon-frame icon-frame--success"><BaseIcon name="signal" :size="18" /></span><h3>Confira o status</h3><p>Ativo indica que o túnel e o processo foram iniciados. Não é uma prova geográfica de saída.</p></article>
-        <article><span class="icon-frame icon-frame--warning"><BaseIcon name="refresh" :size="18" /></span><h3>Leia os diagnósticos</h3><p>Probes de IP, HTTP e telemetria ajudam nos logs, mas não impedem a ativação.</p></article>
-        <article><span class="icon-frame icon-frame--muted"><BaseIcon name="book" :size="18" /></span><h3>Atualize pelo site</h3><p>Os botões consultam a stable mais recente; você não precisa editar uma versão no site.</p></article>
-      </div>
-    </section>
-
-    <div class="section section--last"><DiscordCta /></div>
+    <div class="section section--last">
+      <DiscordCta />
+    </div>
   </div>
 </template>

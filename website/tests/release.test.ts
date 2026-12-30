@@ -1,20 +1,26 @@
 import { describe, expect, it } from 'vitest'
 import {
-  downloads,
+  defaultReleaseApiBaseUrl,
   fallbackReleaseCatalog,
   githubRawUrl,
+  latestReleasePageUrl,
   parseReleaseCatalog,
-  release,
   releaseApiCatalogUrl,
   releaseApiDownloadUrl,
 } from '../data/release'
 import { terminalCommands } from '../data/install'
 
 describe('release catalog', () => {
-  it('mantém apenas um fallback de emergência da stable atual', () => {
-    expect(release.version).toBe('2.0.4')
+  it('mantém o fallback sem versão e com links de alias da API', () => {
     expect(fallbackReleaseCatalog.channel).toBe('stable')
-    expect(downloads.windowsGui).toContain('/releases/download/v2.0.4/')
+    expect(fallbackReleaseCatalog.pageUrl).toBe(latestReleasePageUrl)
+    expect(fallbackReleaseCatalog.assets.windows?.url).toBe(
+      releaseApiDownloadUrl(defaultReleaseApiBaseUrl, 'windows'),
+    )
+    expect(fallbackReleaseCatalog.assets['mac-dmg']?.url).toBe(
+      releaseApiDownloadUrl(defaultReleaseApiBaseUrl, 'mac-dmg'),
+    )
+    expect(fallbackReleaseCatalog.assets.plugin?.url).not.toContain('/releases/download/')
   })
 
   it('monta os endpoints do catálogo e dos aliases', () => {

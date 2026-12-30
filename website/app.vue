@@ -1,6 +1,11 @@
 <script setup lang="ts">
 const { theme, initTheme, toggleTheme } = useTheme()
+const { initEffects } = usePremiumEffects()
+const { ready: releaseReady } = useRelease()
 const route = useRoute()
+let cleanupEffects: (() => void) | undefined
+
+await releaseReady
 
 useHead(() => ({
   titleTemplate: (title) => (title ? `${title} — GoLiveBypass` : 'GoLiveBypass'),
@@ -18,14 +23,36 @@ useHead(() => ({
   ],
 }))
 
+const refreshEffects = () => {
+  cleanupEffects?.()
+  nextTick(() => {
+    cleanupEffects = initEffects()
+  })
+}
+
 onMounted(() => {
   initTheme()
+  refreshEffects()
+})
+
+watch(() => route.fullPath, () => {
+  refreshEffects()
+})
+
+onBeforeUnmount(() => {
+  cleanupEffects?.()
 })
 </script>
 
 <template>
   <div class="site">
-    <div class="site-ambient" aria-hidden="true"></div>
+    <LiquidGlassFilter />
+    <ScrollProgress />
+    <div class="site-ambient" aria-hidden="true">
+      <span class="site-ambient__orb site-ambient__orb--primary"></span>
+      <span class="site-ambient__orb site-ambient__orb--secondary"></span>
+      <span class="site-ambient__orb site-ambient__orb--accent"></span>
+    </div>
     <AppHeader :theme="theme" @toggle-theme="toggleTheme" />
     <main class="site-main">
       <NuxtPage />

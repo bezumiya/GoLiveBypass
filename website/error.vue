@@ -6,6 +6,11 @@ const props = defineProps<{
   }
 }>()
 
+useSeoMeta({
+  title: 'Página não encontrada — GoLiveBypass',
+  description: 'A página solicitada não foi encontrada no site do GoLiveBypass.',
+})
+
 const goHome = () => clearError({ redirect: '/' })
 </script>
 

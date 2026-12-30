@@ -3,47 +3,52 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-export function announcement(release, notes = '') {
+export const SITE_DOWNLOADS_URL = 'https://golivebypass.dev/downloads';
+
+export function announcement(release, notes = '', mention = '') {
   if (release.draft) throw new Error('A release ainda é draft.');
-  const match = /^v?(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$/.exec(release.tag_name);
+  const match = /^(?:sunbird-|macos-)?v?(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$/.exec(release.tag_name);
   if (!match || Boolean(match[2]) !== release.prerelease) throw new Error('Versão e classificação prerelease inconsistentes.');
   const assets = release.assets ?? [];
   if (!assets.length) throw new Error('Release sem artefatos publicados.');
+  if (mention && !['everyone', 'here'].includes(mention)) throw new Error('Valor inválido para --mention (use everyone ou here).');
   const platforms = [
-    assets.some(a => /\.exe$/i.test(a.name)) && 'Windows',
-    assets.some(a => /\.AppImage$/i.test(a.name)) && 'Linux',
+    assets.some(a => /\.(?:exe|dll)$/i.test(a.name)) && 'Windows',
+    assets.some(a => /(?:\.AppImage|\.so)$/i.test(a.name)) && 'Linux',
     assets.some(a => /\.dmg$/i.test(a.name)) && 'macOS',
   ].filter(Boolean);
+  const mentionTag = mention ? `@${mention}` : '';
   const text = [
+    mentionTag,
     `GoLiveBypass ${release.tag_name} — ${release.prerelease ? 'BETA' : 'ESTÁVEL'}`,
     notes.trim(),
-    platforms.length ? `Downloads disponíveis: ${platforms.join(', ')}.` : 'Artefatos disponíveis na página da release.',
+    platforms.length ? `Downloads disponíveis: ${platforms.join(', ')}.` : 'Artefatos disponíveis para download.',
     release.prerelease ? 'Versão de teste. Para receber betas no app, ative Canal beta nas configurações.' : 'Nova versão estável disponível.',
-    release.html_url,
+    `Download: ${SITE_DOWNLOADS_URL}`,
   ].filter(Boolean).join('\n\n');
   if (text.length > 2000) throw new Error('Aviso excede 2000 caracteres; reduza o resumo.');
-  return { content: text, allowed_mentions: { parse: [] } };
+  return { content: text, allowed_mentions: { parse: mention ? ['everyone'] : [] } };
 }
 
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help')) {
-    console.log('Uso: discord-announcement.mjs --repo OWNER/REPO --tag TAG [--notes-file FILE] [--copy | --channel ID --send]\nSem --send, nenhuma mensagem é enviada. Webhook opcional: DISCORD_WEBHOOK_URL.');
+    console.log('Uso: discord-announcement.mjs --repo OWNER/REPO --tag TAG [--notes-file FILE] [--mention everyone|here] [--copy | --channel ID --send]\nSem --send, nenhuma mensagem é enviada. Sem --mention, nenhuma menção é permitida. Webhook opcional: DISCORD_WEBHOOK_URL.');
     return;
   }
   const opts = {};
   while (args.length) {
     const key = args.shift();
     if (['--send', '--copy'].includes(key)) opts[key] = true;
-    else if (['--repo', '--tag', '--channel', '--notes-file'].includes(key) && args[0] && !args[0].startsWith('--')) opts[key] = args.shift();
+    else if (['--repo', '--tag', '--channel', '--notes-file', '--mention'].includes(key) && args[0] && !args[0].startsWith('--')) opts[key] = args.shift();
     else throw new Error('Argumento inválido; use --help.');
   }
   const repo = opts['--repo'];
   const tag = opts['--tag'];
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag ?? '')) throw new Error('Informe --repo OWNER/REPO e --tag válidos.');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !/^(?:sunbird-|macos-)?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag ?? '')) throw new Error('Informe --repo OWNER/REPO e --tag válidos.');
   if (opts['--copy'] && opts['--send']) throw new Error('Escolha --copy ou --send.');
   const release = JSON.parse(execFileSync('gh', ['api', `repos/${repo}/releases/tags/${encodeURIComponent(tag)}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
-  const payload = announcement(release, opts['--notes-file'] ? readFileSync(opts['--notes-file'], 'utf8') : '');
+  const payload = announcement(release, opts['--notes-file'] ? readFileSync(opts['--notes-file'], 'utf8') : '', opts['--mention'] ?? '');
   console.log(payload.content);
   if (opts['--copy']) {
     for (const [cmd, params] of [['wl-copy', []], ['xclip', ['-selection', 'clipboard']]]) {
