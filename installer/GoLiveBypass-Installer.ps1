@@ -54,12 +54,10 @@ $script:ChannelExplicit = $PSBoundParameters.ContainsKey('Channel')
 $script:SelectedChannel = $Channel
 
 Write-Host ''
-Write-Host '  GoLiveBypass para Equicord/Vencord — escolha seu canal de atualizacoes.' -ForegroundColor Cyan
-Write-Host '         Stable e a opcao recomendada: canal mais previsivel, somente releases estaveis.' -ForegroundColor DarkGray
-Write-Host '         Beta e opcional: canal de testes; voce ajuda a comunidade ao testar, encontrar' -ForegroundColor DarkGray
-Write-Host '         e corrigir erros antes da versao estavel. O sistema ainda nao e estavel; nenhum canal promete estabilidade.' -ForegroundColor DarkGray
-Write-Host '         Ao testar, encontrar e corrigir erros, relate em https://github.com/bezumiya/GoLiveBypass/issues.' -ForegroundColor DarkGray
-Write-Host '         O standalone continua separado e nao e alterado por este instalador.' -ForegroundColor DarkGray
+Write-Host '  AVISO: O plugin do GoLiveBypass para Discord normal (Vencord/Equicord) foi DESCONTINUADO.' -ForegroundColor Yellow
+Write-Host '         Use o GoLiveBypass GUI (recomendado): https://github.com/bezumiya/GoLiveBypass/releases/latest' -ForegroundColor Cyan
+Write-Host '         O plugin do Sunbird / Discord Phoenix continua em seu instalador proprio (install-sunbird.ps1).' -ForegroundColor DarkGray
+Write-Host '         As opcoes de remocao/restauracao abaixo seguem disponiveis para quem ja tinha o plugin.' -ForegroundColor DarkGray
 Write-Host ''
 
 
@@ -2402,58 +2400,92 @@ function Invoke-ChangeChannel($root) {
     }
 }
 
+function Install-GoLiveBypassGui {
+    $repo = 'bezumiya/GoLiveBypass'
+    $apiUrl = "https://api.github.com/repos/$repo/releases/latest"
+    $headers = @{ 'User-Agent' = 'GoLiveBypass-Installer'; 'Accept' = 'application/vnd.github+json' }
+    Write-Host ''
+    Write-Host '  Buscando a versao estavel mais recente do GoLiveBypass GUI...' -ForegroundColor Cyan
+    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 20
+    $asset = $release.assets | Where-Object {
+        $_.name -match '^GoLiveBypass-\d+\.\d+\.\d+\.exe$'
+    } | Select-Object -First 1
+    if (-not $asset -or -not $asset.browser_download_url) {
+        throw 'Nao encontrei o executavel da GUI na release mais recente. Baixe manualmente em https://github.com/bezumiya/GoLiveBypass/releases/latest'
+    }
+    $expectedSha = ''
+    if ($asset.digest -and ([string]$asset.digest) -match '^sha256:([0-9a-fA-F]{64})$') {
+        $expectedSha = $Matches[1].ToLowerInvariant()
+    }
+    if (-not $expectedSha) {
+        throw "A release $($release.tag_name) nao trouxe digest SHA-256 verificavel para $($asset.name). Abortando download."
+    }
+
+    $destDir = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'Downloads' } else { $env:TEMP }
+    if (-not (Test-Path -LiteralPath $destDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    $destPath = Join-Path $destDir $asset.name
+    $tmpPath = "$destPath.download-$PID.tmp"
+    try {
+        Write-Host "  Baixando $($asset.name) ($($release.tag_name))..." -ForegroundColor Cyan
+        Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -Headers @{ 'User-Agent' = 'GoLiveBypass-Installer' } -OutFile $tmpPath
+        $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmpPath).Hash.ToLowerInvariant()
+        if ($actualSha -ne $expectedSha) {
+            throw "SHA-256 invalido para $($asset.name). Esperado: $expectedSha | Obtido: $actualSha"
+        }
+        if (Test-Path -LiteralPath $destPath) { Remove-Item -LiteralPath $destPath -Force }
+        Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
+    } catch {
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+
+    Write-Ok "GoLiveBypass GUI verificado e salvo em: $destPath"
+    Write-Host '  Abrindo o GoLiveBypass GUI...' -ForegroundColor Green
+    Start-Process -FilePath $destPath
+}
+
 function Show-MainMenu {
     :menuLoop while ($true) {
         $root = Find-Checkout
         Show-Status $root
 
         if (Test-TuiInteractive) {
-            $tui = Tui-Menu 'O que voce quer fazer?' @(
-                'Instalar o GoLiveBypass',
-                'Verificar atualizacoes do plugin',
-                'Atualizar o plugin',
-                'Mudar canal de atualizacoes',
-                'Remover so o plugin (o mod continua)',
-                'Restaurar tudo (remove o plugin; preserva o mod)',
+            $tui = Tui-Menu 'O plugin legado foi descontinuado. O que voce quer fazer?' @(
+                'Instalar e abrir o GoLiveBypass GUI (recomendado)',
+                'Remover so o plugin antigo (o mod continua)',
+                'Restaurar tudo (remove o plugin antigo; preserva o mod)',
                 'Ver estado dos clientes (injecao/backup)',
                 'Restaurar cliente que nao abre (devolve o app.asar)',
                 'Sair'
             )
             switch ($tui) {
-                1 { Invoke-Install $root; return }
-                2 { Invoke-CheckUpdate; return }
-                3 { Invoke-Update; return }
-                4 { Invoke-ChangeChannel $root; continue menuLoop }
-                5 { Invoke-Uninstall; return }
-                6 { Invoke-RestoreEverything; return }
-                7 { Show-ClientStates; continue menuLoop }
-                8 { Invoke-RestoreClient $Client; continue menuLoop }
+                1 { Install-GoLiveBypassGui; return }
+                2 { Invoke-Uninstall; return }
+                3 { Invoke-RestoreEverything; return }
+                4 { Show-ClientStates; continue menuLoop }
+                5 { Invoke-RestoreClient $Client; continue menuLoop }
                 default { Write-Host '  Ate mais.' -ForegroundColor DarkGray; return }
             }
         }
 
-        Write-Host '  O que voce quer fazer?' -ForegroundColor White
+        Write-Host '  O plugin legado foi descontinuado. O que voce quer fazer?' -ForegroundColor White
         Write-Host ''
-        Write-Host '    [1] Instalar o GoLiveBypass' -ForegroundColor Green
-        Write-Host '    [2] Verificar atualizacoes do plugin' -ForegroundColor Cyan
-        Write-Host '    [3] Atualizar o plugin' -ForegroundColor Green
-        Write-Host '    [4] Mudar canal de atualizacoes' -ForegroundColor Cyan
-        Write-Host '    [5] Remover so o plugin (o mod continua)' -ForegroundColor Yellow
-        Write-Host '    [6] Restaurar tudo (remove o plugin; preserva o mod)' -ForegroundColor Red
-        Write-Host '    [7] Ver estado dos clientes (injecao/backup)' -ForegroundColor Cyan
-        Write-Host '    [8] Restaurar cliente que nao abre (devolve o app.asar)' -ForegroundColor Yellow
+        Write-Host '    [1] Instalar e abrir o GoLiveBypass GUI (recomendado)' -ForegroundColor Green
+        Write-Host '    [2] Remover so o plugin antigo (o mod continua)' -ForegroundColor Yellow
+        Write-Host '    [3] Restaurar tudo (remove o plugin antigo; preserva o mod)' -ForegroundColor Red
+        Write-Host '    [4] Ver estado dos clientes (injecao/backup)' -ForegroundColor Cyan
+        Write-Host '    [5] Restaurar cliente que nao abre (devolve o app.asar)' -ForegroundColor Yellow
         Write-Host '    [0] Sair' -ForegroundColor Gray
         Write-Host ''
 
         switch (Read-Escolha '  Escolha') {
-            '1' { Invoke-Install $root; return }
-            '2' { Invoke-CheckUpdate; return }
-            '3' { Invoke-Update; return }
-            '4' { Invoke-ChangeChannel $root; continue menuLoop }
-            '5' { Invoke-Uninstall; return }
-            '6' { Invoke-RestoreEverything; return }
-            '7' { Show-ClientStates; continue menuLoop }
-            '8' { Invoke-RestoreClient $Client; continue menuLoop }
+            '1' { Install-GoLiveBypassGui; return }
+            '2' { Invoke-Uninstall; return }
+            '3' { Invoke-RestoreEverything; return }
+            '4' { Show-ClientStates; continue menuLoop }
+            '5' { Invoke-RestoreClient $Client; continue menuLoop }
             default { Write-Host '  Ate mais.' -ForegroundColor DarkGray; return }
         }
     }

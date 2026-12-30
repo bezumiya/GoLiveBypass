@@ -25,12 +25,10 @@
 
 # A instalacao usa stable por padrao; beta e sempre opt-in. Sempre em stderr — o
 # stdout e o contrato de --check-update/--update.
-printf '\nGoLiveBypass para Equicord/Vencord — escolha seu canal de atualizacoes.\n' >&2
-printf '        Stable e a opcao recomendada: canal mais previsivel, somente releases estaveis.\n' >&2
-printf '        Beta e opcional: canal de testes; voce ajuda a comunidade ao testar, encontrar\n' >&2
-printf '        e corrigir erros antes da versao estavel. O sistema ainda nao e estavel; nenhum canal promete estabilidade.\n' >&2
-printf '        Ao testar, encontrar e corrigir erros, relate em https://github.com/bezumiya/GoLiveBypass/issues.\n' >&2
-printf '        O standalone continua separado e nao e alterado por este instalador.\n\n' >&2
+printf '\nAVISO: O plugin do GoLiveBypass para Discord normal (Vencord/Equicord) foi DESCONTINUADO.\n' >&2
+printf '       Use o GoLiveBypass GUI (recomendado): https://github.com/bezumiya/GoLiveBypass/releases/latest\n' >&2
+printf '       O plugin do Sunbird / Discord Phoenix continua em seu instalador proprio (install-sunbird.sh).\n' >&2
+printf '       As opcoes de remocao/restauracao abaixo seguem disponiveis para quem ja tinha o plugin.\n\n' >&2
 
 # So construcoes POSIX: roda em dash, bash, zsh, ksh e busybox ash.
 # (sem pipefail de proposito: o status de pipeline e o do ultimo comando, como manda o POSIX)
@@ -3082,55 +3080,122 @@ main_menu() {
 
         if tui_is_interactive; then
             local tui_choice
-            tui_choice="$(tui_menu "O que voce quer fazer?" \
-                "Instalar o GoLiveBypass" \
-                "Verificar atualizacoes do plugin" \
-                "Atualizar o plugin" \
-                "Mudar canal de atualizacoes" \
-                "Remover so o plugin (o mod continua)" \
-                "Restaurar tudo (remove o plugin; preserva o mod)" \
+            tui_choice="$(tui_menu "O plugin legado foi descontinuado. O que voce quer fazer?" \
+                "Instalar o GoLiveBypass GUI (recomendado)" \
+                "Remover so o plugin antigo (o mod continua)" \
+                "Restaurar tudo (remove o plugin antigo; preserva o mod)" \
                 "Ver estado dos clientes (injecao/backup)" \
                 "Restaurar cliente que nao abre (devolve o app.asar)" \
                 "Sair")"
             case "$tui_choice" in
-                1) do_install "$root"; return ;;
-                2) do_check_update; return ;;
-                3) do_update; return ;;
-                4) change_channel_menu "$root"; continue ;;
-                5) do_uninstall; return ;;
-                6) do_restore_everything; return ;;
-                7) show_client_states; continue ;;
-                8) do_restore_client "$RESTORE_CLIENT_TARGET"; continue ;;
+                1) install_gui; return ;;
+                2) do_uninstall; return ;;
+                3) do_restore_everything; return ;;
+                4) show_client_states; continue ;;
+                5) do_restore_client "$RESTORE_CLIENT_TARGET"; continue ;;
                 *) printf '  %sAte mais.%s\n' "$C_DIM" "$C_OFF" >&2; return ;;
             esac
         fi
 
-        printf '  %sO que voce quer fazer?%s\n\n' "$C_BOLD" "$C_OFF" >&2
-        printf '    %s[1] Instalar o GoLiveBypass%s\n' "$C_GREEN" "$C_OFF" >&2
-        printf '    %s[2] Verificar atualizacoes do plugin%s\n' "$C_CYAN" "$C_OFF" >&2
-        printf '    %s[3] Atualizar o plugin%s\n' "$C_GREEN" "$C_OFF" >&2
-        printf '    %s[4] Mudar canal de atualizacoes%s\n' "$C_CYAN" "$C_OFF" >&2
-        printf '    %s[5] Remover so o plugin (o mod continua)%s\n' "$C_YELLOW" "$C_OFF" >&2
-        printf '    %s[6] Restaurar tudo (remove o plugin; preserva o mod)%s\n' "$C_RED" "$C_OFF" >&2
-        printf '    %s[7] Ver estado dos clientes (injecao/backup)%s\n' "$C_CYAN" "$C_OFF" >&2
-        printf '    %s[8] Restaurar cliente que nao abre (devolve o app.asar)%s\n' "$C_YELLOW" "$C_OFF" >&2
+        printf '  %sO plugin legado foi descontinuado. O que voce quer fazer?%s\n\n' "$C_BOLD" "$C_OFF" >&2
+        printf '    %s[1] Instalar o GoLiveBypass GUI (recomendado)%s\n' "$C_GREEN" "$C_OFF" >&2
+        printf '    %s[2] Remover so o plugin antigo (o mod continua)%s\n' "$C_YELLOW" "$C_OFF" >&2
+        printf '    %s[3] Restaurar tudo (remove o plugin antigo; preserva o mod)%s\n' "$C_RED" "$C_OFF" >&2
+        printf '    %s[4] Ver estado dos clientes (injecao/backup)%s\n' "$C_CYAN" "$C_OFF" >&2
+        printf '    %s[5] Restaurar cliente que nao abre (devolve o app.asar)%s\n' "$C_YELLOW" "$C_OFF" >&2
         printf '%s' "  Escolha: " >&2
         local choice
         IFS= read -r choice || return 0
         case "$choice" in
-            1) do_install "$root"; return ;;
-            2) do_check_update; return ;;
-            3) do_update; return ;;
-            4) change_channel_menu "$root"; continue ;;
-            5) do_uninstall; return ;;
-            6) do_restore_everything; return ;;
-            7) show_client_states; continue ;;
-            8) do_restore_client "$RESTORE_CLIENT_TARGET"; continue ;;
+            1) install_gui; return ;;
+            2) do_uninstall; return ;;
+            3) do_restore_everything; return ;;
+            4) show_client_states; continue ;;
+            5) do_restore_client "$RESTORE_CLIENT_TARGET"; continue ;;
             *) printf '  %sAte mais.%s\n' "$C_DIM" "$C_OFF" >&2; return ;;
         esac
     done
 }
 
+
+install_gui() {
+    local api_url="https://api.github.com/repos/bezumiya/GoLiveBypass/releases/latest"
+    local json="" meta="" tag="" name="" url="" sha=""
+    printf '\n  %sBuscando a versao estavel mais recente do GoLiveBypass GUI...%s\n' "$C_CYAN" "$C_OFF" >&2
+    if command -v curl >/dev/null 2>&1; then
+        json="$(curl -fsSL --proto '=https' --tlsv1.2 -H 'Accept: application/vnd.github+json' -A 'GoLiveBypass-Installer' "$api_url")"
+    elif command -v wget >/dev/null 2>&1; then
+        json="$(wget -qO- --header='Accept: application/vnd.github+json' --user-agent='GoLiveBypass-Installer' "$api_url")"
+    else
+        die "Instale curl ou wget para baixar o GoLiveBypass GUI."
+    fi
+
+    if command -v node >/dev/null 2>&1; then
+        meta="$(printf '%s' "$json" | node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(0, "utf8"));
+            const a = (r.assets || []).find(x => /^GoLiveBypass-\d+\.\d+\.\d+\.AppImage$/.test(x.name || ""));
+            if (!a || !a.browser_download_url) process.exit(2);
+            const m = String(a.digest || "").match(/^sha256:([0-9a-fA-F]{64})$/);
+            if (!m) process.exit(3);
+            process.stdout.write([r.tag_name || "", a.name, a.browser_download_url, m[1].toLowerCase()].join("\t"));
+        ')" || meta=""
+    elif command -v python3 >/dev/null 2>&1; then
+        meta="$(printf '%s' "$json" | python3 -c '
+import json, re, sys
+r = json.load(sys.stdin)
+for a in r.get("assets") or []:
+    name = a.get("name") or ""
+    if re.match(r"^GoLiveBypass-\d+\.\d+\.\d+\.AppImage$", name) and a.get("browser_download_url"):
+        m = re.match(r"^sha256:([0-9a-fA-F]{64})$", str(a.get("digest") or ""))
+        if not m:
+            sys.exit(3)
+        sys.stdout.write("\t".join([r.get("tag_name") or "", name, a["browser_download_url"], m.group(1).lower()]))
+        sys.exit(0)
+sys.exit(2)
+        ')" || meta=""
+    else
+        die "Preciso de node ou python3 para validar o download. Baixe manualmente em https://github.com/bezumiya/GoLiveBypass/releases/latest"
+    fi
+
+    [ -n "$meta" ] || die "Nao encontrei AppImage com SHA-256 verificavel na release mais recente. Baixe manualmente em https://github.com/bezumiya/GoLiveBypass/releases/latest"
+    IFS="$(printf '\t')" read -r tag name url sha <<EOF
+$meta
+EOF
+
+    local dest_dir="${HOME}/Downloads"
+    [ -d "$dest_dir" ] || dest_dir="${XDG_DATA_HOME:-$HOME/.local/share}/golivebypass"
+    mkdir -p "$dest_dir"
+    local dest="${dest_dir}/${name}"
+    local tmp="${dest}.download-$$.tmp"
+
+    printf '  %sBaixando %s (%s)...%s\n' "$C_CYAN" "$name" "$tag" "$C_OFF" >&2
+    if command -v curl >/dev/null 2>&1; then
+        curl -fSL --proto '=https' --tlsv1.2 --proto-redir '=https' -A 'GoLiveBypass-Installer' -o "$tmp" "$url" || { rm -f "$tmp"; die "Falha ao baixar $name"; }
+    else
+        wget -qO "$tmp" --user-agent='GoLiveBypass-Installer' "$url" || { rm -f "$tmp"; die "Falha ao baixar $name"; }
+    fi
+
+    local actual=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$tmp" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$tmp" | awk '{print tolower($1)}')"
+    else
+        rm -f "$tmp"
+        die "Preciso de sha256sum ou shasum para conferir a integridade do AppImage."
+    fi
+
+    if [ "$actual" != "$sha" ]; then
+        rm -f "$tmp"
+        die "SHA-256 invalido para $name (esperado: $sha | obtido: $actual)."
+    fi
+
+    chmod +x "$tmp"
+    mv -f "$tmp" "$dest"
+    printf '  %sGoLiveBypass GUI verificado e salvo em: %s%s\n' "$C_GREEN" "$dest" "$C_OFF" >&2
+    printf '  Execute com: %s\n' "$dest" >&2
+}
 
 banner
 case "$MODE" in

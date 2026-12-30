@@ -10,10 +10,12 @@ trap 'rm -rf "$TMP"' EXIT
 
 sh -n "$SH"
 
-grep -F 'Mudar canal de atualizacoes' "$SH" >/dev/null
-grep -F 'Mudar canal de atualizacoes' "$PS" >/dev/null
-grep -F 'change_channel_menu "$root"; continue' "$SH" >/dev/null
-grep -F 'Invoke-ChangeChannel $root; continue' "$PS" >/dev/null
+grep -F 'Instalar o GoLiveBypass GUI (recomendado)' "$SH" >/dev/null
+grep -F 'Instalar e abrir o GoLiveBypass GUI (recomendado)' "$PS" >/dev/null
+grep -F 'DESCONTINUADO' "$SH" >/dev/null
+grep -F 'DESCONTINUADO' "$PS" >/dev/null
+grep -F '1) install_gui; return ;;' "$SH" >/dev/null
+grep -F '1 { Install-GoLiveBypassGui; return }' "$PS" >/dev/null
 
 awk '/^change_channel_menu\(\) \{/,/^main_menu\(\) \{/' "$SH" | sed '$d' > "$TMP/change.sh"
 cat >> "$TMP/change.sh" <<'EOF'
