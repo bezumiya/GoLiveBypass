@@ -43,14 +43,21 @@ function inspectDmg(dmg) {
   const mount = mkdtempSync(path.join(tmpdir(), 'glb-dmg-'));
   run('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mount, dmg]);
   try {
-    const res = path.join(mount, 'GoLiveBypass.app', 'Contents', 'Resources');
-    const asar = require('@electron/asar');
-    const pkg = JSON.parse(asar.extractFile(path.join(res, 'app.asar'), 'package.json').toString('utf8'));
+    const app = path.join(mount, 'GoLiveBypass.app');
+    const res = path.join(app, 'Contents', 'Resources');
+    const asarFile = path.join(res, 'app.asar');
+    // Electron guarda versão e repositório no app.asar; o app em Rust responde a --build-info
+    const pkg = existsSync(asarFile)
+      ? JSON.parse(require('@electron/asar').extractFile(asarFile, 'package.json').toString('utf8'))
+      : JSON.parse(run(path.join(app, 'Contents', 'MacOS', 'golivebypass-mac'), ['--build-info'], { timeout: 15000 }));
     const pcDir = path.join(res, 'extra', 'proton-confgen');
     const manifest = JSON.parse(readFileSync(path.join(pcDir, 'proton-confgen-manifest.json'), 'utf8'));
     return {
       version: pkg.version,
       updateRepo: pkg.updateRepo,
+      sandbox: pkg.sandbox,
+      unsigned: ['', 'bin/wg', 'bin/wireguard-go', 'extra/proton-confgen/proton-confgen'].filter(f =>
+        spawnSync('codesign', ['--verify', '--strict', f ? path.join(res, f) : app]).status !== 0).map(f => f || 'GoLiveBypass.app'),
       protonSha: sha256(path.join(pcDir, 'proton-confgen')),
       protonManifestSha: manifest?.universal?.sha256,
     };

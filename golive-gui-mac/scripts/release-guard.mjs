@@ -25,6 +25,8 @@ export function preflightErrors({ version, repo, files, bundled }) {
     if (bundled.version !== version) errors.push(`o app no DMG é ${bundled.version}, esperado ${version}`);
     const updatesFrom = bundled.updateRepo ?? DEFAULT_UPDATE_REPO;
     if (updatesFrom !== repo) errors.push(`o app no DMG busca atualizações em ${updatesFrom}, mas a release vai para ${repo}`);
+    if (bundled.sandbox) errors.push('o app no DMG é a versão de teste (sandbox), que só simula o túnel');
+    if (bundled.unsigned?.length) errors.push(`sem assinatura válida no DMG: ${bundled.unsigned.join(', ')}`);
     if (!bundled.protonManifestSha || bundled.protonManifestSha !== bundled.protonSha) {
       errors.push('o proton-confgen do DMG não confere com o manifesto');
     }

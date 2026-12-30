@@ -6,6 +6,18 @@ import { createPayload, publishPayload, preflightErrors, postflightErrors, readL
 const ok = { version: '0.6.0', updateRepo: undefined, protonSha: 'a'.repeat(64), protonManifestSha: 'a'.repeat(64) };
 const files = Object.fromEntries(expectedAssets('0.6.0').map((n: string) => [n, `/x/${n}`]));
 
+describe('conteúdo do DMG', () => {
+  it('recusa a versão de teste, que só simula o túnel', () => {
+    const e = preflightErrors({ version: '0.6.0', repo: 'bezumiya/GoLiveBypass', files, bundled: { ...ok, sandbox: true } });
+    expect(e).toEqual(['o app no DMG é a versão de teste (sandbox), que só simula o túnel']);
+  });
+
+  it('recusa helper com binários sem assinatura válida no Apple Silicon', () => {
+    const e = preflightErrors({ version: '0.6.0', repo: 'bezumiya/GoLiveBypass', files, bundled: { ...ok, unsigned: ['bin/wg'] } });
+    expect(e).toEqual(['sem assinatura válida no DMG: bin/wg']);
+  });
+});
+
 describe('release macOS nunca vira latest', () => {
   it('criação e publicação sempre mandam make_latest "false"', () => {
     expect(createPayload({ version: '0.6.0', target: 'abc', notes: '' })).toMatchObject({ make_latest: 'false', draft: true, prerelease: false });

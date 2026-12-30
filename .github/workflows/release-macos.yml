@@ -22,6 +22,12 @@ on:
         type: choice
         options: [rascunho, publicar-rascunho, publicar]
         default: rascunho
+      app:
+        description: 'electron = app atual; tauri = app novo em Rust (publique primeiro como beta, ex.: 0.10.0-beta-1)'
+        required: true
+        type: choice
+        options: [electron, tauri]
+        default: electron
 
 permissions:
   contents: write
@@ -61,8 +67,18 @@ jobs:
         run: npm run typecheck
       - if: ${{ inputs.acao != 'publicar-rascunho' }}
         run: npm test
-      - if: ${{ inputs.acao != 'publicar-rascunho' }}
+      - name: Build Electron
+        if: ${{ inputs.acao != 'publicar-rascunho' && inputs.app == 'electron' }}
         run: npm run build:mac
+      - name: Build Rust/Tauri
+        if: ${{ inputs.acao != 'publicar-rascunho' && inputs.app == 'tauri' }}
+        env:
+          # O app busca atualizações no repositório que o publicou
+          GOLIVE_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          npm run build:tauri
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Notas a partir do CHANGELOG
         if: ${{ inputs.acao != 'publicar-rascunho' }}
         env:

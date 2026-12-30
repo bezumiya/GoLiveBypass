@@ -269,3 +269,44 @@ func TestProbeCandidateRejectsMalformedPeerBeforeOpeningTunnel(t *testing.T) {
 		t.Fatalf("expected malformed peer error, got %v", err)
 	}
 }
+
+// Cloudflare refuses the measurement endpoint for some shared Proton exits
+// (HTTP 403) while Discord works through the same tunnel. For a route the user
+// picked, any HTTP answer proves the tunnel, so Discord has the final word.
+func TestProbeManualHTTPFallsBackToDiscordWhenTheMeasurementIsRefused(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		speed, discord  int
+		wantClass, step string
+		wantCalls       int
+	}{
+		{"measurement accepted", 200, 0, "", "", 1},
+		{"measurement refused, Discord works", 403, 200, "", "", 2},
+		{"both refused", 403, 403, "http_403", stepDiscord, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				status := test.speed
+				if request.URL.String() == discordGatewayEndpoint {
+					status = test.discord
+				}
+				return &http.Response{StatusCode: status, Body: http.NoBody, Header: http.Header{}, Request: request}, nil
+			})}
+			err := probeManualHTTP(context.Background(), client)
+			if class, step := FailureOf(err); class != test.wantClass || step != test.step || calls != test.wantCalls {
+				t.Fatalf("failure = %q/%q after %d calls, want %q/%q after %d", class, step, calls, test.wantClass, test.step, test.wantCalls)
+			}
+		})
+	}
+	// Without any HTTP answer the tunnel is not proven: no fallback.
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("connection reset")
+	})}
+	if err := probeManualHTTP(context.Background(), client); err == nil || calls != 1 {
+		t.Fatalf("err = %v after %d calls, want a failure after one", err, calls)
+	}
+}

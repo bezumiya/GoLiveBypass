@@ -1,0 +1,13 @@
+=== resumo ===
+relato enviado em 19/11/2026 - 12:05:00
+operacoes:
+  [19/11/2026 - 12:00:09] proton:fetch ok em 8.1s
+  [19/11/2026 - 12:01:20] tunnel:activate erro em 20.1s
+  [19/11/2026 - 12:02:00] vencord:retry em andamento
+ativacao:
+  [19/11/2026 - 12:01:20] [warn][tunnel] ativacao falhou | erro=handshake_timeout detalhe=áááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááá…
+servidor escolhido: US-FREE#51 (ping 116ms) em 19/11/2026 - 12:00:09
+erros mostrados na tela:
+  [19/11/2026 - 12:01:20] tunnel:activate (handshake_timeout): sem resposta codigo=1 fim [2x]
+avisos e erros (ultimo de cada tipo):
+  [19/11/2026 - 12:01:20] [warn][app] Falha ao ativar: handshake_timeout (x2, ate 12:01:22) [2x no log]

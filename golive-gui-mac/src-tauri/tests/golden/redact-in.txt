@@ -1,0 +1,10 @@
+socks5://maria:s3nha@host.com:1080
+Proxy-Authorization: Basic abc
+x mfa.ABCDEF1234567890ABCDEF12 y
+GET https://gateway.discord.gg/?v=9&enc=abc HTTP
+maria.silva@example.com /Users/maria/x /home/z C:\Users\Maria\App
+nome: Maria usuario=luan123 usuário: x, user:y
+as another user: Not authorized
+another user: name=foo
+username = abc;fim
+xuser: abc

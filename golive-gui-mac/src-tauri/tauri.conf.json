@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GoLiveBypass",
+  "version": "../package.json",
+  "identifier": "dev.golivebypass.mac",
+  "build": { "frontendDist": "../dist/renderer" },
+  "app": {
+    "withGlobalTauri": true,
+    "macOSPrivateApi": true,
+    "windows": [],
+    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost" }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "category": "Utility",
+    "icon": ["icons/icon.png", "icons/icon.icns"],
+    "resources": {
+      "../resources/bin/": "bin/",
+      "../resources/extra/": "extra/",
+      "../resources/tray/": "tray/"
+    },
+    "macOS": { "minimumSystemVersion": "13.0", "signingIdentity": "-", "hardenedRuntime": false }
+  }
+}

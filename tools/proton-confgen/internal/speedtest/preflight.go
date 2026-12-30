@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,23 +32,27 @@ const (
 // ProbeCandidate performs the lightweight tunnel check used before the
 // bandwidth comparison. It never creates a host interface or a system route.
 func ProbeCandidate(ctx context.Context, privateKey string, server api.LogicalServer) error {
-	return probeCandidate(ctx, privateKey, server, false, candidateProbeTimeout)
+	return probeCandidate(ctx, privateKey, server, candidateProbeTimeout, func(ctx context.Context, client *http.Client) error {
+		return probeHTTP(ctx, client, false)
+	})
 }
 
 // ProbeCandidateForDiscord also rejects routes that cannot reach Discord's
 // gateway API through the same userspace tunnel.
 func ProbeCandidateForDiscord(ctx context.Context, privateKey string, server api.LogicalServer) error {
-	return probeCandidate(ctx, privateKey, server, true, candidateProbeTimeout)
+	return probeCandidate(ctx, privateKey, server, candidateProbeTimeout, func(ctx context.Context, client *http.Client) error {
+		return probeHTTP(ctx, client, true)
+	})
 }
 
 // ProbeManualCandidate probes the exact route the user chose. It is separate
 // from ProbeCandidate so the wider manual budget cannot leak into the
 // automatic finalist triage, which keeps its bounded 6 s check.
 func ProbeManualCandidate(ctx context.Context, privateKey string, server api.LogicalServer) error {
-	return probeCandidate(ctx, privateKey, server, false, manualProbeTimeout)
+	return probeCandidate(ctx, privateKey, server, manualProbeTimeout, probeManualHTTP)
 }
 
-func probeCandidate(ctx context.Context, privateKey string, server api.LogicalServer, requireDiscord bool, budget time.Duration) error {
+func probeCandidate(ctx context.Context, privateKey string, server api.LogicalServer, budget time.Duration, probe func(context.Context, *http.Client) error) error {
 	peer := vpn.GetBestWireGuardPhysicalServer(&server)
 	if peer == nil {
 		return configFailure(errors.New("servidor sem um peer WireGuard utilizável"))
@@ -59,7 +64,7 @@ func probeCandidate(ctx context.Context, privateKey string, server api.LogicalSe
 	defer closeTunnel()
 	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	return withHandshake(probeHTTP(probeCtx, client, requireDiscord), handshook)
+	return withHandshake(probe(probeCtx, client), handshook)
 }
 
 func isEndpointBlockError(err error) bool {
@@ -89,6 +94,22 @@ func probeHTTP(ctx context.Context, client *http.Client, requireDiscord bool) er
 	if !requireDiscord || discordVerified {
 		return nil
 	}
+	return probeDiscord(ctx, client)
+}
+
+// probeManualHTTP proves the exact route the user picked. Cloudflare refuses
+// the measurement endpoint (HTTP 403) for some shared Proton exits that reach
+// Discord normally. Nothing is measured here, so any HTTP answer already
+// proves the tunnel and Discord itself decides.
+func probeManualHTTP(ctx context.Context, client *http.Client) error {
+	err := probeHTTP(ctx, client, false)
+	if class, _ := FailureOf(err); !strings.HasPrefix(class, classHTTPPrefix) {
+		return err
+	}
+	return probeDiscord(ctx, client)
+}
+
+func probeDiscord(ctx context.Context, client *http.Client) error {
 	if _, err := request(ctx, client, http.MethodGet, discordGatewayEndpoint, nil, -1); err != nil {
 		// The message stays generic; the class keeps what the request saw.
 		failure := failureAt(err, stepDiscord)

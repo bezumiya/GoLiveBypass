@@ -872,7 +872,10 @@ golive.getSettings?.().then((s: UiSettings) => {
 }).catch(() => {});
 
 golive.appInfo?.().then((i: { version: string }) => {
-  document.getElementById('app-version')!.textContent = `Go Live · macOS · v${i.version}`;
+  const el = document.getElementById('app-version')!;
+  // Sem o sufixo de beta; a versão completa fica na dica e no relato de bug
+  el.textContent = `Go Live · macOS · v${i.version.replace(/-.*$/, '')}`;
+  el.title = `v${i.version}`;
 }).catch(() => {});
 
 // ── Notificação de segundo plano (ao fechar janela) ────────────────────────────
