@@ -1,5 +1,6 @@
 import { afterAll, describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'events';
+import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -25,7 +26,7 @@ vi.mock('child_process', () => ({
 vi.mock('../electron/proton-runtime', async (original) =>
   (await import('./helpers/confgen-runtime-stub')).stubProtonRuntime(await original<object>()));
 import { removeConfgenStub } from './helpers/confgen-runtime-stub';
-import { checkProtonSession, classifyProtonError, loginProton } from '../electron/proton';
+import { checkProtonSession, classifyProtonError, loginProton, PROTON_SESSION_CHECK_TIMEOUT_MS } from '../electron/proton';
 import { decideProtonSession, protonSessionUnverifiedMessage } from '../src/proton-session';
 
 const VERSAO_RECUSADA_LOGIN = 'A Proton deixou de aceitar esta versão do GoLiveBypass. Atualize o GoLiveBypass para continuar.';
@@ -197,6 +198,43 @@ describe('verificação da sessão Proton com a versão do app recusada', () => 
         'A Proton deixou de aceitar esta versão do GoLiveBypass. A ativação com a rota já preparada continua disponível; para entrar ou trocar de rota, atualize o GoLiveBypass.',
       );
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('prazo de verificação da sessão Proton (#548)', () => {
+  it('não mata -check-session em 10s quando o catálogo /vpn/v1/logicals demora', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'golive-session-timeout-'));
+    const kill = vi.fn();
+    let emitClose: ((code: number) => void) | undefined;
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill,
+      });
+      emitClose = (code: number) => child.emit('close', code);
+      // EventEmitter stub matching only the streams/events read by runConfgen.
+      return child as unknown as ChildProcess;
+    });
+    vi.useFakeTimers();
+    try {
+      const pending = checkProtonSession(dir, 'teste_golive');
+      // Await helper resolution before advancing timers for the spawned child.
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(kill).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(PROTON_SESSION_CHECK_TIMEOUT_MS - 15000 + 50);
+      expect(kill).toHaveBeenCalled();
+      emitClose?.(1);
+      const res = await pending;
+      expect(res.valid).toBe(false);
+      expect(res.code).toBe('TIMEOUT');
+    } finally {
+      vi.useRealTimers();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

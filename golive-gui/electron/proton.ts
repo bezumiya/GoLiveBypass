@@ -568,6 +568,11 @@ export function normalizeProtonSessionResult(value: unknown, fallbackUsername = 
   return result;
 }
 
+// -check-session consulta /vpn/v1/logicals (catalogo completo); em redes onde -login-only
+// leva 12-15s, 10s matava a verificacao logo apos o login bem-sucedido (#548).
+export const PROTON_SESSION_CHECK_TIMEOUT_MS = 25000;
+export const PROTON_PLAN_CHECK_TIMEOUT_MS = 20000;
+
 async function runSessionCheck(exePath: string, sessionFile: string, username: string): Promise<ProtonSessionCheckResult> {
   try {
     const res = await runConfgen({
@@ -579,7 +584,7 @@ async function runSessionCheck(exePath: string, sessionFile: string, username: s
         '-check-session',
         '-json',
       ],
-      timeoutMs: 10000,
+      timeoutMs: PROTON_SESSION_CHECK_TIMEOUT_MS,
       exePath,
     });
     if (res.json !== undefined) return normalizeProtonSessionResult(res.json, username);
@@ -672,7 +677,7 @@ export async function getProtonPlan(installDir: string, username: string): Promi
         '-check-plan',
         '-json',
       ],
-      timeoutMs: 10000,
+      timeoutMs: PROTON_PLAN_CHECK_TIMEOUT_MS,
       exePath,
     });
   } catch {
