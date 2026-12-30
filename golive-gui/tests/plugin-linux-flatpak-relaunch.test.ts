@@ -311,6 +311,8 @@ describe("plugin Linux no Flatpak: cópia do launcher para o host", () => {
         const child = spawn(command, args, { stdio: ["pipe", "ignore", "pipe"] });
         let stderr = "";
         child.stderr.on("data", chunk => { stderr += chunk; });
+        // O install antigo sai sem ler nada, e a escrita pode achar o outro lado já fechado (EPIPE).
+        child.stdin.on("error", () => {});
         child.stdin.end(payload);
         const code = await new Promise<number | null>(resolve => child.once("close", resolve));
         return { code, stderr };

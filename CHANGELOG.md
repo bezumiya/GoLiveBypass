@@ -4,6 +4,12 @@ Todas as mudanças notáveis deste projeto são documentadas aqui. O formato seg
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento
 segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Unreleased]
+
+### Corrigido
+
+- **Windows: a voz e o vídeo do Discord Phoenix passam pelo túnel também com o Sunbird.** O Phoenix usa um programa separado para a voz e o vídeo, o `discord_media.exe`. A lista do túnel tinha o `Discord.exe` pelo nome, mas o `discord_media.exe` só entrava quando o app achava a pasta do Phoenix. Com o Sunbird essa pasta pode não ser achada, e aí a voz e o vídeo saíam pela conexão normal enquanto o resto do Discord passava pelo túnel. No Phoenix do PTB, do Canary e do Development, que o Sunbird também instala, até o programa principal podia ficar de fora. Agora o `discord_media.exe` e o executável de cada canal entram pelo nome, em qualquer pasta. Vale para o Sunbird, para o Phoenix e para o Discord comum, porque o Phoenix oficial também se instala dentro da pasta dele. O plugin do Vencord e do Equicord não muda, porque roda no Discord comum, que não separa a voz em outro programa. O plugin do Sunbird usa uma lista própria, que ainda não leva o `discord_media.exe`. O standalone do Windows, que está pausado, continua com a lista fixa dele. **Não verificado:** o caminho completo num Windows de verdade, com o Sunbird e o túnel ligado.
+
 ## [2.0.24] - 2026-12-26
 
 Versão estável que reúne os PRs #538 e #539 e adiciona suporte nativo ao **Discord Sunbird** na GUI (Windows e Linux): reabertura correta do Discord Phoenix/Sunbird quando ele estava em uso (#530, #537), clientes paralelos (Vesktop, Equibop, Legcord, Serein, RustCord, Sunbird) abertos soltos do app no Windows, fim do spam de recusas do `sudo` no journal do Linux (#532), e detecção/seleção/isolamento do Sunbird diretamente no seletor de cliente Discord.
