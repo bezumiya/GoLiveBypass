@@ -4,7 +4,15 @@ Todas as mudanças notáveis deste projeto são documentadas aqui. O formato seg
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento
 segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
-## [Unreleased]
+## [2.0.25] - 2026-12-30
+
+Versão estável que reúne os PRs #545, #546, #547, #549, #550 e #551:
+- **Retomada automática da rota em uso** quando a medição falha com o bypass ativo (#550), sem deixar o Discord fechado (Windows) ou sem proteção (Linux).
+- **Resiliência contra HTTP 403/429 do `speed.cloudflare.com`** na medição e no preflight via gateway do Discord (#547, #550).
+- **Voz e vídeo do Discord Phoenix (`discord_media.exe`) e canais PTB/Canary/Development** sempre incluídos no túnel no Windows, inclusive com Sunbird (#551).
+- **Suporte e detecção aprimorados para Sunbird / `discord-phoenix`** no `AllowedApps`, reabertura e instalador Windows (#545, #546, #549).
+
+**Verificado:** `npm run typecheck:electron`, `npx tsc --noEmit`, `npm run check-bypass`, `go test ./...` em `tools/proton-confgen/`, `node --test tests/test-plugin-update-archive.mjs`, e `git diff --check`. **Não verificado:** execução ao vivo de roteamento real no Windows/macOS empacotado.
 
 ### Corrigido
 
