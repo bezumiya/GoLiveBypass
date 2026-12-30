@@ -12,6 +12,7 @@ import { inspectGuiWireSockOwnership, wireSockOwnershipSnapshotScript, type GuiW
 import { enumerateWireSockCandidatesAsync, FALLBACK_WIRESOCK_SDK, formatWireSockVersion, MIN_WIRESOCK_SDK, pickWireSock, selectSupportedWireSock } from "./wiresock-preflight";
 import { collectWireSockInstallerLogErrors, describeWireSockInstallerExit, installerFolderDiagnosis, windowsInstallerFolderPresent, wireSockInstallerFailureDetail } from "./wiresock-install-diag";
 import { registrarLogWireSock } from "./wiresock-log";
+import { PHOENIX_PROCESSES } from "./windows-allowed-apps";
 
 const EMBEDDED_WG_CONF = `[Interface]
 PrivateKey = sLPBSsrhzoqZSOY/XxAzGAy5F+sQKQIIE3WoxG8buWM=
@@ -1312,7 +1313,7 @@ export function formatAllowedApps(paths: string[]): string {
   }
   const values = [...unique.values()];
   // Sem caminhos, so nomes do Discord: "Update.exe" casaria com atualizadores de outros apps.
-  if (values.length === 0) return "Discord, Discord.exe";
+  if (values.length === 0) return ["Discord", ...PHOENIX_PROCESSES].join(", ");
   return values.join(", ");
 }
 
