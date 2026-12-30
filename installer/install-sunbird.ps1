@@ -125,13 +125,31 @@ if ($Tag -and -not $Tag.StartsWith("sunbird-v")) {
 }
 
 if ([string]::IsNullOrWhiteSpace($SunbirdDir)) {
+    # No Windows, o Sunbird guarda o launcher/phoenix.dll em %LOCALAPPDATA%\Sunbird,
+    # mas os plugins ficam no home de dados do Discord Phoenix:
+    # %LOCALAPPDATA%\DiscordPhoenix\sunbird (instalador oficial) ou
+    # %LOCALAPPDATA%\Discord*-PhoenixData\sunbird (Phoenix no Discord Stable/PTB/Canary).
     $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird"),
+        (Join-Path $env:LOCALAPPDATA "Discord-PhoenixData\sunbird"),
+        (Join-Path $env:LOCALAPPDATA "DiscordPTB-PhoenixData\sunbird"),
+        (Join-Path $env:LOCALAPPDATA "DiscordCanary-PhoenixData\sunbird"),
+        (Join-Path $env:LOCALAPPDATA "Discord\phoenix\sunbird"),
         (Join-Path $env:LOCALAPPDATA "discord-phoenix\sunbird"),
-        (Join-Path $env:APPDATA "discord-phoenix\sunbird"),
-        (Join-Path $env:LOCALAPPDATA "sunbird"),
-        (Join-Path $env:APPDATA "sunbird")
+        (Join-Path $env:APPDATA "DiscordPhoenix\sunbird"),
+        (Join-Path $env:APPDATA "discord-phoenix\sunbird")
     )
-    $found = $candidates | Where-Object { (Test-Path (Join-Path $_ "plugins")) -or (Test-Path (Join-Path $_ "plugins.json")) } | Select-Object -First 1
+    $found = $candidates | Where-Object {
+        (Test-Path (Join-Path $_ "plugins")) -or
+        (Test-Path (Join-Path $_ "plugins.json")) -or
+        (Test-Path (Join-Path $_ "launcher.conf")) -or
+        (Test-Path (Join-Path $_ "locators.json"))
+    } | Select-Object -First 1
+    if (-not $found) {
+        $found = $candidates | Where-Object {
+            (Test-Path $_) -or (Test-Path (Split-Path -Parent $_))
+        } | Select-Object -First 1
+    }
     $SunbirdDir = if ($found) { $found } else { $candidates[0] }
 }
 
