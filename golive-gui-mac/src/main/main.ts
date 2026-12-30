@@ -12,7 +12,7 @@ import { deriveStateFromRoute } from './tunnel/status';
 import { restartDiscord, isDiscordRunning } from './discord/restart';
 import { DeferredDeactivation } from './tunnel/deferred';
 import { withDeadline } from './shutdown';
-import { defaultDiscordCandidates, pickDiscordPath } from './discord/locate';
+import { defaultDiscordCandidates, pickDiscordPath, resolveDiscordApp } from './discord/locate';
 import { injectVencord, AppManagementDenied, canModifyApp } from './vencord/inject';
 import { activate } from './tunnel/up';
 import { deactivate } from './tunnel/down';
@@ -340,14 +340,15 @@ function createWindow() {
 const APP_MANAGEMENT_PANE = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles';
 
 function discordAppPath(): string | null {
-  return pickDiscordPath(defaultDiscordCandidates(home).map(p => ({ path: p, exists: fs.existsSync(p) })));
+  const installed = pickDiscordPath(defaultDiscordCandidates(home).map(p => ({ path: p, exists: fs.existsSync(p) })));
+  return installed && resolveDiscordApp(installed, home);
 }
 
 type InjectOutcome = 'ok' | 'needs_permission' | 'no_discord' | 'failed';
 
 async function tryInjectVencord(): Promise<InjectOutcome> {
   const discordApp = discordAppPath();
-  if (!discordApp) { sendToWindow('log', 'Discord não encontrado; Vencord não injetado.'); return 'no_discord'; }
+  if (!discordApp) { sendToWindow('log', 'Discord não encontrado ou ainda não baixado pelo launcher; Vencord não injetado.'); return 'no_discord'; }
   try {
     await injectVencord({
       home, discordApp, cacheDir: path.join(appDataDir(home), 'vencord'),

@@ -453,6 +453,10 @@ Relato de bug no macOS, igual ao da GUI Windows/Linux.
 - **Redação em três camadas**, a mesma da GUI: padrões (credenciais, tokens, e-mail, pasta do usuário), ocorrências literais da conta Proton salva e do home, e uma varredura final que bloqueia o envio se algo sobrar. A senha Proton nunca é registrada.
 - Metadados do relato: versão, macOS, arquitetura, locale, fuso, estado do bypass, modo de conexão e de rota, troca automática e Vencord. Nada da saída escolhida.
 
+### Corrigido
+
+- **Vencord volta a instalar no Discord novo.** O `Discord.app` em Aplicativos agora pode ser só um launcher, sem `app.asar`, e a instalação falhava com `rename .../app.asar: no such file or directory`. O app passa a localizar o Discord real em `~/Library/Application Support/discord/app-X.Y.Z`, na maior versão completa. Instalações antigas continuam como antes.
+
 ## [macos-0.8.1] - 2026-11-24
 
 Login Proton de volta no macOS.
