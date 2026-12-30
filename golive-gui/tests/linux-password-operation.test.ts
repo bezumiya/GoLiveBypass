@@ -81,6 +81,7 @@ function makeOperation(options: {
   activationFails?: boolean;
   preflightFailsOnce?: boolean;
   measurementFails?: boolean;
+  cancelDuringMeasurement?: boolean;
 }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "golive-operacao-"));
   cleanups.push(tmp);
@@ -91,6 +92,7 @@ function makeOperation(options: {
   const prompts: boolean[] = [];
   const warnings: string[] = [];
   const watchdogs: string[] = [];
+  const optimizations = new ProtonOptimizationCoordinator();
   let preflights = 0;
 
   // O standalone com GOLIVE_SUDO_UI=1: autoriza antes de fechar o Discord ou mexer no
@@ -167,12 +169,13 @@ function makeOperation(options: {
       MEASUREMENT_CRITERION_VERSION: "teste",
       generateOptimalProtonConfig: async () => {
         order.push("medicao");
+        if (options.cancelDuringMeasurement) optimizations.cancel("teste-velocidade", 41);
         return options.measurementFails
           ? { success: false, error: "medicao falhou no teste" }
           : { success: true, server: "US#1", endpoint: "198.51.100.1:51820" };
       },
     },
-    protonOptimizations: new ProtonOptimizationCoordinator(),
+    protonOptimizations: optimizations,
     manualMeasurementSessions: new Map(),
     MANUAL_MEASUREMENT_TTL_MS: 600_000,
     refreshWindowStatus: () => {}, refreshTray: async () => {},
@@ -269,11 +272,34 @@ describe("senha do sudo uma vez por operacao na troca de rota do Linux", () => {
     expect(op.system.tunnelUp).toBe(true);
   });
 
-  it("teste de velocidade: o arquivo da janela some mesmo quando a medicao falha", async () => {
+  it("teste de velocidade: a medicao que falha religa a rota anterior com a mesma senha", async () => {
     const op = makeOperation({ answers: [CORRECT], measurementFails: true });
     const result = await op.speedTest();
+    expect(result).toMatchObject({ success: false, resumed: true });
+    expect(op.prompts).toEqual([false]);
+    const elevated = op.elevated();
+    expect(elevated.map((spawn) => spawn.args)).toEqual(["--uninstall", "--uninstall", "--yes --cleanup-legacy"]);
+    expect(elevated[2]?.passFile).toBe(elevated[1]?.passFile);
+    expect(op.system.tunnelUp).toBe(true);
+    expect(op.passFilesLeft()).toEqual([]);
+  });
+
+  it("teste de velocidade: o arquivo da janela some mesmo quando a rota anterior nao volta", async () => {
+    const op = makeOperation({ answers: [CORRECT], measurementFails: true, activationFails: true });
+    const result = await op.speedTest();
     expect(result.success).toBe(false);
+    expect(result).not.toHaveProperty("resumed");
+    expect(result.error).toContain("medicao falhou no teste");
+    expect(result.error).toContain("A rota anterior também não voltou");
     expect(op.prompts).toHaveLength(1);
+    expect(op.passFilesLeft()).toEqual([]);
+  });
+
+  it("teste de velocidade: cancelar a medicao nao religa nada e o arquivo da janela some", async () => {
+    const op = makeOperation({ answers: [CORRECT], measurementFails: true, cancelDuringMeasurement: true });
+    const result = await op.speedTest();
+    expect(result).toMatchObject({ success: false, cancelled: true });
+    expect(op.prompts).toEqual([false]);
     expect(op.elevated().map((spawn) => spawn.args)).toEqual(["--uninstall", "--uninstall"]);
     expect(op.passFilesLeft()).toEqual([]);
   });

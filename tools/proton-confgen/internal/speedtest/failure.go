@@ -105,6 +105,15 @@ func httpFailure(status int, err error) error {
 	return &candidateError{class: classHTTPPrefix + strconv.Itoa(status), err: err}
 }
 
+// refusedByHost reports a probe that ended in HTTP 4xx. The tunnel carried an
+// answer back, so its handshake worked, and after a 403 or 429 probeHTTP has
+// already asked Discord through it. A 5xx is left out: a server error may be
+// gone seconds later.
+func refusedByHost(err error) bool {
+	class, _ := FailureOf(err)
+	return strings.HasPrefix(class, classHTTPPrefix+"4")
+}
+
 // failureAt records the request that failed. err must be non-nil.
 func failureAt(err error, step string) *candidateError {
 	var failure *candidateError

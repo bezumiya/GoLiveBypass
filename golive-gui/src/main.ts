@@ -5,7 +5,7 @@ import {
   shouldOfferManualTarget,
   type ManualTargetKind,
 } from './manual-target-selection';
-import { protonMeasurementText } from './proton-measurement';
+import { protonMeasurementText, protonSpeedSkippedText } from './proton-measurement';
 import { decideProtonSession, protonSessionUnverifiedMessage, type ProtonSessionVerdict } from './proton-session';
 import { renderProtonCountryFlag } from './proton-flags';
 import { ProtonRouteSelect, type ProtonRouteOption } from './proton-route-select';
@@ -172,6 +172,10 @@ declare global {
         cancelled?: boolean;
         deferred?: boolean;
         startup?: boolean;
+        /** O site de medição recusou: a rota de antes ficou, ou a nova foi escolhida sem medição. */
+        speedSkipped?: 'kept' | 'quick';
+        /** O bypass estava ligado: a rota de antes já voltou e o Discord foi reaberto. */
+        resumed?: boolean;
       }>;
       discoverProtonRoutes: (options?: { requestId?: string; measurePing?: boolean }) => Promise<ProtonRouteDiscoveryResult>;
       selectProtonRoute: (options: { measurementId: string; server: string }) => Promise<{
@@ -216,7 +220,7 @@ declare global {
 
 interface ProtonOptimizationProgress {
   requestId: string;
-  phase: 'ping' | 'catalog' | 'preparing' | 'testing' | 'finalizing' | 'completed' | 'failed' | 'cancelled';
+  phase: 'ping' | 'catalog' | 'preparing' | 'testing' | 'finalizing' | 'resuming' | 'completed' | 'failed' | 'cancelled';
   total: number;
   tested: number;
   succeeded: number;
@@ -1166,6 +1170,13 @@ async function selectManualProtonRoute(server: string, previousSelection?: strin
 
 function updateMeasurementProgress(event: ProtonOptimizationProgress) {
   if (!protonMeasurement || event.requestId !== protonOptimizationRequestId) return;
+  if (event.phase === 'resuming') {
+    // A medição já acabou e a volta não pode ser cancelada.
+    if (protonMeasurementTitle) protonMeasurementTitle.textContent = 'Voltando para a rota anterior';
+    if (protonMeasurementCount) protonMeasurementCount.textContent = 'Reabrindo o Discord…';
+    if (protonCancelMeasurementBtn) protonCancelMeasurementBtn.hidden = true;
+    return;
+  }
   if (event.phase === 'ping' || event.phase === 'preparing' || event.phase === 'testing') {
     protonManualCandidates = reduceManualRouteEvent(protonManualCandidates, event);
   }
@@ -1832,7 +1843,8 @@ async function discoverProtonRoutesInBackground(measurePing = false): Promise<vo
         protonOptimizeBtn.disabled = protonManualSelectionInFlight || protonOptimizationInFlight;
       }
       if (pingMeasurementCompleted) {
-        const hasSelectableCandidate = [...mergedProtonManualCandidates().values()]
+        // Só o ping desta busca conta: a rota que respondeu e caiu na medição não é falta de ping.
+        const hasSelectableCandidate = [...protonRouteCatalogCandidates.values()]
           .some(isManualRouteSelectable);
         if (shouldShowProtonRoutePingFallbackFeedback(
           measurePing,
@@ -2023,6 +2035,7 @@ async function optimizeProtonRoute(onStartup = false, speedTest = true) {
     protonMeasurementList.innerHTML = '<div class="proton-measurement__skeleton"></div><div class="proton-measurement__skeleton"></div><div class="proton-measurement__skeleton"></div>';
   }
   if (protonMeasurementActions) protonMeasurementActions.hidden = true;
+  if (protonContinueMeasurementBtn) protonContinueMeasurementBtn.hidden = false;
   if (protonCancelMeasurementBtn) protonCancelMeasurementBtn.hidden = false;
   if (protonCancelMeasurementBtn) protonCancelMeasurementBtn.disabled = false;
   if (protonCancelMeasurementBtn) protonCancelMeasurementBtn.textContent = 'Cancelar teste';
@@ -2076,15 +2089,21 @@ async function optimizeProtonRoute(onStartup = false, speedTest = true) {
         ? ` ${protonMeasurementTested} de ${protonMeasurementTotal} candidatos testados.` : '';
       const selectedServerName = formatProtonServerName(res.server);
       setProtonFeedback(
-        rotaEmUso
+        res.speedSkipped
+          ? protonSpeedSkippedText(res, selectedServerName)
+          : rotaEmUso
           ? `Rota ${selectedServerName} aplicada!${pingStr}${testedSummary}`
           : `Rota ${selectedServerName} selecionada!${pingStr}${testedSummary} Ative o Bypass para usá-la.`,
         'ok',
       );
     } else {
       if (protonMeasurementTitle) protonMeasurementTitle.textContent = res.cancelled ? 'Medição cancelada' : 'Não foi possível concluir a medição';
-      if (protonMeasurementCount) protonMeasurementCount.textContent = res.cancelled ? 'O teste foi interrompido.' : 'As rotas não puderam ser medidas.';
+      if (protonMeasurementCount) protonMeasurementCount.textContent = res.cancelled
+        ? 'O teste foi interrompido.'
+        : res.resumed ? 'A rota anterior voltou e o Discord foi reaberto.' : 'As rotas não puderam ser medidas.';
       if (protonMeasurementActions) protonMeasurementActions.hidden = false;
+      // A rota de antes já está em uso: não há o que escolher.
+      if (protonContinueMeasurementBtn && res.resumed) protonContinueMeasurementBtn.hidden = true;
       if (protonCancelMeasurementBtn) protonCancelMeasurementBtn.hidden = true;
       if (protonCloseMeasurementBtn) protonCloseMeasurementBtn.hidden = false;
       needsManualPingRecovery = ![...protonManualCandidates.values()].some(isManualRouteSelectable);

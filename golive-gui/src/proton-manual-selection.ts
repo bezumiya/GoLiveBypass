@@ -10,6 +10,7 @@ export type ManualRouteProgressPhase =
   | 'preparing'
   | 'testing'
   | 'finalizing'
+  | 'resuming'
   | 'completed'
   | 'failed'
   | 'cancelled';

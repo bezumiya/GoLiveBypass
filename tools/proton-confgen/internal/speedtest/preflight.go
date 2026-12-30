@@ -111,7 +111,8 @@ func FilterReachableCandidates(ctx context.Context, privateKey string, candidate
 // FilterReachableCandidatesConcurrent uses a small probe pool to overlap
 // handshakes to different Proton endpoints. Any failed concurrent probe is
 // retried serially before selection, because a server may reject two handshakes
-// made with the same client key at once. The serial public function remains the
+// made with the same client key at once. A route the host refused with HTTP 4xx
+// is not retried: its handshake worked. The serial public function remains the
 // conservative default for callers that do not need the optimization.
 func FilterReachableCandidatesConcurrent(ctx context.Context, privateKey string, candidates []api.LogicalServer, limit, concurrency int, progress ProgressFunc) ([]api.LogicalServer, error) {
 	return filterReachableCandidatesWithConcurrency(ctx, privateKey, candidates, limit, max(1, concurrency), ProbeCandidate, progress)
@@ -218,7 +219,7 @@ func filterReachableCandidatesWithConcurrency(ctx context.Context, privateKey st
 			return nil, ctx.Err()
 		}
 		for index, err := range errorsByIndex {
-			if err == nil {
+			if err == nil || refusedByHost(err) {
 				continue
 			}
 			if ctx.Err() != nil {

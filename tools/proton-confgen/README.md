@@ -112,7 +112,7 @@ The speed selector uses the same four stages as the GoLiveBypass dialog:
 
 1. Measure ping for every eligible route in the regional scan.
 2. Keep the twelve routes with the lowest measured ping (or deterministic fallbacks when ping is blocked).
-3. Open a temporary userspace WireGuard tunnel for **all twelve** routes and make a zero-byte HTTPS request (up to four handshakes overlap; failures are retried serially); the first six healthy routes remain in ping order.
+3. Open a temporary userspace WireGuard tunnel for **all twelve** routes and make a zero-byte HTTPS request (up to four handshakes overlap; failures are retried serially, except a route that ends in HTTP 4xx); the first six healthy routes remain in ping order.
 4. Measure download and upload sequentially on the six lowest-ping routes that passed the preflight. If a transfer fails, consume the next preflight-approved route until six valid measurements are available, then select the best result.
 
 When the account is Premium and no country is selected, South American exits are promoted when their measured RTT is within 12 ms of the fastest route. A route with a clearly lower RTT still wins; an explicit country selection is always respected.
@@ -143,7 +143,7 @@ Every failed candidate, in the tunnel preflight (`"phase":"preparing"`, includin
 | `tempo_esgotado` | The candidate budget ran out while a body was in transit (download being received or upload being sent), or before the request started. |
 | `outro` | Anything else, including cancellation. |
 
-The stage of a request comes from `net/http/httptrace` (TLS started, connection obtained, first response byte), which only observes the request; budgets, retries and endpoints are unchanged.
+The stage of a request comes from `net/http/httptrace` (TLS started, connection obtained, first response byte), which only observes the request; budgets are unchanged. An HTTP class changes the preflight in two cases: after `http_403` or `http_429` the same attempt asks the Discord gateway through the tunnel, and the route passes if it answers HTTP 200; a route that still ends in HTTP 4xx is not retried.
 
 ## Examples
 

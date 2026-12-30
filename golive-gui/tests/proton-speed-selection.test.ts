@@ -215,6 +215,53 @@ describe('medidor isolado da regra WireSock', () => {
       expect(recent).toContain(state.error);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
+  // Cada linha é [quantas rotas, prefixo do nome, fase, classe da falha, etapa]. Sem classe na fase
+  // de ping é um ping que falhou, e nas outras fases é uma rota que passou.
+  it.each<[string, Array<[number, string, string, string?, string?]>, boolean]>([
+    ['todas recusadas na verificação', [[12, 'A', 'preparing', 'http_403', 'preflight']], true],
+    ['recusadas também no download, com uma falha de outro tipo',
+      [[9, 'A', 'preparing', 'http_403', 'preflight'], [2, 'B', 'testing', 'http_403', 'download'], [1, 'C', 'testing', 'sem_primeiro_byte', 'download']], true],
+    ['erro 503 do site', [[12, 'A', 'preparing', 'http_503', 'preflight']], true],
+    ['muitos pings sem resposta antes da recusa', [[20, 'P', 'ping'], [3, 'A', 'preparing', 'http_403', 'preflight']], true],
+    ['falha de túnel que virou recusa na segunda tentativa',
+      [[3, 'A', 'preparing', 'tunel', 'preflight'], [3, 'A', 'preparing', 'http_403', 'preflight']], true],
+    ['falha de túnel que passou na segunda tentativa, e o resto recusado',
+      [[3, 'A', 'preparing', 'tunel', 'preflight'], [3, 'A', 'preparing'], [2, 'B', 'testing', 'http_429', 'download']], true],
+    ['aprovadas pela conferência no Discord e recusadas na velocidade',
+      [[12, 'A', 'preparing'], [12, 'A', 'testing', 'http_403', 'aquecimento']], true],
+    ['site aceitou a maioria e a internet estourou o tempo',
+      [[4, 'A', 'preparing', 'http_403', 'preflight'], [8, 'B', 'testing', 'tempo_esgotado', 'download']], false],
+    ['uma recusa no meio de túneis sem resposta',
+      [[1, 'A', 'preparing', 'http_403', 'preflight'], [11, 'B', 'preparing', 'tunel', 'preflight']], false],
+    ['metade recusada', [[2, 'A', 'preparing', 'http_403', 'preflight'], [2, 'B', 'preparing', 'tls', 'preflight']], false],
+    ['uma rota medida, e o perfil não pôde ser gravado', [[11, 'A', 'preparing', 'http_403', 'preflight'], [1, 'B', 'testing']], false],
+    ['nenhuma falha com classe, como num helper antigo', [[3, 'P', 'ping']], false],
+  ])('só culpa o site de medição quando ele recusou a maioria: %s', async (_nome, etapas, recusada) => {
+    state.success = false;
+    state.code = 1;
+    state.progressChunks = etapas.flatMap(([quantas, nome, phase, errorClass, errorStep]) => Array.from({ length: quantas }, (_, index) =>
+      `GOLIVE_PROGRESS ${JSON.stringify({
+        phase, total: 12, tested: 1, succeeded: 0, server: `${nome}#${index}`, errorClass, errorStep,
+        status: errorClass || phase === 'ping' ? 'failed' : 'success',
+      })}\n`));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'golive-refused-source-'));
+    try {
+      const result = await generateOptimalProtonConfig(dir, { username: 'test', speedTest: true });
+      expect(result.success).toBe(false);
+      expect(result.speedSourceRefused === true).toBe(recusada);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('não marca recusa quando outra rota completou a medição', async () => {
+    state.progressChunks = [
+      'GOLIVE_PROGRESS {"phase":"preparing","total":2,"tested":1,"succeeded":0,"server":"NL#2","status":"failed","errorClass":"http_403","errorStep":"preflight"}\n',
+    ];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'golive-refused-partial-'));
+    try {
+      const result = await generateOptimalProtonConfig(dir, { username: 'test', speedTest: true });
+      expect(result).toMatchObject({ success: true, server: 'US#1' });
+      expect(result).not.toHaveProperty('speedSourceRefused');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('usa outro executável temporário, transmite Mbps reais e remove a cópia', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'golive-speed-result-'));
     try {

@@ -197,13 +197,16 @@ export function safeRoutePoolPath(poolDir: string, candidate: string): string | 
   return resolved;
 }
 
+/** Só as rotas de reserva guardam o prazo: o certificado delas vale no máximo sete dias. O das outras vale um ano. */
+export function routeExpired(expiresAt: number | undefined, now = Date.now()): boolean {
+  if (expiresAt === undefined) return false;
+  return (expiresAt < 1_000_000_000_000 ? expiresAt * 1000 : expiresAt) <= now + 120_000;
+}
+
 export function routeCandidateUsable(candidate: ProtonRouteMetadata, now = Date.now()): boolean {
   if (!candidate || typeof candidate.server !== "string" || !candidate.server.trim()) return false;
   if (candidate.success === false) return false;
-  const expiryMs = candidate.expiresAt === undefined
-    ? undefined
-    : (candidate.expiresAt < 1_000_000_000_000 ? candidate.expiresAt * 1000 : candidate.expiresAt);
-  if (!candidate.confFile || (expiryMs !== undefined && expiryMs <= now + 120_000)) return false;
+  if (!candidate.confFile || routeExpired(candidate.expiresAt, now)) return false;
   return Number.isFinite(candidate.pingMs) && candidate.pingMs > 0 &&
     typeof candidate.endpoint === "string" && candidate.endpoint.length > 0;
 }
