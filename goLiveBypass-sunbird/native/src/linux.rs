@@ -484,6 +484,8 @@ SHIFT9_PATH="${15:-/usr/local/bin:/usr/bin:/bin}"
 SUNBIRD="${16}"
 SUNBIRD_TRAY_PYTHON="${17}"
 SUNBIRD_DISCORD_VERSION="${18}"
+XDG_DATA_DIRS="${19}"
+LD_PRELOAD="$(grep -aPo '(?<=\x0LD_PRELOAD=)[^\x0]*' /proc/$(pidof -s $(basename "$LAUNCH_BIN"))/environ)"
 
 NSRUN=""
 if [ -r /proc/1/ns/net ] && command -v nsenter >/dev/null 2>&1; then
@@ -520,6 +522,11 @@ if [ -n "$OLD_PID" ] && [ -n "$TARGET_USER" ] && [ -n "$LAUNCH_BIN" ]; then
   setsid sh -c '
     NETNS="$1"; OLD_PID="$2"; TARGET_USER="$3"; LAUNCH_BIN="$4"
     H="$5"; D="$6"; W="$7"; X="$8"; B="$9"; P="${10}"
+    SUNBIRD="${11}"
+    SUNBIRD_DISCORD_VERSION="${12}"
+    SUNBIRD_TRAY_PYTHON="${13}"
+    XDG_DATA_DIRS="${14}"
+    LD_PRELOAD="${15}"
     sleep 0.12
     kill "$OLD_PID" 2>/dev/null || true
     i=0
@@ -543,9 +550,11 @@ if [ -n "$OLD_PID" ] && [ -n "$TARGET_USER" ] && [ -n "$LAUNCH_BIN" ]; then
     exec $NS_PREFIX ip netns exec "$NETNS" runuser -u "$TARGET_USER" -- env \
       HOME="$H" DISPLAY="$D" WAYLAND_DISPLAY="$W" XDG_RUNTIME_DIR="$X" DBUS_SESSION_BUS_ADDRESS="$B" PATH="$P" \
       SUNBIRD="$SUNBIRD" SUNBIRD_DISCORD_VERSION="$SUNBIRD_DISCORD_VERSION" SUNBIRD_TRAY_PYTHON="$SUNBIRD_TRAY_PYTHON" \
+      XDG_DATA_DIRS="$XDG_DATA_DIRS" LD_PRELOAD="$LD_PRELOAD" \
       sh -c "mkdir -p \"\$(dirname \"\$2\")\" 2>/dev/null || true; exec \"\$1\" >\"\$2\" 2>&1" _ "$LAUNCH_BIN" "$RELAUNCH_LOG"
   ' _ "$NETNS" "$OLD_PID" "$TARGET_USER" "$LAUNCH_BIN" \
     "$SHIFT9_HOME" "$SHIFT9_DISPLAY" "$SHIFT9_WAYLAND" "$SHIFT9_XDG" "$SHIFT9_DBUS" "$SHIFT9_PATH" \
+    "$SUNBIRD" "$SUNBIRD_DISCORD_VERSION" "$SUNBIRD_TRAY_PYTHON" "$XDG_DATA_DIRS" "$LD_PRELOAD"\
     </dev/null >/dev/null 2>&1 &
 fi
 "#
@@ -565,6 +574,8 @@ P="${10:-/usr/local/bin:/usr/bin:/bin}"
 SUNBIRD="${11}"
 SUNBIRD_TRAY_PYTHON="${12}"
 SUNBIRD_DISCORD_VERSION="${13}"
+XDG_DATA_DIRS="${14}"
+LD_PRELOAD="$(grep -aPo '(?<=\x0LD_PRELOAD=)[^\x0]*' /proc/$(pidof -s $(basename "$LAUNCH_BIN"))/environ)"
 
 NSRUN=""
 if [ -r /proc/1/ns/net ] && command -v nsenter >/dev/null 2>&1; then
@@ -580,6 +591,11 @@ if [ -n "$OLD_PID" ] && [ -n "$TARGET_USER" ] && [ -n "$LAUNCH_BIN" ]; then
   setsid sh -c '
     OLD_PID="$1"; TARGET_USER="$2"; LAUNCH_BIN="$3"
     H="$4"; D="$5"; W="$6"; X="$7"; B="$8"; P="$9"
+    SUNBIRD="${10}"
+    SUNBIRD_DISCORD_VERSION="${11}"
+    SUNBIRD_TRAY_PYTHON="${12}"
+    XDG_DATA_DIRS="${13}"
+    LD_PRELOAD="${14}"
     sleep 0.12
     kill "$OLD_PID" 2>/dev/null || true
     i=0
@@ -603,8 +619,10 @@ if [ -n "$OLD_PID" ] && [ -n "$TARGET_USER" ] && [ -n "$LAUNCH_BIN" ]; then
     exec $NS_PREFIX runuser -u "$TARGET_USER" -- env \
       HOME="$H" DISPLAY="$D" WAYLAND_DISPLAY="$W" XDG_RUNTIME_DIR="$X" DBUS_SESSION_BUS_ADDRESS="$B" PATH="$P" \
       SUNBIRD="$SUNBIRD" SUNBIRD_DISCORD_VERSION="$SUNBIRD_DISCORD_VERSION" SUNBIRD_TRAY_PYTHON="$SUNBIRD_TRAY_PYTHON" \
+      XDG_DATA_DIRS="$XDG_DATA_DIRS" LD_PRELOAD="$LD_PRELOAD" \
       sh -c "mkdir -p \"\$(dirname \"\$2\")\" 2>/dev/null || true; exec \"\$1\" >\"\$2\" 2>&1" _ "$LAUNCH_BIN" "$RELAUNCH_LOG"
   ' _ "$OLD_PID" "$TARGET_USER" "$LAUNCH_BIN" "$H" "$D" "$W" "$X" "$B" "$P" \
+    "$SUNBIRD" "$SUNBIRD_DISCORD_VERSION" "$SUNBIRD_TRAY_PYTHON" "$XDG_DATA_DIRS" "$LD_PRELOAD" \
     </dev/null >/dev/null 2>&1 &
 fi
 "#;
@@ -1217,6 +1235,7 @@ pub fn activate_linux(profile_raw: &str, data_dir: &Path) -> LinuxStatus {
     let env_sunbird = std::env::var("SUNBIRD").unwrap_or_default();
     let env_sunbird_tray_python = std::env::var("SUNBIRD_TRAY_PYTHON").unwrap_or_default();
     let env_sunbird_discord_version = std::env::var("SUNBIRD_DISCORD_VERSION").unwrap_or_default();
+    let env_xdg_data = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
 
     let args = [
         LINUX_NETNS_NAME,
@@ -1237,6 +1256,7 @@ pub fn activate_linux(profile_raw: &str, data_dir: &Path) -> LinuxStatus {
         env_sunbird.as_str(),
         env_sunbird_tray_python.as_str(),
         env_sunbird_discord_version.as_str(),
+        env_xdg_data.as_str(),
     ];
 
     let owner_json = format!(
@@ -1316,6 +1336,8 @@ pub fn deactivate_linux(data_dir: &Path) -> LinuxStatus {
         let env_sunbird = std::env::var("SUNBIRD").unwrap_or_default();
         let env_sunbird_tray_python = std::env::var("SUNBIRD_TRAY_PYTHON").unwrap_or_default();
         let env_sunbird_discord_version = std::env::var("SUNBIRD_DISCORD_VERSION").unwrap_or_default();
+        let env_xdg_data = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
+
         let args = [
             LINUX_NETNS_NAME,
             old_pid.as_str(),
@@ -1330,6 +1352,7 @@ pub fn deactivate_linux(data_dir: &Path) -> LinuxStatus {
             env_sunbird.as_str(),
             env_sunbird_tray_python.as_str(),
             env_sunbird_discord_version.as_str(),
+            env_xdg_data.as_str(),
         ];
         if let Err(err) = run_privileged_script(data_dir, LINUX_DOWN_SCRIPT, &args) {
             if netns_exists() {
