@@ -62,6 +62,10 @@ pub fn missing_linux_dependencies() -> Vec<String> {
     missing
 }
 
+fn linux_kernel_has_ipv6() -> bool {
+    return Path::new("/proc/net/if_inet6").exists();
+}
+
 pub fn netns_exists() -> bool {
     Path::new("/run/netns").join(LINUX_NETNS_NAME).exists()
 }
@@ -203,7 +207,7 @@ fn parse_wg_net_fields(profile_raw: &str) -> Result<ParsedWgNet, &'static str> {
             match key.as_str() {
                 "address" => {
                     for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        if part.contains(':') {
+                        if part.contains(':') && linux_kernel_has_ipv6() {
                             if ipv6_cidr.is_empty() && is_safe_cidr(part, true) {
                                 ipv6_cidr = part.to_string();
                             }
@@ -477,6 +481,9 @@ SHIFT9_WAYLAND="${12:-}"
 SHIFT9_XDG="${13:-}"
 SHIFT9_DBUS="${14:-}"
 SHIFT9_PATH="${15:-/usr/local/bin:/usr/bin:/bin}"
+SUNBIRD="${16}"
+SUNBIRD_TRAY_PYTHON="${17}"
+SUNBIRD_DISCORD_VERSION="${18}"
 
 NSRUN=""
 if [ -r /proc/1/ns/net ] && command -v nsenter >/dev/null 2>&1; then
@@ -535,6 +542,7 @@ if [ -n "$OLD_PID" ] && [ -n "$TARGET_USER" ] && [ -n "$LAUNCH_BIN" ]; then
     RELAUNCH_LOG="${X:-$H/.local/share/GoLiveBypass/sunbird-vpn}/sunbird-relaunch.log"
     exec $NS_PREFIX ip netns exec "$NETNS" runuser -u "$TARGET_USER" -- env \
       HOME="$H" DISPLAY="$D" WAYLAND_DISPLAY="$W" XDG_RUNTIME_DIR="$X" DBUS_SESSION_BUS_ADDRESS="$B" PATH="$P" \
+      SUNBIRD="$SUNBIRD" SUNBIRD_DISCORD_VERSION="$SUNBIRD_DISCORD_VERSION" SUNBIRD_TRAY_PYTHON="$SUNBIRD_TRAY_PYTHON" \
       sh -c "mkdir -p \"\$(dirname \"\$2\")\" 2>/dev/null || true; exec \"\$1\" >\"\$2\" 2>&1" _ "$LAUNCH_BIN" "$RELAUNCH_LOG"
   ' _ "$NETNS" "$OLD_PID" "$TARGET_USER" "$LAUNCH_BIN" \
     "$SHIFT9_HOME" "$SHIFT9_DISPLAY" "$SHIFT9_WAYLAND" "$SHIFT9_XDG" "$SHIFT9_DBUS" "$SHIFT9_PATH" \
@@ -554,6 +562,9 @@ W="${7:-}"
 X="${8:-}"
 B="${9:-}"
 P="${10:-/usr/local/bin:/usr/bin:/bin}"
+SUNBIRD="${11}"
+SUNBIRD_TRAY_PYTHON="${12}"
+SUNBIRD_DISCORD_VERSION="${13}"
 
 NSRUN=""
 if [ -r /proc/1/ns/net ] && command -v nsenter >/dev/null 2>&1; then
@@ -591,6 +602,7 @@ if [ -n "$OLD_PID" ] && [ -n "$TARGET_USER" ] && [ -n "$LAUNCH_BIN" ]; then
     RELAUNCH_LOG="${X:-$H/.local/share/GoLiveBypass/sunbird-vpn}/sunbird-relaunch.log"
     exec $NS_PREFIX runuser -u "$TARGET_USER" -- env \
       HOME="$H" DISPLAY="$D" WAYLAND_DISPLAY="$W" XDG_RUNTIME_DIR="$X" DBUS_SESSION_BUS_ADDRESS="$B" PATH="$P" \
+      SUNBIRD="$SUNBIRD" SUNBIRD_DISCORD_VERSION="$SUNBIRD_DISCORD_VERSION" SUNBIRD_TRAY_PYTHON="$SUNBIRD_TRAY_PYTHON" \
       sh -c "mkdir -p \"\$(dirname \"\$2\")\" 2>/dev/null || true; exec \"\$1\" >\"\$2\" 2>&1" _ "$LAUNCH_BIN" "$RELAUNCH_LOG"
   ' _ "$OLD_PID" "$TARGET_USER" "$LAUNCH_BIN" "$H" "$D" "$W" "$X" "$B" "$P" \
     </dev/null >/dev/null 2>&1 &
@@ -1202,6 +1214,9 @@ pub fn activate_linux(profile_raw: &str, data_dir: &Path) -> LinuxStatus {
     let env_xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
     let env_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
     let env_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    let env_sunbird = std::env::var("SUNBIRD").unwrap_or_default();
+    let env_sunbird_tray_python = std::env::var("SUNBIRD_TRAY_PYTHON").unwrap_or_default();
+    let env_sunbird_discord_version = std::env::var("SUNBIRD_DISCORD_VERSION").unwrap_or_default();
 
     let args = [
         LINUX_NETNS_NAME,
@@ -1219,6 +1234,9 @@ pub fn activate_linux(profile_raw: &str, data_dir: &Path) -> LinuxStatus {
         env_xdg.as_str(),
         env_dbus.as_str(),
         env_path.as_str(),
+        env_sunbird.as_str(),
+        env_sunbird_tray_python.as_str(),
+        env_sunbird_discord_version.as_str(),
     ];
 
     let owner_json = format!(
@@ -1295,6 +1313,9 @@ pub fn deactivate_linux(data_dir: &Path) -> LinuxStatus {
         let env_xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
         let env_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
         let env_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+        let env_sunbird = std::env::var("SUNBIRD").unwrap_or_default();
+        let env_sunbird_tray_python = std::env::var("SUNBIRD_TRAY_PYTHON").unwrap_or_default();
+        let env_sunbird_discord_version = std::env::var("SUNBIRD_DISCORD_VERSION").unwrap_or_default();
         let args = [
             LINUX_NETNS_NAME,
             old_pid.as_str(),
@@ -1306,6 +1327,9 @@ pub fn deactivate_linux(data_dir: &Path) -> LinuxStatus {
             env_xdg.as_str(),
             env_dbus.as_str(),
             env_path.as_str(),
+            env_sunbird.as_str(),
+            env_sunbird_tray_python.as_str(),
+            env_sunbird_discord_version.as_str(),
         ];
         if let Err(err) = run_privileged_script(data_dir, LINUX_DOWN_SCRIPT, &args) {
             if netns_exists() {
@@ -1755,7 +1779,9 @@ mod tests {
         let sample = "[Interface]\nPrivateKey = abc\nAddress = 10.2.0.2/32, fc00::2/128\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = def\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n";
         let parsed = parse_wg_net_fields(sample).unwrap();
         assert_eq!(parsed.ipv4_cidr, "10.2.0.2/32");
-        assert_eq!(parsed.ipv6_cidr, "fc00::2/128");
+        if linux_kernel_has_ipv6() {
+            assert_eq!(parsed.ipv6_cidr, "fc00::2/128");
+        }
         assert_eq!(parsed.dns_list, vec!["10.2.0.1"]);
         assert!(!parsed.setconf_body.contains("Address"));
         assert!(!parsed.setconf_body.contains("DNS"));
