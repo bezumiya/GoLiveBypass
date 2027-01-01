@@ -1,0 +1,14 @@
+[package]
+name = "golive-sunbird-native"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Nucleo nativo do plugin GoLiveBypass para Sunbird (Windows x64 e Linux x64)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "z"
